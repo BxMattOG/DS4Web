@@ -18,7 +18,7 @@ export const I32 = 26;
 export const BF16 = 30;
 export const MXFP4 = 39;
 
-// GGML's IQ2_XXS grid (see LICENSE), as two-bit indices into [8, 25, 43].
+// GGML's IQ2_XXS grid (see THIRD_PARTY_NOTICES.md), as two-bit indices into [8, 25, 43].
 const gridBytes = atob(
     "AAACAAUACAAKABEAFAAgACIAKAAqAEEARABQAFgAYQBkAIAAggCKAKIAAQEEARABFQFAAYQBmAEA" +
     "AgICIgKCAgEEBAQQBCEEJARABEIESARgBIEEhASQBKQEAAUCBQgFIAVGBWkFgAWRBQkGEAZABoQG" +

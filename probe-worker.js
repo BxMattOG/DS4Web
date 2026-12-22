@@ -11,6 +11,7 @@ import { createGemmaAttention } from "./gemma4-attention.js";
 import { generateGemma } from "./gemma4-engine.js";
 import { gemmaFileKey, openGemmaCheckpoint } from "./gemma4-kv.js";
 import { encodeGemmaAudio, encodeGemmaImage, loadGemmaMedia } from "./gemma4-media.js";
+import { createGemmaTimings } from "./gemma4-timings.js";
 import { loadGemmaAssistant } from "./gemma4-weights.js";
 import { checkGlmKda, createGlmKda } from "./glm-kda.js";
 import { glmSpecials } from "./glm-tokenizer.js";
@@ -214,6 +215,7 @@ async function runMistralMtpTest(device, signal) {
 }
 
 async function runGeneration(device, files, options, selfTest, signal, session) {
+    const started = performance.now();
     const cached = session?.runtime;
     if (!cached) self.postMessage({ progress: "Reading the GGUF directory and tokenizer..." });
     const v41VisionTest = selfTest === "v41-vision";
@@ -305,6 +307,7 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
     }
     const images = !gemma && imageFiles.length ? await prepareImages(device, model, Array.isArray(source) ? source[0] : source,
         imageFiles, fixture?.visionFile ?? selectedOptions.visionFile, signal, fixture, weightCache) : [];
+    const timings = gemma ? createGemmaTimings(started) : null;
     let gemmaOptions;
     if (gemma) {
         kernels.gemmaAttention ??= await createGemmaAttention(device, kernelSignal);
@@ -333,6 +336,7 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
         if (gemmaMedia.length) reports.push(`${gemmaMedia.length} local media segment(s), ` +
             `${gemmaMedia.reduce((sum, segment) => sum + segment.rows.length, 0)} media tokens.`);
         gemmaOptions = { gemmaMedia, assistant, checkpoint, promptCache: session?.runtime?.promptCache, kvLimit,
+            onPrefillStart: timings.onPrefillStart, onPrefillEnd: timings.onPrefillEnd,
             onCheckpoint: (message) => reports.push(message),
             onOptimization: (message) => reports.push(message) };
     }
@@ -413,6 +417,7 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
             self.postMessage({ progress: `${phase} ${range}/${total}, ${step}...` + cacheStatus() });
         },
         onToken({ text, id }) {
+            timings?.onToken(id);
             if (fixture) fixtureOutput += text;
             if (gemma && options.perfProbe && id !== undefined) self.postMessage({ text, tokenId: id });
             else if (text) self.postMessage({ text });
@@ -448,6 +453,7 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
     }
     const stop = result.reason === "eos" ? "EOS" : "token limit";
     const summary = [
+        ...(timings?.reports(result) ?? []),
         ...reports,
         ...(visionTest ? [] : qwenTest ? [`${model.name} synthetic model passed (GDN, QSA, and ${ngramReads} sparse n-gram row reads).`]
             : mistralTest ? [`${model.name} synthetic model passed (GDP, sparse attention, and ${model.shape.biasSpace}-biased routing).`]

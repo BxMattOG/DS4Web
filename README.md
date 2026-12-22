@@ -1,0 +1,73 @@
+# DS4Web
+
+Run **Gemma 4 12B Unified** from local GGUF files in a browser. DS4Web reads model weights in tiles, runs WebGPU compute shaders in a worker and streams the reply into a chat page. The included Node server hosts the app and reports available system memory.
+
+**Gemma 4 12B Unified is the only supported model today.** The DeepSeek, GLM, Mistral and Qwen implementations are experimental, with synthetic tests only. Browser coverage depends on the WebGPU adapter, driver, worker support and available memory. There is no CPU inference fallback.
+
+[Performance review](docs/PERFORMANCE.md) · [Local text API](docs/API.md) · [Contributing and adding models](CONTRIBUTING.md)
+
+## Run locally
+
+Use Node.js 22 or 24 and a browser with WebGPU enabled. No build, package installation or weights are needed for the self-tests.
+
+```sh
+git clone https://github.com/BxMattOG/DS4Web.git
+cd DS4Web
+npm start
+```
+
+Open [http://127.0.0.1:8767/](http://127.0.0.1:8767/). Use `npm start -- 9000` to change the port. Opening `index.html` as a file bypasses the server and can prevent worker and shader loading.
+
+1. Open **Diagnostics → Synthetic self-tests** and select **Run Gemma 4 self-test**. It compares a small generated model against reference calculations. The final checkpoint test also uses origin-private storage.
+2. Select **Choose model** and pick the language GGUF. For a sharded model, select all GGUF shards from the same export together. Keep optional projector and assistant files separate.
+3. Start with a short text prompt and the defaults of 128 new tokens and temperature 0. Press **Enter** to send or **Shift+Enter** for a newline.
+4. Open **Diagnostics** after generation for prefill rate, worker time to first token, decode rate, weight sources and the selected decode path. Try a follow-up to see how much of the prompt was reused.
+
+## Choose compatible weights
+
+Bring your own model files under their applicable terms. DS4Web does not download weights. The [GGUF reader](gguf.js) expects little-endian v3 files. The [Gemma loader](gemma4-weights.js) checks the `gemma4` architecture, exact 48-layer configuration, mixed attention schedule, tensor shapes and tokenizer tables.
+
+| File | Where to select it | What the loader accepts |
+| --- | --- | --- |
+| Language model | **Choose model** | Gemma 4 12B Unified. Matrix types include Q4_0, Q8_0, F16, BF16 and F32. Norms and other vectors require F32. Gemma matrices using Q4_K are unsupported, including those in typical Q4_K_M files. |
+| Media projector | **Attach → Separate vision GGUF** | Matching Unified mmproj with `gemma4uv` for images/video or `gemma4ua` for audio. Select a projector covering every requested modality. |
+| Draft model | **Settings → Model-specific options** | Optional `gemma4-assistant` GGUF with the matching vocabulary. Compare its throughput to ordinary generation before enabling it routinely. |
+
+Inspect a file or a set of shards without running inference. Replace the example paths with your own.
+
+```sh
+npm run inspect
+npm run inspect -- /path/to/model.gguf
+npm run inspect -- /path/to/shard-1.gguf /path/to/shard-2.gguf
+```
+
+With no files the inspector estimates uniform weight formats. With files it validates the model directory and counts the actual projection formats, including a tied or separate output head. It does not read or verify every weight value. The projection footprint excludes runtime buffers and may differ from the GGUF file size.
+
+## Memory and privacy
+
+- **Settings → Weight memory** controls the GPU and RAM weight caches in GiB. Blank selects automatic budgeting. Zero disables that cache. Missing tiles can be read from the local file. The app allocates tiles as needed up to the limit.
+- Automatic GPU caching tops out at **2 GiB** with the local memory probe. Even uniform Q4_0 projections need about **6.24 GiB** for fully resident decode, plus separate KV and scratch space. Paged decoding is expected on automatic settings. Only raise limits when the device has headroom. The memory probe measures system RAM and cannot report free GPU memory.
+- Prompt tokens and the maximum reply length consume a separate key/value (KV) budget. The model's declared 262,144-token context exceeds the current browser memory budgets. Shorten the conversation or lower **Max new tokens** if the KV check fails.
+- **New chat** clears the transcript and in-memory prefix while retaining warm text weights. Reloading releases the session. Changing weights releases the warm worker, so start a new chat too if you want to discard earlier messages.
+- **Save and reuse a text prompt KV checkpoint** is off by default. It verifies the whole language model on first use and can persist prompt token IDs, hidden state and KV in this origin's private storage. Treat the checkpoint as sensitive. It survives reload and **New chat**. Use **Diagnostics → Delete Gemma disk checkpoint** to remove it.
+- Ordinary chat reads the selected files locally. The [optional API](docs/API.md) sends text prompts and responses through a loopback server and requires a connected browser tab.
+
+## Media
+
+Use **Attach** to select the matching projector and media. Attachments apply to one turn. Reattach them if a later question needs the same input. Audio is limited to 30 seconds and 32 MiB. Video is limited to 128 MiB and sampled at up to 32 frames without sound. Decoding depends on browser codec support. Media turns do not use the warm text session or resident decode.
+
+## Troubleshooting
+
+| Symptom | First check |
+| --- | --- |
+| WebGPU unavailable or no adapter | Use the loopback URL or HTTPS. Check browser hardware acceleration, GPU drivers and WebGPU support in workers. Run the synthetic tests before loading weights. |
+| Unexpected GGUF metadata, tensor type or shape | Run the inspector. Check the exact model variant, quantization and shard set. A projector or assistant cannot replace the language model. |
+| Slow first reply | Compare a fresh load with a second run using **New chat**. Check file traffic, shader setup and optional disk verification. See the [measurement guide](docs/PERFORMANCE.md#measure-on-your-device). |
+| GPU cache released or device lost | Reduce the GPU cache, close other GPU-heavy tabs and retry with a shorter context. Keep room for KV and scratch buffers. |
+| Disk checkpoint skipped | Check browser storage permissions and the 256 MiB checkpoint limit. With the current F32 layout only prompts of up to 390 tokens fit. |
+
+## Development
+
+Run `npm test` for the model-free Node suite. The browser diagnostics separately exercise WGSL and GPU readback. See [CONTRIBUTING.md](CONTRIBUTING.md) for the code map, test strategy and model integration checklist.
+
+This repository has no project-wide license declaration. See [third-party notices](THIRD_PARTY_NOTICES.md) for the ggml lookup table.

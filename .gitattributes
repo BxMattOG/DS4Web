@@ -1,0 +1,2 @@
+# The initial source import uses CRLF. Keep whitespace checks on for both line endings.
+* text=auto whitespace=trailing-space,space-before-tab,cr-at-eol

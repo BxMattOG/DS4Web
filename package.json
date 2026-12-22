@@ -1,4 +1,10 @@
 {
+  "name": "ds4web",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "scripts": {
+    "start": "node serve.mjs",
+    "test": "node --test",
+    "inspect": "node scripts/inspect-gemma.mjs"
+  }
 }

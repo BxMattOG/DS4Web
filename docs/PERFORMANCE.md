@@ -1,0 +1,168 @@
+# Gemma 4 12B performance review
+
+Reviewed [5957ee0](https://github.com/BxMattOG/DS4Web/tree/5957ee051190beaf80affe7edfb8e92c390aac03). The measurements below use the added diagnostics. The projection kernels, attention algorithm and cache policy are unchanged.
+
+**Start with partial GPU residency.** The default GPU weight cache holds at most 2 GiB. Gemma's smallest supported uniform matrix format needs 6.24 GiB of projection weights. Consequently the fully resident decoder cannot run on automatic settings, even on a large discrete GPU. Improving only that decoder would miss the default experience.
+
+| Order | Experiment | Primary metric | Main risk |
+| --- | --- | --- | --- |
+| 1 | Run consecutive cached layers on the GPU during paged decode and keep their KV there between steps | Decode tokens/s, mappings and KV uploads per step at the default budget | Stale state after eviction, cancellation or rewind |
+| 2 | Reuse KV pages between prefill batches and across the transition to decode | Prefill tokens/s and bytes uploaded at 1K and 4K context | Memory pressure and ring wrap |
+| 3 | Overlap uncached weight reads, uploads and compute with bounded staging | File bytes, queue waits and latency on a partially cached model | Overshooting the memory budget |
+| 4 | Reuse device pipelines and layer constants across turns, then tune the packed matrix and attention kernels | Time to first token, second-token gap and warm throughput | Adapter-specific regressions |
+| 5 | Reduce resident KV readback and sampling overhead | Resident decode tokens/s, tail latency and output parity | Losing exact fallback and sampling semantics |
+
+These priorities reflect the current execution paths and byte counts. The relative time spent on disk I/O, JavaScript, GPU memory traffic and compute still needs measurement on the target device.
+
+## What was measured
+
+The Node suite and the browser's synthetic diagnostics ran without downloaded model weights. Chromium 156 on Linux reported **SwiftShader**, a software WebGPU adapter. The Gemma self-test measured maximum absolute errors of 3.70e-6 for resident prefill versus the host path, 3.64e-6 for chained prefill and 1.12e-7 for resident decode and eviction fallback versus scalar logits. The fixed 32-lane subgroup kernel, physical GPU throughput, other browser engines and a real 12B checkpoint remain unverified.
+
+### WebGPU operation counts
+
+[The trace](../gemma4-trace.js) uses the existing **two-layer** Gemma fixture, portable kernels, a 4 MiB RAM cache, 73 prompt tokens and eight greedy output tokens. Each run recomputes the prompt. The second run reuses weights and kernels. All four runs returned identical token IDs. Each cell gives queue submissions / readback mappings.
+
+| GPU weight cache | Run | Prefill | First output head | Seven subsequent decode steps |
+| --- | --- | ---: | ---: | ---: |
+| Disabled | Cold | 51 / 24 | 1 / 1 | 126 / 63 |
+| Disabled | Warm | 51 / 24 | 1 / 1 | 126 / 63 |
+| 4 MiB | Cold | 19 / 10 | 1 / 1 | 7 / 7 |
+| 4 MiB | Warm | 3 / 3 | 1 / 1 | 7 / 7 |
+
+The warm prefill drops to one mapping per batch. Resident decode drops from nine mappings per step to one. The resident path also runs additional work on the GPU. These counts establish changes in synchronization frequency. They cannot predict a speedup factor.
+
+To reproduce, start the app, open its browser developer console on the idle local page and run the following. The trace creates a separate device, counts calls on that device and destroys it afterward. It never uses the selected files.
+
+```js
+const { traceGemma } = await import("./gemma4-trace.js")
+console.log(await traceGemma())
+```
+
+## Where the memory goes
+
+### Projection weights
+
+Run `npm run inspect` for uniform formats or `npm run inspect -- /path/to/model.gguf` for the actual matrix types. The [layout](../gemma4-weights.js) gives 40 sliding layers with seven projections, eight global layers with six, and one vocabulary projection. Global K and V share a projection. With tied embeddings the head is counted once. An untied input embedding needs only selected rows for this calculation.
+
+| Uniform matrix type | Attention | Feed-forward | Output head | Total per complete projection scan | Resident formats eligible |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Q4_0 | 1,290.9 MiB | 4,556.3 MiB | 540 MiB | 6.237 GiB | Yes |
+| Q8_0 | 2,438.4 MiB | 8,606.3 MiB | 1,020 MiB | 11.782 GiB | Yes |
+| F16 or BF16 | 4,590 MiB | 16,200 MiB | 1,920 MiB | 22.178 GiB | No |
+| F32 | 9,180 MiB | 32,400 MiB | 3,840 MiB | 44.355 GiB | No |
+
+Q4_0 uses 18 bytes per 32 weights and Q8_0 uses 34. Mixed files can differ materially. The label printed by `bindGemma` comes from one feed-forward tensor. In particular, a floating-point head alone can disable resident decode.
+
+At a 2 GiB GPU cache ceiling, at least **4.24 GiB** of a uniform Q4_0 scan must come from outside the GPU weight cache on each ordinary single-token decode step. RAM hits avoid file reads but still need GPU staging. These are logical bytes. OS page caching, unified memory, driver copies and shader reuse affect physical traffic. Prefill amortizes each layer scan across a batch and applies the output head only to the last prompt row.
+
+### Key/value history
+
+The F32 KV payload per new token is `2 × head width × KV heads × 4 bytes` per layer. The 40 sliding layers together add 640 KiB per token up to a 1,024-row window. The eight global layers add 32 KiB per token throughout. A new row across all layers is **672 KiB**.
+
+| Total tokens | Live KV payload | Host budget estimate for text |
+| ---: | ---: | ---: |
+| 128 | 84 MiB | 84 MiB |
+| 1,024 | 672 MiB | 672 MiB |
+| 2,048 | 704 MiB | 864 MiB |
+| 4,096 | 768 MiB | 928 MiB |
+| 8,192 | 896 MiB | 1,056 MiB |
+| 12,288 | 1,024 MiB | 1,184 MiB |
+| 262,144 | 8,832 MiB | 8,992 MiB |
+
+[Host history](../gemma4-attention.js) rounds to 128-row pages and allows sliding overlap during a batch. For 32- and 96-row text batches the sliding allowance rounds to the same 1,280 rows at long contexts. The [engine](../gemma4-engine.js) checks prompt plus maximum generation length. Protected rewind pages can take up to 512 MiB of remaining budget.
+
+- The [worker](../probe-worker.js) budgets up to a quarter of reported free RAM for host KV, capped at 4 GiB. Without the probe the engine defaults to 1 GiB. These budgets admit up to 105,472 and 7,168 text tokens respectively under the current formula. Actual available memory can be lower.
+- [Resident GPU KV](../gemma4-resident.js) has a separate 1 GiB limit. With 128 MiB storage bindings, 256 MiB buffers and 256-byte alignment the planner returns 12,288 tokens and 512-row global pages. At capacity, generation can continue on the paged path. This limit excludes weight buffers and scratch.
+- The [disk checkpoint](../gemma4-kv.js) stores `40 + 4 × (tokens + 3840) + live KV bytes`. A 390-token prompt fits in 256 MiB, a 391-token prompt does not. This makes checkpointing a short-prefix optimization in the current layout.
+
+## Prefill
+
+[Generation](../gemma4-engine.js) tokenizes the full conversation, finds a reusable prefix, embeds new tokens, then processes text in batches of 32 or up to 96 on the tiled path. [Layer execution](../gemma4-layer.js) tries a group of up to four layers, a single complete layer, attention-only fusion, then the host-coordinated path. The fused paths require at least eight rows, compatible packed weights and GPU cache hits. Cold tiles become eligible only after they have been loaded.
+
+### 1. Keep prefix KV across batches
+
+In [`runGemmaResidentPrefill`](../flash-kernels.js), each layer creates or borrows a KV slab, uploads the visible host prefix with `writeBuffer`, computes attention, then copies the new KV and final group activations back. Scratch pooling reduces allocations but the prefix is still copied again on the next batch. Resident decode then seeds its own buffers from the host.
+
+For an all-fused text prompt, each batch starting at zero-based position `s` uploads `640 × min(s, 1023) + 32 × s` KiB of old KV. Summing this expression gives the following **logical prefix uploads only**. The estimates exclude new KV readback, weights, activations and the transition to decode.
+
+| Prompt length | 32-row batches | 96-row batches |
+| ---: | ---: | ---: |
+| 1,024 | 10.17 GiB | 3.38 GiB |
+| 2,048 | 31.64 GiB | 10.77 GiB |
+| 4,096 | 77.57 GiB | 25.85 GiB |
+
+Start by retaining GPU pages for one cached layer group across batches. Reuse the global pages and a sliding ring, append new KV in place and pass the buffers to decode. During prefill the earliest query can still need old rows overwritten by later queries in the same batch. Reserve overlap or stage new rows separately until the whole batch has attended. Keep host recovery state until eviction and rewind tests prove the replacement. Track bytes saved alongside peak memory.
+
+The current fused path caps a single KV slab at 32 MiB and a group at 64 MiB. A global layer reaches 32 MiB at 8,192 rows. Four local layers at a full window plus a batch already exceed the group cap. Page-based attention and incremental admission of the largest resident subset can retain fusion where the current group check fails. Preserve the existing stable softmax merge and the separate bidirectional image spans.
+
+### 2. Make streaming useful after the cache fills
+
+[`coldDenseRange`](../weight-cache.js) only accepts ranges that fit in spare GPU cache capacity. [The projection loop](../flash-kernels.js) can prefetch one such range. Once the cache is full the uncached tail goes through per-tile staging and may wait on `queue.onSubmittedWorkDone()` after the 32 MiB upload window. This repeats for every batch. The current dense cache intentionally protects earlier weights from scan eviction. RAM can also contain copies of GPU tiles.
+
+- Separate a small, bounded staging pool from long-lived weights. While one window executes, read the next eligible range from the file or RAM. Retire a staging slot on completion before reusing it. Compare 4, 16 and 32 MiB windows and stop growing on allocation pressure.
+- Compare protecting complete sequential layer groups with the existing first-come tile policy. Account for the vocabulary head separately. For partial budgets, consider storing the nonresident tail in RAM first while preserving a way to reload GPU tiles after eviction.
+- Count upload bytes, file bytes and time spent waiting for free staging slots. Keep the existing abort checks, retry from RAM and low-memory tests. A reduction in file traffic can still leave GPU upload bandwidth as the limit.
+
+### 3. Reuse work within the batch
+
+- For **embeddings**, `evaluate` awaits `decoder.begin` for each ID in order. [`bindWeights.vector`](../weight-layout.js) caches small F32 tables, so ordinary embedding rows still use individual file slices. Deduplicate IDs per batch and use bounded parallel reads or gather from a resident tied head. Preserve original row order, scaling and media overrides.
+- The fused encoder rebuilds **position tables** of sines and cosines for every layer, despite only two frequency schedules. Compute one table per schedule and batch, reuse normalization buffers and cache projection plans for frequent shapes. Invalidate bindings when a pooled buffer or weight changes.
+- **Feed-forward matrices** account for 71.3% of uniform projection bytes. [`gemma_packed`](../gemma4-packed.wgsl) reuses weights across four tokens. The 16 × 16 tiled kernel uses 16 KiB of shared memory and no subgroup operations itself. Its current selection is tied to subgroup availability. Benchmark that kernel independently on eligible devices, retaining the portable path when it wins. Compare 8/16/32/64/96 rows and tails of 1–7 rows. The existing fused Q4 gate/up variant is restricted to Intel Xe-LPG on the non-tiled path.
+- For **attention**, [`attend_prefill`](../gemma4-attention.wgsl) scores four keys in parallel per query/head and reduces each dot product through workgroup barriers. Prototype sharing a KV tile across queries or grouped query heads. For eligible adapters compare subgroup reductions. Preserve Gemma's score convention, ordered masking, global K/V sharing and FP32 accumulation. Check error and greedy IDs at page and window boundaries.
+
+## Autoregressive decode
+
+### Paged path on automatic settings
+
+One ordinary text step on the [host-coordinated decoder](../gemma4-layer.js) maps grouped QKV, one or more attention results, the output projection and the gated feed-forward result for each layer. It then maps the vocabulary head. That is **at least 193 readback mappings per step** for 48 layers under the current implementation. CPU normalization, RoPE, residuals and page merging interleave with these calls. The [vector dispatcher](../gpu-dispatch.js) also allocates and retires buffers per call.
+
+Even with some weights cached, [paged attention](../gemma4-attention.js) packs and uploads the visible history to answer the next query. At a 4,096-token visible context that payload is about 768 MiB across layers per step, in addition to the weight traffic. Page batching limits each individual allocation. It does not remove the repeated transfers.
+
+**Try single-row execution for consecutive fully cached blocks first.** Adapt the group path used during prefill. Keep QKV, normalization, attention, the residual stream and feed-forward intermediates on device. Read back once at the boundary with an uncached layer. Keep a versioned KV mirror for the selected layers. If the cache shrinks, resume from the last committed host position. Compare 0, 1 and 2 GiB budgets on the same checkpoint and count maps per generated token. This can help even when there is no way to fit the complete model.
+
+### Fully resident path
+
+[`createGemmaResident`](../gemma4-resident.js) requires Q4_0 or Q8_0 for every projection and the output head, a complete set of GPU weight tiles, compatible device limits and space for the next KV row. Media and assistant turns bypass it. A tied head permits on-device embedding. The [worker](../probe-worker.js) requests subgroups only for a fixed 32-lane adapter with the required feature and WGSL support.
+
+- **Resident initialization** follows the first emitted token. It loads shader modules, builds pipelines and bind groups, allocates state and seeds KV. `generateGemma` destroys the resident state at the end of each reply. Cache immutable modules and pipelines per device, keyed by constants and feature set. Reuse safe static bindings until eviction or device loss. Measure the first-to-second-token gap and peak memory separately from later tokens.
+- To maintain the **host KV mirror**, each step submits six eight-layer groups, copies the new KV for all 48 layers and maps a combined result. Compact greedy selection reduces a 1 MiB logits row to 4 KiB of candidates, but still returns 672 KiB of KV. Greedy pairing can reduce the score component to 16 bytes per step and share a mapping across two steps. The KV copy remains. Test asynchronous double-buffered host snapshots with bounded lag. Never release the only valid copy of a dirty page. Require eviction, wrap, cancellation and rejected-pair tests before delaying a commit.
+- **Submission overhead** includes scanning the resident tile map and encoding the layer passes again at each step. Test fewer submits per token and a cache generation counter to avoid rebuilding tile lists when unchanged. Preserve synchronous validation before submission, cooperative cancellation and watchdog headroom on slower devices.
+- The **resident attention** path already splits longer histories into 32-row tiles and merges the summaries on device. Benchmark tile width and the current 128-row threshold across short and long histories. The portable [attention shader](../gemma4-attention.wgsl) performs a barrier-based reduction for each key. A subgroup variant should retain the portable fallback and compare logits around ring wrap and global page transitions.
+- For **sampling** at positive temperatures, full logits return to the CPU for softcapping, probability mass and sorting in [`sampleFlashToken`](../flash-engine.js). The initial output head also returns full logits at temperature zero. First reuse compact greedy selection for that head. Then profile sampled output. A GPU shortlist needs exact mass accounting and a full-row fallback whenever top-p, min-p, suppression or rounded ties could change the winner. Compare seeded samples and random draw counts.
+
+### Draft verification
+
+The optional assistant shares target histories and proposes one token. The target verifies one or two rows and rolls back a rejected proposal. Enabling it excludes resident target decode. Ignoring EOS and final short steps, the approximate cost per committed token is `(draft time + verification time) / (1 + acceptance fraction)`. Compare that value against the fastest ordinary path available on the **same device**. High acceptance can still lose if the target would otherwise remain fully resident. Report accepted proposals, rollbacks and wall time together.
+
+## Startup, reuse and portability
+
+- On **first load**, [`createFlashKernels`](../flash-kernels.js) eagerly compiles three general pipelines before the Gemma-specific path. Lazy-load unrelated kernels, reuse shader modules per device and measure the extra compile time of the first packed projection. Keep diagnostics and alternate backends out of the critical import path where possible.
+- For **conversation reuse**, the worker retains the text model, tokenizer, weights and a rewindable prompt prefix. Only the evaluated prompt IDs and final hidden row are saved for matching. New turns can reprocess the prior answer. Track committed generated IDs and a matching hidden row, then reuse only through an exact token match after the [chat template](../gemma4-tokenizer.js) has trimmed text and removed thought channels. Never reuse an unprocessed final token or a rejected draft.
+- The first use of **disk KV** reads the entire selected model in 16 MiB chunks to verify identity. Saving runs before the first head. Move the existing serialized size check earlier to avoid first-use hashing when no saved prefix exists and the new prefix cannot fit. A longer prompt can still restore a shorter valid checkpoint. Preserve full model identity checks before any restore. Snapshot immutable pages before deferring writes.
+- [The UI](../chat-ui.js) keeps workers warm only for text chat. **API jobs** start a fresh worker, and the [bridge](../gemma4-api-client.js) polls every 600 ms. Measure client time to first content separately from worker time. Consider a warm API-specific worker with explicit release and per-request prefix isolation, plus long polling or streaming for lower delivery latency. Retain the single-job lease, token checks and disconnect cancellation.
+- **Media attachments** bypass grouped text prefill, resident decode and warm chat reuse for the whole turn. Try enabling ordinary text batches outside marked media spans. Keep image spans intact for local bidirectional attention. Profile image resizing, CPU patch normalization and sequential frame projection separately.
+- For **portability**, select fast paths by a tested combination of feature support, limits and performance. A failure to compile an optional pipeline should retry the portable variant when safe. Add browser coverage for absent WebGPU, denied storage, fallback adapters, cancellation, device loss and memory pressure. Check desktop Chromium, Safari and Firefox and representative mobile devices before widening compatibility claims.
+
+## Measure on your device
+
+1. Record the commit, OS, browser build, adapter label, RAM, GPU memory if known and power mode. Run **Diagnostics → Synthetic self-tests → Run Gemma 4 self-test**. Copy its result before chatting. Running another diagnostic releases the warm worker.
+2. Run `npm run inspect -- /path/to/model.gguf` on the same weights. Start with automatic caches, no assistant, no checkpoint, no media, thinking off, temperature 0 and a 128-token reply limit. Use a fixed public prompt and record its actual token count. Try short prompts and about 512, 1,024 and 4,096 tokens as memory permits.
+3. For each configuration, record the first run after reload. Then use **New chat** between repeated prompts to keep the weight cache while clearing the in-memory prefix. Separately test a follow-up that shares a prefix. A page reload does not flush the OS file cache. Label disk checkpoint hits independently.
+4. Save **Diagnostics** after each run. Try at least five warm runs per case and report the median and range. For tail latency collect enough runs to estimate a percentile reliably. Keep the tab foregrounded and note thermal throttling or early EOS.
+5. Change one variable at a time. Compare disabled, automatic and safely sized manual caches, then the assistant, sampling and media individually. Record cache shrinkage, fallback reasons, resident steps and accepted drafts. An allocation failure is a result worth recording.
+
+| Reading | Interpretation |
+| --- | --- |
+| Prefill | Newly evaluated rows divided by time from the end of prefix restoration through final prompt features and scratch release. Includes embedding reads, compilation during this phase and transfers. Excludes tokenizer setup, checkpoint writes and the output head. A complete prefix hit skips the rate. |
+| Worker time to first token | Start of `runGeneration` through the first generated token ID. Includes model setup inside that function, prompt work, any disk verification, initial output head and sampling. Excludes worker startup, device acquisition, main-thread media decoding, UI paint and API transport. |
+| Decode | `(generated − 1) / seconds from first to last emitted token ID`. Includes resident startup and draft work between emissions. Excludes final EOS evaluation and cleanup. Requires two output tokens. Paired tokens may arrive together. |
+| Second token gap | Time from the first to second token ID. A large gap with a fast later stream warrants checking resident setup or the first draft. |
+| Weight sources | Logical projection bytes served by GPU cache, RAM cache and file over the request. They omit direct row reads such as embeddings, checkpoint hashing and KV uploads. |
+
+For a deeper profile, count command submissions, buffer mappings, bytes copied in each direction and time in file reads per phase. Use GPU timestamp queries only on devices that support them. Keep wall-clock measurements as well to capture worker scheduling and queue waits. Avoid inserting a fence after each dispatch to collect timings.
+
+### Check an optimization
+
+Repeat on a discrete GPU and a shared-memory device. Compare the same cache state and prompt. Verify greedy token IDs and stop reasons, sampled output with a fixed random stream, scalar tolerances, memory peaks and behavior at 127/128/129, 511/512/513 and 1,023/1,024/1,025 rows. Exercise abort, device loss, eviction, rejected drafts and exact and partial prefix hits. Publish tradeoffs when a faster steady state raises first-token latency or lowers the maximum usable context.
+
+[Back to DS4Web](../README.md) · [Contributing](../CONTRIBUTING.md)

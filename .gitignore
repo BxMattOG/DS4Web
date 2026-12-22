@@ -1,0 +1,31 @@
+# Local model weights, shards and prompt state
+*.gguf
+*.gguf.part*
+*.safetensors
+/models/
+/weights/
+/checkpoints/
+/gemma4-*-prefix-*.bin
+
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+*.local
+
+# Node and local test output
+node_modules/
+coverage/
+*.log
+*.cpuprofile
+*.heapprofile
+*.trace.json
+/playwright-report/
+/test-results/
+
+# Editor and OS files
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

@@ -1,4 +1,5 @@
 import { flashRowBytes, Q4_0, Q8_0 } from "./flash-kernels.js";
+import { weightSize } from "./weight-cache.js";
 import { kvPageRows } from "./gemma4-attention.js";
 import { filterGemmaLogits, gemmaEmbedding, gemmaFrequencies, gemmaGreedyCandidate, gemmaGreedyToken } from "./gemma4-layer.js";
 import { loadComputeShader, storageLimit, withGpuErrors } from "./gpu-dispatch.js";
@@ -36,7 +37,10 @@ export async function createGemmaResident(device, cache, pipelines, model, histo
         "attn_q", "attn_k", ...(shape.sliding[i] ? ["attn_v"] : []), "attn_output", "ffn_gate", "ffn_up", "ffn_down",
     ].map((name) => layer.tensor(name)));
     tensors.push(outputWeight);
-    if (!tensors.every(({ type }) => type === Q4_0 || type === Q8_0)) return null;
+    if (!tensors.every(({ type }) => type === Q4_0 || type === Q8_0)) {
+        onOptimization?.("Paged decode: resident Gemma requires Q4_0 or Q8_0 for every projection and the output head.");
+        return null;
+    }
     const plans = tensors.map((tensor) => {
         const stride = flashRowBytes(tensor.type, tensor.columns);
         return { tensor, rows: tensor.rows, stride, tile: pipelines.tileRows(stride) };
@@ -48,7 +52,15 @@ export async function createGemmaResident(device, cache, pipelines, model, histo
         device.limits.maxComputeInvocationsPerWorkgroup >= 128 && device.limits.maxComputeWorkgroupSizeX >= 128;
     const historyBytes = histories.reduce((bytes, history) => bytes + 4 * history.stride, 0);
     if ((logitsBytes + historyBytes) > max || Math.ceil(Math.max(hidden, embedding) / 128) > limit ||
-        plans.some(({ tile }) => tile < 1) || !await cache.useResidentBatch(plans)) return null;
+        plans.some(({ tile }) => tile < 1)) {
+        onOptimization?.("Paged decode: the device limits are too small for resident Gemma.");
+        return null;
+    }
+    if (!await cache.useResidentBatch(plans)) {
+        const bytes = plans.reduce((sum, { rows, stride }) => sum + rows * stride, 0);
+        onOptimization?.(`Paged decode: the GPU cache does not contain all ${weightSize(bytes)} of Gemma projection weights.`);
+        return null;
+    }
     const { capacity, pageRows, partialBytes } = gemmaResidentKvPlan(histories, heads, device.limits, total);
     if (histories.some(({ end }) => end >= capacity)) {
         onOptimization?.(`Prompt fills the resident Gemma KV limit (${capacity} context tokens); using paged decode.`);
