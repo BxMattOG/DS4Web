@@ -13,6 +13,9 @@ test("Gemma estimate counts the output head once and budgets paged host KV", () 
     assert.equal(status, 0, stderr);
     assert.match(stdout, /Q4_0 +6\.237 GiB \(6697451520 bytes\)/);
     assert.match(stdout, /Q8_0 +11\.782 GiB \(12650741760 bytes\)/);
+    assert.match(stdout, /2\/48 at 256 MiB, 8\/48 at 1024 MiB, 16\/48 at 2048 MiB/);
+    assert.match(stdout, /1\/48 at 256 MiB, 4\/48 at 1024 MiB, 8\/48 at 2048 MiB/);
+    assert.match(stdout, /0\/48 at 256 MiB, 0\/48 at 1024 MiB, 0\/48 at 2048 MiB/);
     assert.match(stdout, /4096 tokens +928\.0 MiB/);
 });
 

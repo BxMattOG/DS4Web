@@ -13,12 +13,16 @@ const gib = (bytes) => (bytes / 1024 ** 3).toFixed(3);
 function projections(model, uniformType) {
     const { layers, head } = gemmaLayouts(gemmaShape);
     const types = new Set();
+    const prefixLimits = [256, 1024, 2048];
+    let packed = true;
     function size(spec, weights) {
         const type = uniformType ?? weights.tensor(spec.id).type;
         types.add(type);
+        packed &&= type === Q4_0 || type === Q8_0;
         return flashRowBytes(type, spec.dims[0]) * spec.dims[1];
     }
     let attention = 0, ffn = 0;
+    const prefixBytes = [];
     for (const [i, layer] of layers.entries()) {
         for (const spec of layer) {
             if (spec.dims.length !== 2) continue;
@@ -26,13 +30,18 @@ function projections(model, uniformType) {
             if (spec.id.startsWith("ffn_")) ffn += bytes;
             else attention += bytes;
         }
+        if (packed) prefixBytes.push(attention + ffn);
     }
     const output = size(head.find(({ id }) => id === (model?.tied === false ? "output" : "token_embd")), model?.head);
     const total = attention + ffn + output;
-    const packed = [...types].every((type) => type === Q4_0 || type === Q8_0);
     console.log(`${[...types].map((t) => formats.get(t)).join(" + ")}   ${gib(total)} GiB (${total} bytes)`);
     console.log(`  Attention ${mib(attention)} MiB, feed-forward ${mib(ffn)} MiB, output ${mib(output)} MiB`);
-    console.log(`  Resident decode formats ${packed ? "eligible" : "ineligible"}. All projection tiles must also fit in the GPU cache.`);
+    console.log(`  Fully resident decode formats ${packed ? "eligible" : "ineligible"}.`);
+    const estimates = prefixLimits.map((limit) => {
+        const count = prefixBytes.filter((bytes) => bytes <= limit * 1024 ** 2).length;
+        return `${count}/${layers.length} at ${limit} MiB`;
+    });
+    console.log(`  Maximum leading layers by weight size alone — ${estimates.join(", ")}`);
 }
 
 // Node's file-backed Blob can truncate sizes at 4 GiB. Keep offsets as safe integers
@@ -79,6 +88,7 @@ async function inspect(paths) {
         console.log(`${gemmaName} · hypothetical uniform projection formats`);
         for (const type of formats.keys()) projections(null, type);
     }
+    console.log("Resident decode also needs complete GPU cache hits, compatible device limits and space for GPU KV.");
     console.log("\nHost KV estimate for text (prompt + maximum new tokens)");
     for (const tokens of [128, 512, 1024, 2048, 4096, 8192, 16384, gemmaShape.context]) {
         console.log(`  ${String(tokens).padStart(6)} tokens  ${mib(gemmaKvBytes(gemmaShape, tokens, gemmaPrefillRows))} MiB`);

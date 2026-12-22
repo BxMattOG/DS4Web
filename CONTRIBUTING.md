@@ -6,7 +6,7 @@ Start with the [local setup](README.md#run-locally). The app uses browser ES mod
 
 ```sh
 npm test
-node --test gemma4.test.mjs gemma4-timings.test.mjs
+node --test gemma4.test.mjs gemma4-resident.test.mjs gemma4-timings.test.mjs
 npm run inspect
 npm start
 ```
