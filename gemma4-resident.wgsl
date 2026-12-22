@@ -84,7 +84,11 @@ fn write_qkv(group: vec3<u32>, lane: u32, prefill: bool) {
     let q_base = token * (width * q_heads + 2u);
     let stride = width * kv_heads * 2u;
     var slot = position.y + token;
-    if (!prefill && attention.w != 0u) { slot = p % (arrayLength(&kv) / stride); }
+    if (attention.w != 0u) {
+        let rows = arrayLength(&kv) / stride;
+        if (!prefill) { slot = p % rows; }
+        else if (slot >= rows) { slot -= rows; }
+    }
     let kv_base = slot * stride + head * width;
     var sum = 0.0;
     for (var i = lane; i < width; i += 64u) {

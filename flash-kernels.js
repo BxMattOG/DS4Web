@@ -1,3 +1,4 @@
+import { bindGemmaPrefillKv, createGemmaPrefillKv, gemmaPrefillSlabLimit } from "./gemma4-prefill.js";
 import { createGpuScratchPool, createVectorDispatch, loadComputeShader, storageLimit, WebGpuMemoryError, withGpuErrors, withStorageInputs } from "./gpu-dispatch.js";
 import { roundEven } from "./numeric.js";
 import { q8RowBytes } from "./q8-matvec.js";
@@ -265,9 +266,31 @@ export async function createFlashKernels(device, signal, weightCache) {
             layout: "auto", compute: { module, entryPoint: "gemma_geglu" },
         }),
     };
+    let prefillWeightLimit;
+    function canFuseGemma() {
+        const stats = weightCache?.stats();
+        // A shrinking weight budget signals pressure even before an allocation fails.
+        if (gemmaPipelines.prefillKv && stats.gpuLimit < prefillWeightLimit) {
+            gemmaPipelines.prefillKv.release();
+            prefillWeightLimit = 0;
+        }
+        return Boolean(stats?.gpuBytes);
+    }
     return {
         matvecBatch,
-        releaseGemmaPrefillScratch() { gemmaPipelines.prefillScratch?.clear(); },
+        beginGemmaPrefill(promptRows, batchRows, budget) {
+            prefillWeightLimit = weightCache?.stats().gpuLimit;
+            if (prefillWeightLimit) {
+                gemmaPipelines.prefillKv?.release();
+                gemmaPipelines.prefillKv = createGemmaPrefillKv(device, promptRows, batchRows, budget);
+            }
+        },
+        releaseGemmaPrefillScratch() {
+            gemmaPipelines.prefillScratch?.clear();
+            const stats = gemmaPipelines.prefillKv?.release();
+            gemmaPipelines.prefillKv = null;
+            return stats;
+        },
         gemmaPrefillRows: tiledPrefill && storageBytes >= 16 * 1024 ** 2 && workgroups >= 12288 ? 96 : undefined,
         async gemmaMatvec(tensor, inputs) {
             gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
@@ -278,17 +301,17 @@ export async function createFlashKernels(device, signal, weightCache) {
             return gemmaProjection.project(tensors, inputs, "parallel");
         },
         async gemmaPrefillAttention(tensors, inputs, options) {
-            if (!weightCache?.stats().gpuBytes) return null;
+            if (!canFuseGemma()) return null;
             gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
             return gemmaProjection.project(tensors, inputs, "attention", options);
         },
         async gemmaPrefillLayer(tensors, inputs, options) {
-            if (!weightCache?.stats().gpuBytes) return null;
+            if (!canFuseGemma()) return null;
             gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
             return gemmaProjection.project(tensors, inputs, "layer", options);
         },
         async gemmaPrefillLayers(layers, inputs) {
-            if (!weightCache?.stats().gpuBytes) return null;
+            if (!canFuseGemma()) return null;
             gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
             return gemmaProjection.prefillLayers(layers, inputs);
         },
@@ -370,10 +393,10 @@ function encodeGemmaProjection(device, pass, plan, from, to, params, offsets, ba
     }
 }
 
-async function runGemmaResidentPrefill(device, signal, cache, parts, input, batch, align, pool) {
+async function runGemmaResidentPrefill(device, signal, cache, parts, input, batch, align, pool, retained) {
     const outWidth = parts[0].geometry.outWidth, outBytes = batch * outWidth * 4;
     const storage = GPUBufferUsage.STORAGE, uniform = GPUBufferUsage.UNIFORM, buffers = [];
-    const workspaces = new Map(), kvOffsets = [];
+    const workspaces = new Map(), kvOffsets = [], bindings = [];
     let readbackBytes = outBytes;
     for (const { geometry } of parts) {
         kvOffsets.push(readbackBytes);
@@ -401,19 +424,16 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
         pass.dispatchWorkgroups(x, y);
     }
     function encode(encoder, act, readback, { plans, geometry, options }, weights, kvOffset) {
-        const { first, end, width, heads, window, stride, kvBytes, qBytes, historyBytes, history } = geometry;
+        const { end, width, heads, window, stride, qBytes } = geometry;
         const { writeQkv, attend, freq, qNorm, kNorm, epsilon, layer } = options;
         const qWidth = plans[0].rows, kvWidth = stride / 2, qHeads = qWidth / width;
         const attentionOut = window ? 3 : 2;
         const q = scratch("q", batch * qWidth * 4);
         const k = scratch("k", batch * kvWidth * 4), v = window ? scratch("v", batch * kvWidth * 4) : k;
         const query = scratch("query", qBytes), mix = scratch("mix", batch * qWidth * 4);
-        // Distinct slabs allow all host prefixes to be uploaded before the group submission.
-        const kv = make(kvBytes, storage | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
+        const kv = bindGemmaPrefillKv(device, geometry, make, retained);
+        bindings.push(kv);
         const projected = scratch("projected", outBytes, storage | (layer ? 0 : GPUBufferUsage.COPY_SRC));
-        if (first < end) for (const [pos, values] of history.range(first, end)) {
-            device.queue.writeBuffer(kv, (pos - first) * stride * 4, values);
-        }
         const phases = new Float32Array(batch * width), scales = new Float32Array(2 * width);
         scales.set(qNorm);
         scales.set(kNorm, width);
@@ -437,10 +457,10 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
         project(1, normalized, k);
         if (v !== k) project(2, normalized, v);
         run(pass, writeQkv, { 3: normParams,
-            4: q, 5: k, 6: v, 7: upload(scales), 8: upload(phases), 9: query, 10: kv,
+            4: q, 5: k, 6: v, 7: upload(scales), 8: upload(phases), 9: query, 10: kv.buffer,
             11: upload(Uint32Array.of(width, qHeads, heads, window), uniform),
-            12: upload(Uint32Array.of(end, end - first, 0, 0), uniform) }, qHeads + 2 * heads, batch);
-        run(pass, attend, [kv, query, mix, upload(Uint32Array.of(width, qHeads, heads, first), uniform)], qHeads, batch);
+            12: upload(Uint32Array.of(end, kv.slot, 0, 0), uniform) }, qHeads + 2 * heads, batch);
+        run(pass, attend, [kv.buffer, query, mix, upload(Uint32Array.of(width, qHeads, heads, kv.base), uniform)], qHeads, batch);
         project(attentionOut, mix, projected);
         if (layer) {
             normalize(layer.residual, projected, layer.postAttn, act);
@@ -473,7 +493,7 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
                 upload(Float32Array.of(epsilon, layer.factor, 0, 0), uniform));
         }
         pass.end();
-        encoder.copyBufferToBuffer(kv, (end - first) * stride * 4, readback, kvOffset, historyBytes);
+        kv.read(encoder, readback, kvOffset);
         return layer ? act : projected;
     }
     let reusable = false;
@@ -504,6 +524,7 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
             return { output: Array.from({ length: batch }, (_, i) => values.subarray(i * outWidth, (i + 1) * outWidth)),
                 kv: parts.map(({ geometry }, i) => values.subarray(kvOffsets[i] / 4, (kvOffsets[i] + geometry.historyBytes) / 4)) };
         });
+        if (result) for (const binding of bindings) binding.commit();
         reusable = Boolean(result);
         return result;
     } finally {
@@ -534,7 +555,7 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
         if (fusedUnavailable || (fullLayer && layerUnavailable) || batch < 8 || batch > groups ||
             device.limits.maxComputeInvocationsPerWorkgroup < 128 || device.limits.maxComputeWorkgroupSizeX < 128 ||
             width > 512 || width % 2 || !Number.isInteger(qHeads) || qHeads % heads || qHeads + 2 * heads > groups ||
-            kvBytes > Math.min(max, 32 * 1024 ** 2) ||
+            kvBytes > Math.min(max, gemmaPrefillSlabLimit) ||
             Math.max(qBytes, batch * output.rows * 4 + historyBytes, columns * batch * 4) > max ||
             tensors.some(({ type }) => !isPacked(type)) || output.columns !== tensors[0].rows ||
             tensors.slice(0, out).some((tensor, i) => tensor.columns !== columns || (i > 0 && tensor.rows * 2 !== stride))) return null;
@@ -601,12 +622,14 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
     async function runResident(parts, input, batch) {
         const pool = gemmaPipelines.prefillScratch;
         try {
-            return await runGemmaResidentPrefill(device, signal, cache, parts, input, batch, offsetStride, pool);
+            return await runGemmaResidentPrefill(device, signal, cache, parts, input, batch, offsetStride, pool, gemmaPipelines.prefillKv);
         } catch (error) {
             if (!pool || !(error instanceof WebGpuMemoryError)) throw error;
-            // Retry without retaining scratch before abandoning the resident path.
+            // Release persistent KV too. Retry from host pages and keep retention
+            // disabled for the remaining batches of this prompt.
+            gemmaPipelines.prefillKv?.release();
             signal?.throwIfAborted();
-            return runGemmaResidentPrefill(device, signal, cache, parts, input, batch, offsetStride);
+            return runGemmaResidentPrefill(device, signal, cache, parts, input, batch, offsetStride, null, gemmaPipelines.prefillKv);
         }
     }
 
@@ -797,7 +820,15 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
         try {
             return await forward();
         } catch (error) {
-            if (!(error instanceof WebGpuMemoryError) || !cache?.releaseGpu()) throw error;
+            if (!(error instanceof WebGpuMemoryError)) throw error;
+            if (gemmaPipelines.prefillKv?.bytes) {
+                gemmaPipelines.prefillKv.release();
+                gemmaPipelines.prefillScratch.clear();
+                signal?.throwIfAborted();
+                try { return await forward(); }
+                catch (retry) { if (!(retry instanceof WebGpuMemoryError)) throw retry; }
+            }
+            if (!cache?.releaseGpu()) throw error;
             signal?.throwIfAborted();
             await device.queue.onSubmittedWorkDone();
             return forward();

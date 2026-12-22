@@ -2,8 +2,8 @@ import { flashRowBytes, Q4_0, Q8_0 } from "./flash-kernels.js";
 import { kvPageRows } from "./gemma4-attention.js";
 import { filterGemmaLogits, gemmaEmbedding, gemmaFrequencies, gemmaGreedyCandidate, gemmaGreedyToken, gemmaLayerTensors } from "./gemma4-layer.js";
 import { loadComputeShader, storageLimit, withGpuErrors } from "./gpu-dispatch.js";
+import { gemmaGpuKvBudget } from "./gemma4-prefill.js";
 
-const gpuKvBudget = 1024 ** 3;
 const tileRows = 32, tileThreshold = 128;
 
 export function gemmaResidentKvPlan(histories, heads, limits, total) {
@@ -23,7 +23,7 @@ export function gemmaResidentKvPlan(histories, heads, limits, total) {
     while (low < high) {
         const rows = Math.ceil((low + high) / 2);
         const bytes = histories.reduce((sum, { stride, window }) => sum + 4 * stride * Math.min(rows, window || rows), 0);
-        if (bytes <= gpuKvBudget) low = rows;
+        if (bytes <= gemmaGpuKvBudget) low = rows;
         else high = rows - 1;
     }
     return { capacity: low, pageRows, partialBytes };

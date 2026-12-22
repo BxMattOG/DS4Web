@@ -6,7 +6,7 @@ Start with the [local setup](README.md#run-locally). The app uses browser ES mod
 
 ```sh
 npm test
-node --test gemma4.test.mjs gemma4-resident.test.mjs gemma4-timings.test.mjs
+node --test gemma4.test.mjs gemma4-prefill.test.mjs gemma4-resident.test.mjs gemma4-timings.test.mjs
 npm run inspect
 npm start
 ```
@@ -25,7 +25,7 @@ The checked-in [Flash reference data](flash-reference.json) is sufficient for no
 | GGUF directory and range reads | [gguf.js](gguf.js), [flash-weights.js](flash-weights.js), [weight-layout.js](weight-layout.js) |
 | Memory budgets and tile residency | [weight-cache.js](weight-cache.js), [gpu-dispatch.js](gpu-dispatch.js) |
 | Gemma binding and prompt formatting | [gemma4-weights.js](gemma4-weights.js), [gemma4-tokenizer.js](gemma4-tokenizer.js) |
-| Prefill, generation and prompt reuse | [gemma4-engine.js](gemma4-engine.js), [gemma4-layer.js](gemma4-layer.js), [gemma4-kv.js](gemma4-kv.js) |
+| Prefill, generation and prompt reuse | [gemma4-engine.js](gemma4-engine.js), [gemma4-layer.js](gemma4-layer.js), [gemma4-prefill.js](gemma4-prefill.js), [gemma4-kv.js](gemma4-kv.js) |
 | Projection scheduling and GPU kernels | [flash-kernels.js](flash-kernels.js), [gemma4-packed.wgsl](gemma4-packed.wgsl), [gemma4-subgroup.wgsl](gemma4-subgroup.wgsl) |
 | Attention and resident decode | [gemma4-attention.js](gemma4-attention.js), [gemma4-attention.wgsl](gemma4-attention.wgsl), [gemma4-resident.js](gemma4-resident.js), [gemma4-resident.wgsl](gemma4-resident.wgsl) |
 | Media ingestion and projection | [gemma4-media-input.js](gemma4-media-input.js), [gemma4-media.js](gemma4-media.js) |

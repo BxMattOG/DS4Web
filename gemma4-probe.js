@@ -103,25 +103,37 @@ export async function runGemmaProbe(device, signal) {
     const host = createGemmaDecoder(gpu, model);
     const acrossLayers = createGemmaDecoder(cached, model);
     let crossLayerError = 0;
-    for (const [first, count] of [[0, 9], [9, 13]]) {
-        const positions = Array.from({ length: count }, (_, i) => first + i);
-        let expected = await Promise.all(positions.map((i) => host.begin(ids[i % ids.length])));
-        const group = await acrossLayers.prefillGroup(expected, 0, positions);
-        if (group?.count !== model.layers.length) throw new Error("Gemma fixture did not chain both resident layers.");
-        let actual = expected;
-        for (const [index, layer] of model.layers.entries()) {
-            expected = await host.block(layer, expected, index, positions);
-            actual = await fused.block(layer, actual, index, positions, undefined, true);
-            const span = (decoder) => [...decoder.histories[index].range(first, first + count)].map(([, values]) => values);
-            fusedError = Math.max(fusedError, maxError(actual, expected), maxError(span(fused), span(host)));
-            crossLayerError = Math.max(crossLayerError, maxError(span(acrossLayers), span(host)));
+    // A 20-row ring wraps inside the second and fourth batches. Keep the two
+    // decoders separate even when they visit the same weights and positions.
+    const batches = [[0, 9], [9, 13], [22, 11], [33, 8]];
+    let prefillKv;
+    cached.beginGemmaPrefill(41, 13);
+    try {
+        for (const [first, count] of batches) {
+            const positions = Array.from({ length: count }, (_, i) => first + i);
+            let expected = await Promise.all(positions.map((i) => host.begin(ids[i % ids.length])));
+            const group = await acrossLayers.prefillGroup(expected, 0, positions);
+            if (group?.count !== model.layers.length) throw new Error("Gemma fixture did not chain both resident layers.");
+            let actual = expected;
+            for (const [index, layer] of model.layers.entries()) {
+                expected = await host.block(layer, expected, index, positions);
+                actual = await fused.block(layer, actual, index, positions, undefined, true);
+                const span = (decoder) => [...decoder.histories[index].range(first, first + count)].map(([, values]) => values);
+                fusedError = Math.max(fusedError, maxError(actual, expected), maxError(span(fused), span(host)));
+                crossLayerError = Math.max(crossLayerError, maxError(span(acrossLayers), span(host)));
+            }
+            crossLayerError = Math.max(crossLayerError, maxError(group.rows, expected));
+            host.commit(first + count);
+            fused.commit(first + count);
+            acrossLayers.commit(first + count);
         }
-        crossLayerError = Math.max(crossLayerError, maxError(group.rows, expected));
-        host.commit(first + count);
-        fused.commit(first + count);
-        acrossLayers.commit(first + count);
+    } finally { prefillKv = cached.releaseGemmaPrefillScratch(); }
+    const reused = batches.reduce((bytes, [first]) => bytes + host.histories.reduce((sum, h) =>
+        sum + Math.min(first, h.window ? h.window - 1 : first) * h.stride * 4, 0), 0);
+    if (prefillKv.uploadedBytes || prefillKv.reusedBytes !== 2 * reused) {
+        throw new Error("Fused Gemma prefill re-uploaded KV or failed to retain all eligible histories.");
     }
-    if (fusedLayers !== model.layers.length || fullLayers !== model.layers.length || !(fusedError < 2e-5)) {
+    if (fusedLayers !== model.layers.length || fullLayers !== (batches.length - 1) * model.layers.length || !(fusedError < 2e-5)) {
         throw new Error(`Resident prefill output or new KV differs from the host path: ${fusedError}, ${fusedLayers} attention-only and ${fullLayers} full layers.`);
     }
     const global = model.shape.sliding.indexOf(false), globalLayer = model.layers[global], history = host.histories[global];
@@ -133,7 +145,8 @@ export async function runGemmaProbe(device, signal) {
     }
     reports.push(`Resident prefill full layers, attention fallback and KV matched the sliding and global host paths (max error ${fusedError.toExponential(2)}).`);
     if (!(crossLayerError < 2e-5)) throw new Error(`Chained Gemma layers changed output or KV: ${crossLayerError}.`);
-    reports.push(`Chained Gemma layers matched host activations and KV across two prefill batches (max error ${crossLayerError.toExponential(2)}).`);
+    reports.push(`Chained Gemma layers matched host activations and KV across four batches and two ring wraps (max error ${crossLayerError.toExponential(2)}).`);
+    reports.push(`Fused prefill reused ${prefillKv.reusedBytes} bytes of KV with no history uploads.`);
     const prefix = 510;
     for (let position = 5; position < prefix; position++) {
         for (const [i, history] of baseDecoder.histories.entries()) {
