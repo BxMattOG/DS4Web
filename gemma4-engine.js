@@ -89,13 +89,17 @@ export async function generateGemma(kernels, model, {
     const draft = assistant ? createGemmaDecoder(kernels, assistant, shared) : null;
     const stats = draft ? { proposed: 0, accepted: 0, rollbacks: 0 } : null;
 
-    async function evaluate(tokens, first, stage, current, count) {
+    async function evaluate(tokens, first, stage, current, count, prefix) {
         signal?.throwIfAborted();
         const positions = tokens.map((_, i) => first + i);
         const textPrefill = stage === "prefill" && !gemmaMedia.length;
         let rows = [];
-        for (const [i, id] of tokens.entries()) rows.push(await decoder.begin(id, embeddings.get(positions[i])));
-        for (let layer = 0; layer < model.layers.length;) {
+        if (prefix) {
+            rows.push(prefix.row);
+        } else {
+            for (const [i, id] of tokens.entries()) rows.push(await decoder.begin(id, embeddings.get(positions[i])));
+        }
+        for (let layer = prefix?.layers ?? 0; layer < model.layers.length;) {
             signal?.throwIfAborted();
             onProgress?.({ stage, first: stage === "prefill" ? first + 1 : undefined,
                 current, total: count, layer, layers: model.layers.length });
@@ -141,6 +145,7 @@ export async function generateGemma(kernels, model, {
     const sample = (row) => sampleFlashToken(row, temperature, { topP, minP, random });
     const text = new TextDecoder("utf-8", { ignoreBOM: true });
     let generated = 0, residentSteps = 0, residentPairs = 0, residentKernel, reason = "length", pending, resident;
+    let partialSteps = 0, partialLayers = 0;
     let chainGreedy = temperature === 0;
     function emit(id) {
         generated++;
@@ -166,7 +171,7 @@ export async function generateGemma(kernels, model, {
                 try {
                     resident ??= await kernels.gemmaResident(model, decoder.histories, total, onOptimization);
                     if (resident) {
-                        onProgress?.({ stage: "resident", current: generated + 1, total: maxTokens });
+                        onProgress?.({ stage: "resident", current: generated + 1, total: maxTokens, prefixLayers: resident.prefixLayers });
                         if (chainGreedy && resident.preferGreedyPairs && resident.stepPair &&
                             maxTokens - generated >= 2 && position + 1 < resident.capacity) {
                             let pair;
@@ -197,19 +202,36 @@ export async function generateGemma(kernels, model, {
                                 onOptimization?.("Greedy pair not committed; using the exact single-token path.");
                             }
                         }
-                        const next = resident ? await resident.step(id, position, temperature === 0) : null;
-                        if (next !== null) {
-                            if (typeof next === "number") pending = next;
-                            else logits = next;
-                            decoder.commit(++position);
-                            residentSteps++;
-                            residentKernel = resident.kernel;
-                            continue;
+                        if (resident?.stepPrefix) {
+                            const row = await resident.stepPrefix(id, position);
+                            if (row !== null) {
+                                const layers = resident.prefixLayers;
+                                const rows = await evaluate([id], position, "decode", generated + 1, maxTokens, { row, layers });
+                                [logits] = await output(await decoder.features(rows), "decode", generated + 1, maxTokens);
+                                decoder.commit(++position);
+                                partialSteps++;
+                                partialLayers = layers;
+                                residentKernel = resident.kernel;
+                                continue;
+                            }
+                        } else if (resident) {
+                            const next = await resident.step(id, position, temperature === 0);
+                            if (next !== null) {
+                                if (typeof next === "number") pending = next;
+                                else logits = next;
+                                decoder.commit(++position);
+                                residentSteps++;
+                                residentKernel = resident.kernel;
+                                continue;
+                            }
                         }
                         onOptimization?.("GPU-resident Gemma decode ended when weights were evicted; using paged decode.");
                     }
                 } catch (error) {
                     if (!(error instanceof WebGpuMemoryError)) throw error;
+                    // The suffix or output head can also run out of memory after the prefix
+                    // has appended KV. Discard this single uncommitted row before replay.
+                    if (resident?.stepPrefix) decoder.commit(position);
                     onOptimization?.("Not enough WebGPU memory for Gemma resident state; using paged decode.");
                 }
                 resident?.destroy();
@@ -268,6 +290,7 @@ export async function generateGemma(kernels, model, {
     }
     return { generated, reason, promptTokens: ids.length, ...(stats ? { mtp: stats } : {}),
         ...(reusedPromptTokens ? { reusedPromptTokens } : {}),
+        ...(partialSteps ? { partialSteps, partialLayers, residentKernel } : {}),
         ...(residentPairs ? { residentPairs } : {}),
         ...(residentSteps ? { residentSteps, residentKernel } : {}) };
 }

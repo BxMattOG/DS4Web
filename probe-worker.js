@@ -399,7 +399,7 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
     let fixtureOutput = "";
     const result = await (gemma ? generateGemma : generateFlash)(kernels, model, {
         ...selectedOptions, ...gemmaOptions, images, signal,
-        onProgress({ stage, first, current, total, layer, layers }) {
+        onProgress({ stage, first, current, total, layer, layers, prefixLayers }) {
             const time = performance.now();
             if (time - lastProgress < 150) return;
             lastProgress = time;
@@ -408,7 +408,8 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
                 return;
             }
             if (stage === "resident") {
-                self.postMessage({ progress: `GPU-resident decode token ${current}/${total}...` + cacheStatus() });
+                const mode = prefixLayers ? `GPU prefix (${prefixLayers}/${model.layers.length} layers)` : "GPU-resident";
+                self.postMessage({ progress: `${mode} decode token ${current}/${total}...` + cacheStatus() });
                 return;
             }
             const phase = stage === "prefill" ? "Prompt" : stage === "verify" ? "MTP verifying" : "Generation";
@@ -463,6 +464,8 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
         ...(!fixture ? [`${model.name} (${model.quantization}), ${model.layers.length} layers.`] : []),
         ...(!fixture && images.length ? [`${images.length} local image(s), ${images.reduce((n, image) => n + image.cols * image.rows, 0)} image tokens.`] : []),
         ...(result.mtp ? [`MTP: ${result.mtp.accepted} of ${result.mtp.proposed} proposals accepted (including any EOS); ${result.mtp.rollbacks} rollbacks.`] : []),
+        ...(result.partialSteps ? [`Partially resident Gemma decode used ${result.partialLayers}/${model.layers.length} layers, ` +
+            `${result.partialSteps} token step(s) (${result.residentKernel}), paged output head.`] : []),
         ...(result.residentSteps ? [`GPU-resident Gemma decode: ${result.residentSteps} token step(s) (${result.residentKernel}).`] : []),
         ...(result.residentPairs ? [`GPU-chained greedy decode: ${result.residentPairs} pair readback(s).`] : []),
         `${result.promptTokens} prompt token(s); ${result.generated} generated. Stopped at ${stop}.`,
