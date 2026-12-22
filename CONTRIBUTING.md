@@ -6,7 +6,7 @@ Start with the [local setup](README.md#run-locally). The app uses browser ES mod
 
 ```sh
 npm test
-node --test gemma4.test.mjs gemma4-prefill.test.mjs gemma4-resident.test.mjs gemma4-timings.test.mjs
+node --test gemma4.test.mjs gemma4-prefill.test.mjs gemma4-resident.test.mjs gemma4-stream.test.mjs gemma4-timings.test.mjs weight-cache.test.mjs
 npm run inspect
 npm start
 ```
@@ -23,13 +23,13 @@ The checked-in [Flash reference data](flash-reference.json) is sufficient for no
 | --- | --- |
 | Page, selection and session lifetime | [index.html](index.html), [chat-ui.js](chat-ui.js), [probe-worker.js](probe-worker.js) |
 | GGUF directory and range reads | [gguf.js](gguf.js), [flash-weights.js](flash-weights.js), [weight-layout.js](weight-layout.js) |
-| Memory budgets and tile residency | [weight-cache.js](weight-cache.js), [gpu-dispatch.js](gpu-dispatch.js) |
+| Memory budgets and tile residency | [weight-cache.js](weight-cache.js), [gemma4-stream.js](gemma4-stream.js), [gpu-dispatch.js](gpu-dispatch.js) |
 | Gemma binding and prompt formatting | [gemma4-weights.js](gemma4-weights.js), [gemma4-tokenizer.js](gemma4-tokenizer.js) |
 | Prefill, generation and prompt reuse | [gemma4-engine.js](gemma4-engine.js), [gemma4-layer.js](gemma4-layer.js), [gemma4-prefill.js](gemma4-prefill.js), [gemma4-kv.js](gemma4-kv.js) |
 | Projection scheduling and GPU kernels | [flash-kernels.js](flash-kernels.js), [gemma4-packed.wgsl](gemma4-packed.wgsl), [gemma4-subgroup.wgsl](gemma4-subgroup.wgsl) |
 | Attention and resident decode | [gemma4-attention.js](gemma4-attention.js), [gemma4-attention.wgsl](gemma4-attention.wgsl), [gemma4-resident.js](gemma4-resident.js), [gemma4-resident.wgsl](gemma4-resident.wgsl) |
 | Media ingestion and projection | [gemma4-media-input.js](gemma4-media-input.js), [gemma4-media.js](gemma4-media.js) |
-| Model-free checks | [gemma4-fixture.js](gemma4-fixture.js), [gemma4-probe.js](gemma4-probe.js), [gemma4-trace.js](gemma4-trace.js) |
+| Model-free checks | [gemma4-fixture.js](gemma4-fixture.js), [gemma4-probe.js](gemma4-probe.js), [gemma4-trace.js](gemma4-trace.js), [gemma4-stream-trace.js](gemma4-stream-trace.js) |
 
 The loopback server serves only root-level HTML, JS, WGSL and JSON assets with lowercase alphanumeric or hyphenated names. Keep browser modules in that layout unless the server and asset tests change together. Node-only utilities can live under `scripts/`.
 

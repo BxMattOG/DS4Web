@@ -445,9 +445,15 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
             `stop ${result.reason}, index widths [${indexKeyCounts.join(", ")}].`);
     }
     if (weightCache) {
-        const { gpuHits, ramHits, fileBytes, gpuReduced, ramReduced, monitorUnavailable } = weightCache.stats();
+        const { gpuHits, ramHits, fileBytes, gpuReduced, ramReduced, monitorUnavailable,
+            streamBytes, streamWindows, streamWaits, streamWaitMs, streamReduced } = weightCache.stats();
         reports.push(cacheStatus().trim(), `Projection weights supplied by GPU: ${weightSize(gpuHits - before.gpuHits)}; ` +
             `RAM: ${weightSize(ramHits - before.ramHits)}; local file: ${weightSize(fileBytes - before.fileBytes)}.`);
+        if (streamWindows > before.streamWindows) {
+            reports.push(`Streamed ${weightSize(streamBytes - before.streamBytes)} of weights in ${streamWindows - before.streamWindows} windows. ` +
+                `Waited ${(streamWaitMs - before.streamWaitMs).toFixed(1)} ms for a free staging buffer (${streamWaits - before.streamWaits} waits).`);
+        }
+        if (streamReduced) reports.push("Weight streaming switched to individual tiles after a GPU allocation failure.");
         if (gpuReduced) reports.push("GPU weight cache was released after a WebGPU out-of-memory error; streaming continued.");
         if (ramReduced) reports.push("Weight cache budgets were reduced to preserve available system memory.");
         if (monitorUnavailable) reports.push("The local memory probe stopped responding; weight caches stopped growing.");

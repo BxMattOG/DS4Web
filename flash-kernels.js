@@ -1,3 +1,4 @@
+import { createGemmaWeightStream } from "./gemma4-stream.js";
 import { bindGemmaPrefillKv, createGemmaPrefillKv, gemmaMinFusedRows, gemmaPrefillSlabLimit } from "./gemma4-prefill.js";
 import { createGpuScratchPool, createVectorDispatch, loadComputeShader, storageLimit, WebGpuMemoryError, withGpuErrors, withStorageInputs } from "./gpu-dispatch.js";
 import { roundEven } from "./numeric.js";
@@ -197,7 +198,7 @@ async function createMistralFfn(device, module, signal, weightCache) {
     };
 }
 
-export async function createFlashKernels(device, signal, weightCache) {
+export async function createFlashKernels(device, signal, weightCache, { gemmaTileLimit = Infinity } = {}) {
     const module = await loadComputeShader(device, new URL("./flash-kernels.wgsl", import.meta.url));
     const [project, attend, indexScores] = await Promise.all([
         createVectorDispatch(device, module, "project"),
@@ -256,7 +257,7 @@ export async function createFlashKernels(device, signal, weightCache) {
     const gemmaPipelines = {
         prefillScratch: weightCache ? createGpuScratchPool(device, 96 * 1024 ** 2) : null,
         // Use the same tile keys before and after any cache pressure adjustment.
-        tileRows: (stride) => Math.min(workgroups, Math.floor(Math.min(storageBytes, gemmaTileBytes) / stride)),
+        tileRows: (stride) => Math.min(workgroups, Math.floor(Math.min(storageBytes, gemmaTileBytes, gemmaTileLimit) / stride)),
         packed: () => packed ??= compileGemmaPacked("gemma_packed"),
         packedDecode: () => packedDecode ??= compileGemmaPacked("gemma_packed_decode"),
         packedPrefill: tiledPrefill ? () => packedPrefill ??= compileGemmaPacked("gemma_packed_prefill") : null,
@@ -396,7 +397,7 @@ function encodeGemmaProjection(device, pass, plan, from, to, params, offsets, ba
     pass.setPipeline(pipeline);
     for (let i = first; i < last; i++) {
         const entries = [weightAt(i), from, to, params, ...(!packed ? [grid] : [])]
-            .map((buffer, binding) => ({ binding, resource: { buffer } }));
+            .map((resource, binding) => ({ binding, resource: resource.buffer ? resource : { buffer: resource } }));
         entries.push({ binding: entries.length, resource: { buffer: offsets, offset: i * align, size: 16 } });
         pass.setBindGroup(0, device.createBindGroup({ layout, entries }));
         const count = Math.min(tile, rows - i * tile);
@@ -710,6 +711,7 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
             }
         }
 
+        let stream;
         async function forward() {
             const buffers = [];
             try {
@@ -726,6 +728,7 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
                         device.queue.writeBuffer(buffer, 0, data);
                         return buffer;
                     };
+                    stream = createGemmaWeightStream(device, cache, plans, signal, make);
                     let queued = 0;
                     let nextRead, allowReadAhead = true;
                     const windowEnd = ({ tile, stride, tiles }, first, pendingBytes) =>
@@ -752,6 +755,13 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
                         if (submitted) return;
                         for (let i = 0; i < tiles;) {
                             signal?.throwIfAborted();
+                            if (stream && !nextRead) {
+                                const last = await stream.submit(plan, i, command);
+                                if (last > i) {
+                                    i = last;
+                                    continue;
+                                }
+                            }
                             const row = i * tile, count = Math.min(tile, rows - row);
                             const end = windowEnd(plan, i, queued);
                             const groupBytes = (Math.min(end * tile, rows) - row) * stride;
@@ -766,7 +776,8 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
                                     const nextStart = end < tiles ? end : 0, total = queued + groupBytes;
                                     const pending = total >= weightUploadWindow && !(copyResult && end === tiles) ? 0 : total;
                                     // Only one future file window is retained while this one is uploaded and dispatched.
-                                    nextRead = cache.prefetchColdDense(nextPlan, nextStart, windowEnd(nextPlan, nextStart, pending));
+                                    nextRead = cache.prefetchColdDense(nextPlan, nextStart,
+                                        windowEnd(nextPlan, nextStart, pending), current.paddedBytes);
                                 }
                             }
                             if ((current || end > i + 1) && await cache?.useColdDense(plan, i, end,
@@ -833,6 +844,14 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
             return await forward();
         } catch (error) {
             if (!(error instanceof WebGpuMemoryError)) throw error;
+            if (stream?.used) {
+                // Release staging before sacrificing persistent KV or cached weights.
+                cache.stream.disable();
+                signal?.throwIfAborted();
+                await device.queue.onSubmittedWorkDone();
+                try { return await forward(); }
+                catch (retry) { if (!(retry instanceof WebGpuMemoryError)) throw retry; }
+            }
             if (gemmaPipelines.prefillKv?.bytes) {
                 gemmaPipelines.prefillKv.release();
                 gemmaPipelines.prefillScratch.clear();
