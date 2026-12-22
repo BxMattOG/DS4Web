@@ -140,7 +140,8 @@ export async function generateGemma(kernels, model, {
     let generated = 0, residentSteps = 0, residentPairs = 0, residentKernel, reason = "length", pending, resident;
     let chainGreedy = temperature === 0;
     function emit(id) {
-        onToken?.({ text: text.decode(tokenizer.bytes(id), { stream: true }), id, generated: ++generated });
+        generated++;
+        onToken?.({ text: text.decode(tokenizer.bytes(id), { stream: true }), id, generated });
     }
     try {
         while (generated < maxTokens) {

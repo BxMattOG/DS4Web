@@ -65,6 +65,26 @@ test("Gemma paged KV drops rejected rows and keeps the cross-page sliding window
     assert.throws(() => [...history.range(0, 128)], /Missing Gemma KV page/);
 });
 
+test("Gemma enforces the generation limit without a streaming callback", async () => {
+    const { file, shape } = makeGemmaFixture();
+    const model = await loadModel(file, shape);
+    const output = model.head.tensor("token_embd"), token = model.tokens.indexOf("!");
+    let scores = 0;
+    const result = await generateGemma({
+        gemmaMatvec(tensor, rows) {
+            return rows.map(() => {
+                const row = new Float32Array(tensor.rows);
+                if (tensor === output) row[++scores <= 2 ? token : model.specialIds[1]] = 1;
+                return row;
+            });
+        },
+        gemmaAttention: (queries) => queries,
+    }, model, { messages: [{ role: "user", content: "hello" }], maxTokens: 2 });
+    assert.equal(scores, 2);
+    assert.equal(result.generated, 2);
+    assert.equal(result.reason, "length");
+});
+
 test("Gemma widens text prefill only when the original context still fits the KV budget", async () => {
     const { file, shape } = makeGemmaFixture();
     const loaded = await loadModel(file, shape);
