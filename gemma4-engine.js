@@ -16,6 +16,7 @@ export function gemmaBatchEnd(start, total, visionEnds, batch = gemmaPrefillRows
 export async function generateGemma(kernels, model, {
     messages, thinking = false, maxTokens, temperature = 0, topP = 1, minP = 0.05, random = Math.random,
     gemmaMedia = [], assistant, checkpoint, promptCache, kvLimit = 1024 ** 3, signal, onProgress, onToken, onCheckpoint, onOptimization,
+    onPrefillStart, onPrefillEnd,
 }) {
     if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) throw new Error("Set a positive generation length.");
     if (!(Number.isFinite(temperature) && temperature >= 0 && topP > 0 && topP <= 1 && minP >= 0 && minP <= 1)) {
@@ -114,6 +115,7 @@ export async function generateGemma(kernels, model, {
         onProgress?.({ stage, current, total: count, layer: model.layers.length, layers: model.layers.length });
         return decoder.logits(rows);
     }
+    onPrefillStart?.(resumed);
     try {
         while (position < ids.length) {
             const end = gemmaBatchEnd(position, ids.length, visionEnds, textBatch);
@@ -123,6 +125,7 @@ export async function generateGemma(kernels, model, {
             if (end === ids.length) [hidden] = await decoder.features([rows.at(-1)]);
         }
     } finally { kernels.releaseGemmaPrefillScratch?.(); }
+    onPrefillEnd?.();
     if (checkpoint && !gemmaMedia.length && resumed !== position) {
         try {
             const saved = await checkpoint.write(model, ids, decoder, hidden);
