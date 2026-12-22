@@ -46,10 +46,16 @@ export async function runGemmaProbe(device, signal) {
     gpu.gemmaAttention = await createGemmaAttention(device, signal);
     const cpu = { gemmaMatvec: gemmaScalarProjection, gemmaAttention: scalarAttention };
     const reports = [];
+    // Scale tiles down to exercise several storage offsets and buffer reuses
+    // without requiring a multi-megabyte diagnostic model.
+    const streamingCache = createWeightCache(device, { gpuLimit: 0, ramLimit: 64 * 1024 },
+        { signal, streamWindowBytes: 512 });
+    const streaming = await createFlashKernels(device, signal, streamingCache, { gemmaTileLimit: 162 });
+    let streamedError = 0, weightBytes = 0;
     for (const [type, name] of [[Q4_0, "Q4_0"], [Q8_0, "Q8_0"]]) {
-        const columns = 96, rows = 7, stride = flashRowBytes(type, columns);
+        const columns = 96, rows = 23, stride = flashRowBytes(type, columns);
         const data = packedWeights({ id: "weight", type, dims: [columns, rows], stride }, fixtureRandom());
-        const tensor = { type, columns, rows, readRows: async (start, count) => data.subarray(start * stride, (start + count) * stride) };
+        const tensor = { type, columns, rows, readRows: async (start, count) => data.slice(start * stride, (start + count) * stride) };
         const input = Array.from({ length: 9 }, (_, r) => Float32Array.from({ length: columns }, (_, i) => Math.sin(r + i)));
         const single = await gpu.gemmaMatvec(tensor, input.slice(0, 1));
         const batch = await gpu.gemmaMatvec(tensor, input);
@@ -57,7 +63,17 @@ export async function runGemmaProbe(device, signal) {
         const error = Math.max(maxError(single, reference.slice(0, 1)), maxError(batch, reference));
         if (!(error < 1e-6)) throw new Error(`Gemma packed ${name} projection differs from the scalar result: ${error}.`);
         reports.push(`Gemma packed ${name} matched scalar projections for decode and batched rows (max error ${error.toExponential(2)}).`);
+
+        const streamedBatch = await streaming.gemmaMatvec(tensor, input);
+        const streamedSingle = await streaming.gemmaMatvec(tensor, input.slice(0, 1));
+        streamedError = Math.max(streamedError, maxError(streamedBatch, reference), maxError(streamedSingle, reference.slice(0, 1)));
+        weightBytes += data.byteLength;
     }
+    const traffic = streamingCache.stats();
+    if (!(streamedError < 1e-6) || traffic.streamBytes !== 2 * weightBytes || traffic.ramHits !== weightBytes ||
+        traffic.fileBytes !== weightBytes || traffic.gpuBytes) throw new Error("Incorrect Gemma weight streaming output or traffic.");
+    reports.push(`Streamed Q4_0 and Q8_0 from file and RAM across ${traffic.streamWindows} windows ` +
+        `with scalar agreement (max error ${streamedError.toExponential(2)}).`);
     const [gate, up, down] = ["ffn_gate", "ffn_up", "ffn_down"].map((name) => model.layers[0].tensor(name));
     const inputs = Array.from({ length: 5 }, (_, j) => Float32Array.from({ length: model.shape.embedding }, (_, i) => Math.cos(j + i * 0.3)));
     const gates = await gemmaScalarProjection(gate, inputs), ups = await gemmaScalarProjection(up, inputs);

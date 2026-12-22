@@ -6,7 +6,7 @@ The review of [5957ee0](https://github.com/BxMattOG/DS4Web/tree/5957ee051190beaf
 | --- | --- | --- | --- |
 | 1 | Benchmark partial decoding on real hardware against the same weight budget before this change | Decode tokens/s, mappings and KV uploads per step at the default budget | Stale state after eviction, cancellation or rewind |
 | 2 | Benchmark KV reuse through the first decode step | Prefill tokens/s, second-token gap and upload bytes at 1K and 4K context | Memory pressure and ring wrap |
-| 3 | Overlap uncached weight reads, uploads and compute with bounded staging | File bytes, queue waits and latency on a partially cached model | Overshooting the memory budget |
+| 3 | Measure [weight streaming](#2-stream-uncached-weights) on a discrete GPU and an integrated GPU | File bytes, queue waits and latency on a partially cached model | Overshooting the memory budget |
 | 4 | Reuse device pipelines and layer constants across turns, then tune the packed matrix and attention kernels | Time to first token, second-token gap and warm throughput | Adapter-specific regressions |
 | 5 | Reduce resident KV readback and sampling overhead | Resident decode tokens/s, tail latency and output parity | Losing exact fallback and sampling semantics |
 
@@ -129,13 +129,47 @@ Without retention, an entirely fused batch starting at position `s` would upload
 
 At 4,096 tokens, retaining the first 16 layers needs about 263 MiB with 32-row batches or 277 MiB with 96-row batches. The 16-layer example assumes 14 sliding and two global layers. Measure the actual eligible layers and time to first token on hardware before estimating any throughput gain.
 
-### 2. Make streaming useful after the cache fills
+### 2. Stream uncached weights
 
-[`coldDenseRange`](../weight-cache.js) only accepts ranges that fit in spare GPU cache capacity. [The projection loop](../flash-kernels.js) can prefetch one such range. Once the cache is full the uncached tail goes through per-tile staging and may wait on `queue.onSubmittedWorkDone()` after the 32 MiB upload window. This repeats for every batch. The current dense cache intentionally protects earlier weights from scan eviction. RAM can also contain copies of GPU tiles.
+The [projection loop](../flash-kernels.js) still uses cached weights first. While the GPU cache has room, new dense tiles can enter it through the existing upload path. For a multi-tile projection, QKV group or feed-forward block, the [stream](../gemma4-stream.js) handles consecutive dense tiles that miss the GPU cache and cannot fit. This applies to both prefill and decode, including a zero GPU cache budget.
 
-- Separate a small, bounded staging pool from long-lived weights. While one window executes, read the next eligible range from the file or RAM. Retire a staging slot on completion before reusing it. Compare 4, 16 and 32 MiB windows and stop growing on allocation pressure.
-- Compare protecting complete sequential layer groups with the existing first-come tile policy. Account for the vocabulary head separately. For partial budgets, consider storing the nonresident tail in RAM first while preserving a way to reload GPU tiles after eviction.
-- Count upload bytes, file bytes and time spent waiting for free staging slots. Keep the existing abort checks, retry from RAM and low-memory tests. A reduction in file traffic can still leave GPU upload bandwidth as the limit.
+1. The [weight cache](../weight-cache.js) finds a run of RAM hits or a contiguous file range. A GPU hit, a tile that fits the remaining cache or a change of source ends the run. RAM entries retain independent tile storage so one tile cannot keep an entire file window alive.
+2. Start one future read before submitting the current window. Upload tiles at aligned offsets and bind each exact padded range so the shader sees the correct row count. The window uses one submission and keeps the original dispatch order.
+3. Alternate between two temporary GPU buffers. Each stores up to 16 MiB, separate from persistent weights. Mark each submission’s completion and wait only if the next buffer is still busy. The final output mapping completes the projection. Current and future file windows can also occupy up to 32 MiB of host memory together. RAM cache entries, browser upload copies and other scratch space are separate.
+4. If the memory monitor lowers a cache limit or becomes unavailable, the stream falls back to individual tiles. After an allocation failure during streaming, release temporary buffers and retry the projection with individual tiles before giving up persistent KV or cached weights. Read errors, cancellation and validation failures still propagate.
+
+#### Measured feed-forward traffic
+
+The [streaming trace](../gemma4-stream-trace.js) runs one synthetic Q4_0 Gemma 4 12B feed-forward block with the production dimensions (3,840 embedding, 15,360 hidden) and 4 MiB tiles. Each configuration runs eight input rows from a memory-backed File, then one row from RAM. The GPU weight cache is disabled. The control uses the previous per-tile uploads. The three matrices total **99,532,800 bytes per call** in every case. The outputs matched element for element.
+
+| Window per buffer | File reads on the first call | Submissions per call | Temporary weight buffers allocated per call | Total bytes allocated for those buffers |
+| --- | ---: | ---: | ---: | ---: |
+| Individual tiles | 24 | 25 | 24 | 99,532,800 |
+| 4 MiB | 24 | 25 | 2 | 8,388,608 |
+| 8 MiB | 12 | 13 | 2 | 16,777,216 |
+| 16 MiB (default) | 6 | 7 | 2 | 33,554,432 |
+
+All RAM calls made zero file reads. The submission count includes the activation between the input and output projections. Allocation totals count each buffer once across the call. Peak physical memory depends on the browser and driver.
+
+**Timing was effectively flat on SwiftShader.** The following medians cover three isolated sweeps in ascending, descending and ascending order of window size. The control waits for the entire queue twice. The 16 MiB stream waits four times for an older buffer, allowing work submitted afterward to continue. Elapsed time includes any lazy kernel compilation and the final readback.
+
+| Call | Median wait, control → 16 MiB | Median elapsed, control → 16 MiB |
+| --- | ---: | ---: |
+| 8 rows, file | 6.93 → 6.68 s | 9.94 → 10.00 s |
+| 1 row, RAM | 3.78 → 3.52 s | 5.04 → 5.07 s |
+
+The 16 MiB windows gave the fewest reads and submissions and the lowest median wait among the tested sizes. In the eight-row case, the control ranged from 9.89 to 12.54 seconds and streaming ranged from 9.74 to 10.41 seconds. This software adapter and in-memory file cannot establish a disk or GPU throughput improvement on real hardware.
+
+A separate two-layer generation check used smaller matrices, 512-byte tiles and a 6 KiB GPU weight cache. For a 73-token prompt and five generated tokens, one resident layer and warm weights, queue submissions fell from 258 to 112. With both layers and the head fully cached, the count stayed at eight and streaming stayed idle. All token IDs matched. Forced allocation failure preserved the resident layer on retry.
+
+To repeat the feed-forward experiment, run the following on an idle app page with enough memory for the fixture and its RAM cache. Pass `{ reverse: true }` to reverse the sweep. Compare the same device, model, cache budget and prompt against [the version before weight streaming](https://github.com/BxMattOG/DS4Web/tree/2db9ebf) for real-world results.
+
+```js
+const { traceGemmaStreaming } = await import("./gemma4-stream-trace.js")
+console.table(await traceGemmaStreaming())
+```
+
+The cache still protects dense tiles from scan eviction. Compare protecting complete sequential layer groups with the existing first-come tile policy. Account for the vocabulary head separately. For partial budgets, consider storing the nonresident tail in RAM first while preserving a way to reload GPU tiles after eviction.
 
 ### 3. Reuse work within the batch
 
@@ -237,6 +271,7 @@ The optional assistant shares target histories and proposes one token. The targe
 | Worker time to first token | Start of `runGeneration` through the first generated token ID. Includes model setup inside that function, prompt work, any disk verification, initial output head and sampling. Excludes worker startup, device acquisition, main-thread media decoding, UI paint and API transport. |
 | Decode | `(generated − 1) / seconds from first to last emitted token ID`. Includes resident startup and draft work between emissions. Excludes final EOS evaluation and cleanup. Requires two output tokens. Paired tokens may arrive together. |
 | Second token gap | Time from the first to second token ID. A large gap with a fast later stream warrants checking resident setup or the first draft. |
+| Streamed weights | Logical weight bytes uploaded through the temporary buffers, grouped submissions and wall time waiting to reuse a busy buffer. These bytes are already counted in RAM or file traffic. Final output mapping time is separate. |
 | Weight sources | Logical projection bytes served by GPU cache, RAM cache and file over the request. They omit direct row reads such as embeddings, checkpoint hashing and KV uploads. |
 
 For a deeper profile, count command submissions, buffer mappings, bytes copied in each direction and time in file reads per phase. Use GPU timestamp queries only on devices that support them. Keep wall-clock measurements as well to capture worker scheduling and queue waits. Avoid inserting a fence after each dispatch to collect timings.

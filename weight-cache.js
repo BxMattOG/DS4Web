@@ -52,9 +52,12 @@ function weightPool(limit, dispose = () => {}) {
         if (entries === resident) residentBytes -= entry.size;
         dispose(entry.value);
     }
+    const fitsDense = (size) => size <= limit - residentBytes;
     return {
         get bytes() { return bytes; },
         get limit() { return limit; },
+        hasDense(key) { return resident.has(key); },
+        fitsDense,
         get(key, sticky) {
             const entries = sticky ? resident : routed, entry = entries.get(key);
             if (!entry) return undefined;
@@ -64,7 +67,7 @@ function weightPool(limit, dispose = () => {}) {
         },
         makeRoom(size) {
             // Avoid scan thrashing: a fresh dense tile can replace experts, not other resident weights.
-            if (size > limit - residentBytes) return false;
+            if (!fitsDense(size)) return false;
             while (bytes + size > limit) evict(routed);
             return true;
         },
@@ -93,12 +96,16 @@ export async function withWeightTile(cache, tensor, start, count, size, signal, 
     return dispatch(packed);
 }
 
-export function createWeightCache(device, { gpuLimit, ramLimit, reserve = 0 }, { signal, measureRam } = {}) {
+export function createWeightCache(device, { gpuLimit, ramLimit, reserve = 0 }, {
+    signal, measureRam, streamWindowBytes = weightUploadWindow / 2,
+} = {}) {
     const gpu = weightPool(gpuLimit, (buffer) => buffer.destroy());
     const ram = weightPool(ramLimit);
     const identities = new WeakMap();
     let nextId = 0, nextCheck = performance.now() + 2000, gpuHits = 0, ramHits = 0, fileBytes = 0;
     let gpuReduced = false, ramReduced = false, monitorUnavailable = false;
+    const windowBytes = Math.floor(Math.min(weightUploadWindow / 2, streamWindowBytes) / 4) * 4;
+    let streamBytes = 0, streamWindows = 0, streamWaits = 0, streamWaitMs = 0, streamReduced = false;
 
     async function checkMemory() {
         if (!measureRam || performance.now() < nextCheck || (!gpu.limit && !ram.limit)) return;
@@ -144,13 +151,13 @@ export function createWeightCache(device, { gpuLimit, ramLimit, reserve = 0 }, {
         return weights;
     }
 
-    function coldDenseRange({ tensor, rows, tile, stride }, first, last) {
+    function coldDenseRange({ tensor, rows, tile, stride }, first, last, reserved = 0) {
         if (!gpu.limit) return null;
         const base = tensor.cacheBase ?? tensor;
         if (expert.test(base.name ?? "")) return null;
         const start = first * tile, end = Math.min(last * tile, rows);
         const size = (end - start) * stride;
-        const room = gpu.limit - gpu.bytes;
+        const room = gpu.limit - gpu.bytes - reserved;
         if (size > weightUploadWindow || size > room) return null;
         if (!identities.has(base)) identities.set(base, nextId++);
         const id = identities.get(base), slices = [];
@@ -162,7 +169,7 @@ export function createWeightCache(device, { gpuLimit, ramLimit, reserve = 0 }, {
             paddedBytes += wordBytes(bytes);
             slices.push({ key, bytes, offset: (row - start) * stride });
         }
-        return paddedBytes <= room ? { tensor, start, count: end - start, size, slices } : null;
+        return paddedBytes <= room ? { tensor, start, count: end - start, size, slices, paddedBytes } : null;
     }
 
     async function readColdDense({ tensor, start, count, size }) {
@@ -171,7 +178,81 @@ export function createWeightCache(device, { gpuLimit, ramLimit, reserve = 0 }, {
         return slab;
     }
 
+    // Only stream dense tiles that neither hit nor fit the GPU cache. Preserve
+    // individual tile keys and leave all cache mutations to the consumer.
+    const stream = {
+        get windowBytes() {
+            if (streamReduced || gpuReduced || ramReduced || monitorUnavailable) return 0;
+            return windowBytes;
+        },
+        prefetch(plan, first, limit, alignment) {
+            signal?.throwIfAborted();
+            limit = Math.min(limit, stream.windowBytes);
+            if (!(limit > 0)) return null;
+            const { tensor, tile, rows, stride } = plan, base = tensor.cacheBase ?? tensor;
+            if (expert.test(base.name ?? "")) return null;
+            if (!identities.has(base)) identities.set(base, nextId++);
+            const id = identities.get(base), slices = [], start = first * tile;
+            let size = 0, fromRam;
+            for (let row = start; row < rows; row += tile) {
+                const count = Math.min(rows - row, tile), bytes = count * stride;
+                const offset = Math.ceil(size / alignment) * alignment;
+                if (offset + wordBytes(bytes) > limit || gpu.fitsDense(wordBytes(bytes))) break;
+                const key = `${id}:${row + (tensor.cacheRowOffset ?? 0)}:${count}`;
+                if (gpu.hasDense(key)) break;
+                const cached = ram.hasDense(key);
+                // A window comes entirely from RAM or from a single contiguous file read.
+                fromRam ??= cached;
+                if (cached !== fromRam) break;
+                slices.push({ key, bytes, offset });
+                size = offset + wordBytes(bytes);
+            }
+            if (!slices.length) return null;
+            const last = first + slices.length, count = Math.min(rows, last * tile) - start;
+            const bytes = count * stride;
+            // A cancellation or a failed submission can abandon the one future read.
+            const ready = fromRam ? null : readColdDense({ tensor, start, count, size: bytes })
+                .then((slab) => ({ slab }), (error) => ({ error }));
+            return { plan, first, last, bytes, slices, ready };
+        },
+        async take({ slices, ready, bytes }) {
+            signal?.throwIfAborted();
+            await checkMemory();
+            signal?.throwIfAborted();
+            if (!stream.windowBytes) return false;
+            if (!ready) {
+                for (const slice of slices) slice.data = ram.get(slice.key, true);
+                ramHits += bytes;
+                return true;
+            }
+            const result = await ready;
+            signal?.throwIfAborted();
+            if ("error" in result) throw result.error;
+            let at = 0;
+            for (const slice of slices) {
+                slice.data = result.slab.subarray(at, at + slice.bytes);
+                at += slice.bytes;
+                // Never pin the entire file window for a single cached tile.
+                if (ram.makeRoom(slice.bytes)) {
+                    const owned = slice.data.buffer.byteLength === slice.bytes ? slice.data : slice.data.slice();
+                    ram.add(slice.key, true, slice.bytes, owned);
+                }
+            }
+            return true;
+        },
+        submitted(bytes, waitMs) {
+            streamBytes += bytes;
+            streamWindows++;
+            if (waitMs !== undefined) {
+                streamWaits++;
+                streamWaitMs += waitMs;
+            }
+        },
+        disable() { streamReduced = true; },
+    };
+
     return {
+        stream,
         releaseGpu() {
             if (!gpu.bytes) return false;
             dropGpuWeights();
@@ -207,13 +288,13 @@ export function createWeightCache(device, { gpuLimit, ramLimit, reserve = 0 }, {
             }
             return true;
         },
-        prefetchColdDense(plan, first, last) {
+        prefetchColdDense(plan, first, last, reserved = 0) {
             signal?.throwIfAborted();
-            const range = coldDenseRange(plan, first, last);
+            const range = coldDenseRange(plan, first, last, reserved);
             if (!range) return null;
             // Resolve later on the consumer; an abort may make this read unnecessary.
             const ready = readColdDense(range).then((slab) => ({ slab }), (error) => ({ error }));
-            return { plan, first, last, ready };
+            return { plan, first, last, ready, paddedBytes: range.paddedBytes };
         },
         async useColdDense(plan, first, last, submit, prefetched) {
             if (last - first < 2 && !prefetched) return false;
@@ -298,7 +379,8 @@ export function createWeightCache(device, { gpuLimit, ramLimit, reserve = 0 }, {
         },
         stats() {
             return { gpuBytes: gpu.bytes, ramBytes: ram.bytes, gpuHits, ramHits, fileBytes,
-                gpuLimit: gpu.limit, ramLimit: ram.limit, gpuReduced, ramReduced, monitorUnavailable };
+                gpuLimit: gpu.limit, ramLimit: ram.limit, gpuReduced, ramReduced, monitorUnavailable,
+                streamBytes, streamWindows, streamWaits, streamWaitMs, streamReduced };
         },
     };
 }
