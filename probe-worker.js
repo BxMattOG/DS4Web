@@ -452,11 +452,15 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
         if (ramReduced) reports.push("Weight cache budgets were reduced to preserve available system memory.");
         if (monitorUnavailable) reports.push("The local memory probe stopped responding; weight caches stopped growing.");
     }
+    const size = (n) => n < 1024 ** 2 ? `${(n / 1024).toFixed(1)} KiB` : weightSize(n);
     if (result.prefillKv) {
         const { uploadedBytes, reusedBytes, peakBytes } = result.prefillKv;
-        const size = (n) => n < 1024 ** 2 ? `${(n / 1024).toFixed(1)} KiB` : weightSize(n);
         reports.push(`Fused prefill reused ${size(reusedBytes)} of KV on the GPU and uploaded ${size(uploadedBytes)} ` +
             `of prior KV. Peak retained KV was ${size(peakBytes)}.`);
+    }
+    if (result.decodeKv) {
+        const { uploadedBytes, reusedBytes } = result.decodeKv;
+        reports.push(`Decode startup reused ${size(reusedBytes)} of GPU KV from prefill and uploaded ${size(uploadedBytes)} from host memory.`);
     }
     const stop = result.reason === "eos" ? "EOS" : "token limit";
     const summary = [

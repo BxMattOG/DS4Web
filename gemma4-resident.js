@@ -1,15 +1,14 @@
 import { flashRowBytes, Q4_0, Q8_0 } from "./flash-kernels.js";
-import { kvPageRows } from "./gemma4-attention.js";
 import { filterGemmaLogits, gemmaEmbedding, gemmaFrequencies, gemmaGreedyCandidate, gemmaGreedyToken, gemmaLayerTensors } from "./gemma4-layer.js";
 import { loadComputeShader, storageLimit, withGpuErrors } from "./gpu-dispatch.js";
-import { gemmaGpuKvBudget } from "./gemma4-prefill.js";
+import { gemmaGlobalPageRows, gemmaGpuKvBudget, gemmaRingRows, uploadGemmaKv } from "./gemma4-prefill.js";
 
 const tileRows = 32, tileThreshold = 128;
 
 export function gemmaResidentKvPlan(histories, heads, limits, total) {
     const max = storageLimit(limits);
     const global = histories.filter(({ window }) => !window);
-    const pageRows = Math.min(512, Math.floor(max / Math.max(4, ...global.map(({ stride }) => 4 * stride))));
+    const pageRows = Math.min(gemmaGlobalPageRows, Math.floor(max / Math.max(4, ...global.map(({ stride }) => 4 * stride))));
     if (!pageRows) return { capacity: 0 };
     const summary = Math.max(0, ...global.map(({ width }) => (width + 2) * heads * 4));
     const alignment = limits.minStorageBufferOffsetAlignment;
@@ -103,8 +102,9 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
         for (const buffer of buffers) buffer.destroy();
         buffers.clear();
     }
-    const items = (bindings) => Object.entries(bindings).map(([binding, buffer]) => ({
-        binding: Number(binding), resource: { buffer },
+    // A global page may bind a byte range of a larger prefill buffer.
+    const items = (bindings) => Object.entries(bindings).map(([binding, resource]) => ({
+        binding: Number(binding), resource: resource.buffer ? resource : { buffer: resource },
     }));
     function bindWork(pipeline, bindings, extra) {
         const entries = items(bindings);
@@ -204,6 +204,8 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                 return work(pipeline, [from, upload(scale), to, params]);
             }
             const blocks = [];
+            const inherited = pipelines.prefillKv?.takeForDecode(histories, capacity, pageRows, buffers);
+            const decodeKv = { reusedBytes: 0, uploadedBytes: 0 };
             let offset = 0;
             for (const [i, layer] of model.layers.slice(0, layers).entries()) {
                 signal?.throwIfAborted();
@@ -231,43 +233,50 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                 const merge = tiled || (!window && paged) ? work(tiled ? mergeTiles : mergePages,
                     { 1: query, 2: mix, 4: partials, 5: upload(Uint32Array.of(width, heads, window ? tileRows : pageRows,
                         (window ? summaryBytes : tiled ? tilePageBytes : partialBytes) / 4), uniform) }, heads) : null;
+                const slab = inherited?.get(history);
                 let current;
-                function makePage(first, rows) {
-                    const kv = allocate(rows * bytes, storage | io | copy);
+                function makePage(first, rows, reuse = false) {
+                    const kv = reuse ? slab.buffer : allocate(rows * bytes, storage | io | copy);
+                    const start = reuse ? first * bytes : 0;
+                    const binding = { buffer: kv, offset: start, size: rows * bytes };
                     const dims = upload(Uint32Array.of(width, heads, kvHeads, first), uniform);
                     const summaryBinding = (offset, size) => ({ binding: 2, resource: { buffer: partials, offset, size } });
-                    return { kv, first, rows,
+                    return { kv, first, rows, start,
                         write: work(writeQkv, { 3: normalizedParams, 4: q, 5: k, 6: sliding ? v : k, 7: scale,
-                            8: phases[+sliding].buffer, 9: query, 10: kv, 11: params, 12: positionBuffer }, heads + 2 * kvHeads),
-                        attend: first === 0 ? work(attend, [kv, query, mix, dims], heads) : null,
-                        partial: tiled ? bindWork(window ? ringTiles : pageTiles, { 0: kv, 1: query, 3: dims },
-                            summaryBinding(pages.length * tilePageBytes, Math.ceil(rows / tileRows) * summaryBytes))
-                            : merge ? work(attendPage, { 0: kv, 1: query, 3: dims }, heads,
+                            8: phases[+sliding].buffer, 9: query, 10: binding, 11: params, 12: positionBuffer }, heads + 2 * kvHeads),
+                        attend: first === 0 ? work(attend, [binding, query, mix, dims], heads) : null,
+                        partial: tiled ? bindWork(window ? ringTiles : pageTiles, { 0: binding, 1: query, 3: dims },
+                            summaryBinding(pages.length * tilePageBytes, Math.ceil(Math.min(rows, window || rows) / tileRows) * summaryBytes))
+                            : merge ? work(attendPage, { 0: binding, 1: query, 3: dims }, heads,
                                 summaryBinding(pages.length * partialBytes, summaryBytes)) : null,
                     };
                 }
                 function seed({ kv, first, rows }, start, end) {
                     if (end <= start) return;
-                    for (const [row, data] of history.range(start, end)) {
-                        const slot = (row - first) % rows, tail = Math.min(data.length, (rows - slot) * stride);
-                        device.queue.writeBuffer(kv, slot * bytes, data.subarray(0, tail));
-                        if (tail < data.length) device.queue.writeBuffer(kv, 0, data.subarray(tail));
+                    const shared = kv === slab?.buffer;
+                    if (shared) {
+                        const from = Math.max(start, Math.min(end, slab.end));
+                        decodeKv.reusedBytes += (from - start) * bytes;
+                        start = from;
                     }
+                    decodeKv.uploadedBytes += (end - start) * bytes;
+                    uploadGemmaKv(device, history, start, end, kv, shared ? slab.rows : rows, shared ? 0 : first);
                 }
                 function prepare(position, move) {
                     if (window) {
                         if (!current || (position >= current.rows && current.rows < window)) {
-                            const rows = Math.min(capacity, window, Math.max(kvPageRows, 2 ** Math.ceil(Math.log2(position + 1))));
-                            const next = makePage(0, rows);
+                            const reuse = !current && Boolean(slab);
+                            const rows = reuse ? slab.rows : gemmaRingRows(position, window, capacity);
+                            const next = makePage(0, rows, reuse);
                             // The ring grows only before its first wrap, so its old rows are contiguous.
                             if (current) move(current.kv, next.kv);
-                            else seed(next, Math.max(0, position - rows), position);
+                            else seed(next, Math.max(0, position - window), position);
                             current = next;
                         }
                     } else {
                         while (pages.length <= Math.floor(position / pageRows)) {
                             const first = pages.length * pageRows, rows = Math.min(pageRows, capacity - first);
-                            const page = makePage(first, rows);
+                            const page = makePage(first, rows, slab && first + rows <= slab.rows);
                             seed(page, first, Math.min(position, first + rows));
                             pages.push(page);
                         }
@@ -294,7 +303,7 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                     },
                     read(encoder, position, target, prefixBytes) {
                         const slot = window ? position % current.rows : position - current.first;
-                        encoder.copyBufferToBuffer(current.kv, slot * bytes, target, prefixBytes + readOffset, bytes);
+                        encoder.copyBufferToBuffer(current.kv, current.start + slot * bytes, target, prefixBytes + readOffset, bytes);
                     },
                     bytes, offset,
                 });
@@ -391,7 +400,7 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
             if (!full) {
                 // Return the unnormalized residual and the new prefix KV rows in one mapping.
                 // Keep the host histories untouched until submission and validation succeed.
-                return { capacity, destroy, kernel, prefixLayers: layers,
+                return { capacity, destroy, kernel, decodeKv, prefixLayers: layers,
                     async stepPrefix(id, position) {
                         const values = await runSingle(id, position, false);
                         if (!values) return null;
@@ -431,7 +440,7 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                 } };
             }
             return {
-                capacity, destroy, kernel,
+                capacity, destroy, kernel, decodeKv,
                 preferGreedyPairs: subgroup && canChain,
                 stepPair: canChain ? async (id, position, stop) => {
                     validateStep(id, position, 2);

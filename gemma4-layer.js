@@ -1,4 +1,5 @@
 import { createGemmaHistory, gemmaAttentionBounds } from "./gemma4-attention.js";
+import { gemmaMinFusedRows } from "./gemma4-prefill.js";
 import { rms } from "./flash-layer.js";
 import { gelu } from "./numeric.js";
 
@@ -119,7 +120,7 @@ export function createGemmaDecoder(kernels, model, targetHistory) {
     }
 
     async function prefillGroup(rows, start, positions) {
-        if (rows.length < 8) return null;
+        if (rows.length < gemmaMinFusedRows) return null;
         const layers = [];
         for (let index = start; index < Math.min(start + 4, model.layers.length); index++) {
             const layer = model.layers[index], history = histories[index], local = sliding[index];
@@ -153,7 +154,7 @@ export function createGemmaDecoder(kernels, model, targetHistory) {
         }
         const parameters = layerParameters(layer, local);
         let projected, fullLayer = false;
-        if (textPrefill && !targetHistory && rows.length >= 8 && (kernels.gemmaPrefillLayer || kernels.gemmaPrefillAttention) &&
+        if (textPrefill && !targetHistory && rows.length >= gemmaMinFusedRows && (kernels.gemmaPrefillLayer || kernels.gemmaPrefillAttention) &&
             positions.every((position, i) => position === history.end + i)) {
             const tensors = [...qkv, layer.tensor("attn_output")], options = { history, parameters, epsilon, attnScale };
             const residentPrefill = async () => {

@@ -168,6 +168,53 @@ export async function runGemmaProbe(device, signal) {
         if (!decoder) throw new Error("Gemma fixture did not activate the resident GPU path with a long reply budget.");
         return decoder;
     }
+    // Restore a nonzero prefix, cross a global page boundary and wrap the
+    // sliding ring inside prefill. The final row is intentionally unfused.
+    const handoffModel = { ...model, context: 1024 };
+    const source = createGemmaDecoder(cached, handoffModel), referenceDecoder = createGemmaDecoder(cpu, handoffModel);
+    for (const [i, history] of source.histories.entries()) {
+        const first = history.window ? prefix - history.window : 0;
+        const values = new Float32Array((prefix - first) * history.stride);
+        for (const [pos, page] of baseDecoder.histories[i].range(first, prefix)) values.set(page, (pos - first) * history.stride);
+        history.restore(first, values, prefix);
+        referenceDecoder.histories[i].restore(first, values, prefix);
+    }
+    const batch = 13, last = prefix + batch, total = last + 8;
+    const positions = Array.from({ length: batch }, (_, i) => prefix + i);
+    const rows = await Promise.all(positions.map((i) => source.begin(ids[i % ids.length])));
+    let handed, handoffError = 0;
+    cached.beginGemmaPrefill(last + 1, batch, { decodeTotal: total });
+    try {
+        const group = await source.prefillGroup(rows, 0, positions);
+        if (group?.count !== 2) throw new Error("Missing fused prefill for Gemma KV handoff.");
+        source.commit(last);
+        for (const pos of positions) await decode(referenceDecoder, ids[pos % ids.length], pos);
+        await decode(source, ids[1], last);
+        await decode(referenceDecoder, ids[1], last);
+        cached.releaseGemmaPrefillScratch(true);
+        handed = await cached.gemmaResident(handoffModel, source.histories, total);
+        const rowBytes = source.histories[0].stride * 4;
+        if (handed?.decodeKv.reusedBytes !== (last + model.shape.window - 1) * rowBytes ||
+            handed.decodeKv.uploadedBytes !== 2 * rowBytes) throw new Error("Unexpected Gemma KV handoff traffic.");
+        for (let pos = last + 1; pos < last + 4; pos++) {
+            const id = ids[pos % ids.length];
+            const actual = await handed.step(id, pos), expected = await decode(referenceDecoder, id, pos);
+            source.commit(pos + 1);
+            for (let j = 0; j < expected.length; j++) {
+                if (expected[j] !== actual[j]) handoffError = Math.max(handoffError, Math.abs(actual[j] - expected[j]));
+            }
+            for (const [i, history] of source.histories.entries()) {
+                const span = (h) => [...h.range(pos, pos + 1)].map(([, values]) => values);
+                handoffError = Math.max(handoffError, maxError(span(history), span(referenceDecoder.histories[i])));
+            }
+        }
+        if (!(handoffError < 2e-5)) throw new Error(`Gemma KV handoff changed logits or KV: ${handoffError}.`);
+        reports.push(`GPU KV handoff crossed a page and ring wrap, uploaded only the final row per layer ` +
+            `and matched scalar logits and KV (max error ${handoffError.toExponential(2)}).`);
+    } finally {
+        cached.releaseGemmaPrefillScratch();
+        handed?.destroy();
+    }
     let resident = await activateResident();
     let residentError = 0;
     const compare = (actual, expected) => {
@@ -299,7 +346,7 @@ export async function runGemmaProbe(device, signal) {
     }
     const reference = await capture(cpu), hybrid = await capture(partial);
     const partialError = Math.max(maxError(hybrid.scores, reference.scores), maxError(hybrid.kv, reference.kv));
-    if (hybrid.result.partialLayers !== 1 || hybrid.result.partialSteps !== 4 ||
+    if (!hybrid.result.decodeKv?.reusedBytes || hybrid.result.partialLayers !== 1 || hybrid.result.partialSteps !== 4 ||
         hybrid.result.tokenIds !== reference.result.tokenIds || !(partialError < 2e-5)) {
         throw new Error(`Partial Gemma decode changed tokens, scores or KV (max error ${partialError}).`);
     }

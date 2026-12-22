@@ -1,6 +1,7 @@
 import { sampleFlashToken } from "./flash-engine.js";
 import { gemmaKvBytes } from "./gemma4-attention.js";
 import { createGemmaDecoder, gemmaPrefillRows } from "./gemma4-layer.js";
+import { gemmaMinFusedRows } from "./gemma4-prefill.js";
 import { createGemmaTokenizer } from "./gemma4-tokenizer.js";
 import { WebGpuMemoryError } from "./gpu-dispatch.js";
 
@@ -119,10 +120,14 @@ export async function generateGemma(kernels, model, {
         onProgress?.({ stage, current, total: count, layer: model.layers.length, layers: model.layers.length });
         return decoder.logits(rows);
     }
-    let prefillKv;
+    const handoff = !draft && !gemmaMedia.length && maxTokens > 1 && Boolean(kernels.gemmaResident);
+    let prefillKv, decodeKv, completed = false;
     onPrefillStart?.(resumed);
     try {
-        if (!gemmaMedia.length && ids.length - position > textBatch) kernels.beginGemmaPrefill?.(ids.length, textBatch);
+        const remaining = ids.length - position;
+        if (!gemmaMedia.length && (remaining > textBatch || (handoff && remaining >= gemmaMinFusedRows))) {
+            kernels.beginGemmaPrefill?.(ids.length, textBatch, { decodeTotal: handoff ? total : 0 });
+        }
         while (position < ids.length) {
             const end = gemmaBatchEnd(position, ids.length, visionEnds, textBatch);
             const rows = await evaluate(ids.slice(position, end), position, "prefill", end, ids.length);
@@ -130,19 +135,9 @@ export async function generateGemma(kernels, model, {
             decoder.commit(position);
             if (end === ids.length) [hidden] = await decoder.features([rows.at(-1)]);
         }
-    } finally { prefillKv = kernels.releaseGemmaPrefillScratch?.(); }
-    onPrefillEnd?.();
-    if (checkpoint && !gemmaMedia.length && resumed !== position) {
-        try {
-            const saved = await checkpoint.write(model, ids, decoder, hidden);
-            onCheckpoint?.(saved ? `Saved a local KV checkpoint for ${position} prompt tokens.` :
-                "Disk KV checkpoint skipped: this prefix exceeds the 256 MiB disk limit.");
-        } catch (error) {
-            signal?.throwIfAborted();
-            onCheckpoint?.(`Could not save the disk KV checkpoint: ${error.message}`);
-        }
-    }
-    let [logits] = await output([hidden], "prefill", ids.length, ids.length);
+        completed = true;
+    } finally { prefillKv = kernels.releaseGemmaPrefillScratch?.(completed && handoff); }
+    let logits;
     const promptHidden = hidden;
     const sample = (row) => sampleFlashToken(row, temperature, { topP, minP, random });
     const text = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -153,7 +148,28 @@ export async function generateGemma(kernels, model, {
         generated++;
         onToken?.({ text: text.decode(tokenizer.bytes(id), { stream: true }), id, generated });
     }
+    async function startResident() {
+        const state = await kernels.gemmaResident(model, decoder.histories, total, onOptimization);
+        if (state?.decodeKv) {
+            decodeKv ??= { reusedBytes: 0, uploadedBytes: 0 };
+            decodeKv.reusedBytes += state.decodeKv.reusedBytes;
+            decodeKv.uploadedBytes += state.decodeKv.uploadedBytes;
+        }
+        return state;
+    }
     try {
+        onPrefillEnd?.();
+        if (checkpoint && !gemmaMedia.length && resumed !== position) {
+            try {
+                const saved = await checkpoint.write(model, ids, decoder, hidden);
+                onCheckpoint?.(saved ? `Saved a local KV checkpoint for ${position} prompt tokens.` :
+                    "Disk KV checkpoint skipped: this prefix exceeds the 256 MiB disk limit.");
+            } catch (error) {
+                signal?.throwIfAborted();
+                onCheckpoint?.(`Could not save the disk KV checkpoint: ${error.message}`);
+            }
+        }
+        [logits] = await output([hidden], "prefill", ids.length, ids.length);
         while (generated < maxTokens) {
             signal?.throwIfAborted();
             const id = pending ?? sample(logits);
@@ -171,7 +187,7 @@ export async function generateGemma(kernels, model, {
             }
             if (!draft && !gemmaMedia.length && kernels.gemmaResident && resident !== null) {
                 try {
-                    resident ??= await kernels.gemmaResident(model, decoder.histories, total, onOptimization);
+                    resident ??= await startResident();
                     if (resident) {
                         onProgress?.({ stage: "resident", current: generated + 1, total: maxTokens, prefixLayers: resident.prefixLayers });
                         if (chainGreedy && resident.preferGreedyPairs && resident.stepPair &&
@@ -200,7 +216,7 @@ export async function generateGemma(kernels, model, {
                                 // A tentative step may have overwritten sliding GPU rows. Start again from host KV.
                                 chainGreedy = false;
                                 resident.destroy();
-                                resident = await kernels.gemmaResident(model, decoder.histories, total, onOptimization);
+                                resident = await startResident();
                                 onOptimization?.("Greedy pair not committed; using the exact single-token path.");
                             }
                         }
@@ -281,6 +297,7 @@ export async function generateGemma(kernels, model, {
             }
         }
     } finally {
+        kernels.releaseGemmaHandoff?.();
         resident?.destroy();
     }
     const tail = text.decode();
@@ -293,6 +310,7 @@ export async function generateGemma(kernels, model, {
     return { generated, reason, promptTokens: ids.length, ...(stats ? { mtp: stats } : {}),
         ...(reusedPromptTokens ? { reusedPromptTokens } : {}),
         ...(prefillKv?.uploadedBytes || prefillKv?.reusedBytes ? { prefillKv } : {}),
+        ...(decodeKv ? { decodeKv } : {}),
         ...(partialSteps ? { partialSteps, partialLayers, residentKernel } : {}),
         ...(residentPairs ? { residentPairs } : {}),
         ...(residentSteps ? { residentSteps, residentKernel } : {}) };

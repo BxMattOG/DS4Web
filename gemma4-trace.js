@@ -6,7 +6,8 @@ import { generateGemma } from "./gemma4-engine.js";
 import { makeGemmaFixture } from "./gemma4-fixture.js";
 import { createWeightCache } from "./weight-cache.js";
 
-export async function traceGemma({ fullDepth = false, comparePrefill = false } = {}) {
+export async function traceGemma({ fullDepth = false, comparePrefill = false, compareHandoff = false } = {}) {
+    if (compareHandoff && comparePrefill) throw new Error("Choose one Gemma trace comparison at a time.");
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw new Error("A WebGPU adapter is required.");
     const { file, shape } = makeGemmaFixture({ fullDepth });
@@ -21,7 +22,7 @@ export async function traceGemma({ fullDepth = false, comparePrefill = false } =
             if (phase) phase.submits++;
             submit(commands);
         };
-        if (comparePrefill) {
+        if (comparePrefill || compareHandoff) {
             const write = device.queue.writeBuffer.bind(device.queue);
             device.queue.writeBuffer = (buffer, offset, data, start = 0, size) => {
                 if (phase?.writeBytes !== undefined) {
@@ -51,25 +52,30 @@ export async function traceGemma({ fullDepth = false, comparePrefill = false } =
         // The first 16 layers of the 48-layer schedule span two GPU submissions.
         const cases = fullDepth ? [[14 * 5184 + 2 * 6048, 16]]
             : [[0, 0], [6 * 1024, 1], [12 * 1024, 2], [4 * 1024 ** 2, "full"]];
-        const content = fullDepth && !comparePrefill ? "hello" : "hello ".repeat(24);
+        const content = fullDepth && !comparePrefill && !compareHandoff ? "hello" : "hello ".repeat(24);
         for (const [gpuLimit, prefix] of cases) {
             const cache = createWeightCache(device, { gpuLimit, ramLimit: 4 * 1024 ** 2 }, { signal });
             const kernels = await createFlashKernels(device, signal, cache);
             kernels.gemmaAttention = await createGemmaAttention(device, signal);
             const runs = ["cold", "warm"];
-            if (prefix && comparePrefill) runs.push("prefill control");
+            if (prefix && compareHandoff) runs.push("handoff control");
+            else if (prefix && comparePrefill) runs.push("prefill control");
             else if (prefix && prefix !== "full") runs.push("paged control");
             for (const run of runs) {
                 // Preserve the warm weight cache. Change one optimization per control.
                 const active = { ...kernels };
                 if (run === "paged control") active.gemmaResident = null;
+                if (run === "handoff control") {
+                    // Same prefill allocations and work. Force the decoder to seed from host KV.
+                    active.releaseGemmaPrefillScratch = () => kernels.releaseGemmaPrefillScratch(false);
+                }
                 if (run === "prefill control") {
-                    active.beginGemmaPrefill = (rows, batch) => kernels.beginGemmaPrefill(rows, batch, 0);
+                    active.beginGemmaPrefill = (rows, batch) => kernels.beginGemmaPrefill(rows, batch, { budget: 0 });
                 }
                 const ids = [], counts = {};
                 function begin(name) {
                     phase = counts[name] = { submits: 0, maps: 0 };
-                    if (comparePrefill && name === "prefill") phase.writeBytes = 0;
+                    if (compareHandoff || (comparePrefill && name === "prefill")) phase.writeBytes = 0;
                 }
                 const result = await generateGemma(active, model, {
                     signal, messages: [{ role: "user", content }], maxTokens: fullDepth ? 3 : 8,
@@ -95,6 +101,15 @@ export async function traceGemma({ fullDepth = false, comparePrefill = false } =
                         counts.prefill.writeBytes - warm.prefill.writeBytes !== saved ||
                         counts.prefill.submits !== warm.prefill.submits || counts.prefill.maps !== warm.prefill.maps) {
                         throw new Error(`Unexpected Gemma prefill traffic at ${gpuLimit} bytes.`);
+                    }
+                }
+                if (run === "handoff control") {
+                    const warm = results.at(-1), saved = warm.decodeKv?.reusedBytes;
+                    if (!saved || warm.decodeKv.uploadedBytes || result.decodeKv?.uploadedBytes !== saved ||
+                        counts.decode.writeBytes - warm.decode.writeBytes !== saved ||
+                        counts.prefill.writeBytes !== warm.prefill.writeBytes || counts.head.writeBytes !== warm.head.writeBytes ||
+                        counts.decode.submits !== warm.decode.submits || counts.decode.maps !== warm.decode.maps) {
+                        throw new Error(`Unexpected Gemma KV handoff traffic at ${gpuLimit} bytes.`);
                     }
                 }
                 results.push({ gpuLimit, run, ...result, ...counts });

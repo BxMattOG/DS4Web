@@ -1,4 +1,4 @@
-import { bindGemmaPrefillKv, createGemmaPrefillKv, gemmaPrefillSlabLimit } from "./gemma4-prefill.js";
+import { bindGemmaPrefillKv, createGemmaPrefillKv, gemmaMinFusedRows, gemmaPrefillSlabLimit } from "./gemma4-prefill.js";
 import { createGpuScratchPool, createVectorDispatch, loadComputeShader, storageLimit, WebGpuMemoryError, withGpuErrors, withStorageInputs } from "./gpu-dispatch.js";
 import { roundEven } from "./numeric.js";
 import { q8RowBytes } from "./q8-matvec.js";
@@ -267,7 +267,7 @@ export async function createFlashKernels(device, signal, weightCache) {
         }),
     };
     let prefillWeightLimit;
-    function canFuseGemma() {
+    function checkGemmaWeightCache() {
         const stats = weightCache?.stats();
         // A shrinking weight budget signals pressure even before an allocation fails.
         if (gemmaPipelines.prefillKv && stats.gpuLimit < prefillWeightLimit) {
@@ -276,21 +276,27 @@ export async function createFlashKernels(device, signal, weightCache) {
         }
         return Boolean(stats?.gpuBytes);
     }
+    function releaseGemmaHandoff() {
+        const stats = gemmaPipelines.prefillKv?.release();
+        gemmaPipelines.prefillKv = null;
+        return stats;
+    }
     return {
         matvecBatch,
-        beginGemmaPrefill(promptRows, batchRows, budget) {
+        beginGemmaPrefill(promptRows, batchRows, options = {}) {
+            const { budget, decodeTotal } = typeof options === "number" ? { budget: options } : options;
+            releaseGemmaHandoff();
             prefillWeightLimit = weightCache?.stats().gpuLimit;
             if (prefillWeightLimit) {
-                gemmaPipelines.prefillKv?.release();
-                gemmaPipelines.prefillKv = createGemmaPrefillKv(device, promptRows, batchRows, budget);
+                gemmaPipelines.prefillKv = createGemmaPrefillKv(device, promptRows, batchRows, budget, decodeTotal);
             }
         },
-        releaseGemmaPrefillScratch() {
+        releaseGemmaPrefillScratch(keepKv = false) {
             gemmaPipelines.prefillScratch?.clear();
-            const stats = gemmaPipelines.prefillKv?.release();
-            gemmaPipelines.prefillKv = null;
-            return stats;
+            if (keepKv && gemmaPipelines.prefillKv?.bytes) return gemmaPipelines.prefillKv.stats;
+            return releaseGemmaHandoff();
         },
+        releaseGemmaHandoff,
         gemmaPrefillRows: tiledPrefill && storageBytes >= 16 * 1024 ** 2 && workgroups >= 12288 ? 96 : undefined,
         async gemmaMatvec(tensor, inputs) {
             gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
@@ -301,17 +307,17 @@ export async function createFlashKernels(device, signal, weightCache) {
             return gemmaProjection.project(tensors, inputs, "parallel");
         },
         async gemmaPrefillAttention(tensors, inputs, options) {
-            if (!canFuseGemma()) return null;
+            if (!checkGemmaWeightCache()) return null;
             gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
             return gemmaProjection.project(tensors, inputs, "attention", options);
         },
         async gemmaPrefillLayer(tensors, inputs, options) {
-            if (!canFuseGemma()) return null;
+            if (!checkGemmaWeightCache()) return null;
             gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
             return gemmaProjection.project(tensors, inputs, "layer", options);
         },
         async gemmaPrefillLayers(layers, inputs) {
-            if (!canFuseGemma()) return null;
+            if (!checkGemmaWeightCache()) return null;
             gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
             return gemmaProjection.prefillLayers(layers, inputs);
         },
@@ -321,8 +327,14 @@ export async function createFlashKernels(device, signal, weightCache) {
         },
         async gemmaResident(model, histories, total, onOptimization) {
             if (!weightCache) return null;
-            const { createGemmaResident } = await import("./gemma4-resident.js");
-            return createGemmaResident(device, weightCache, gemmaPipelines, model, histories, total, signal, onOptimization);
+            try {
+                const { createGemmaResident } = await import("./gemma4-resident.js");
+                if (gemmaPipelines.prefillKv) checkGemmaWeightCache();
+                return await createGemmaResident(device, weightCache, gemmaPipelines, model, histories, total, signal, onOptimization);
+            } finally {
+                // A failed plan or a second initialization must start from host KV.
+                releaseGemmaHandoff();
+            }
         },
         async mistralFfn(up, down, inputs, clamp, routes) {
             mistralFfn ??= await createMistralFfn(device, module, signal, weightCache);
@@ -552,7 +564,7 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
         const first = Math.max(0, window ? end + 1 - window : 0);
         const kvBytes = (end + batch - first) * stride * 4;
         const qBytes = batch * (tensors[0].rows + 2) * 4, historyBytes = batch * stride * 4;
-        if (fusedUnavailable || (fullLayer && layerUnavailable) || batch < 8 || batch > groups ||
+        if (fusedUnavailable || (fullLayer && layerUnavailable) || batch < gemmaMinFusedRows || batch > groups ||
             device.limits.maxComputeInvocationsPerWorkgroup < 128 || device.limits.maxComputeWorkgroupSizeX < 128 ||
             width > 512 || width % 2 || !Number.isInteger(qHeads) || qHeads % heads || qHeads + 2 * heads > groups ||
             kvBytes > Math.min(max, gemmaPrefillSlabLimit) ||
