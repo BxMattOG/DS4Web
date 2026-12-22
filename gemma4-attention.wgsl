@@ -113,7 +113,10 @@ fn attend_prefill(group: vec3<u32>, lane: u32, query_rows: u32, page_rows: u32, 
     let q_row = group.y * (width * shape.y + 2u);
     let q_head = q_row + group.x * width;
     let kv_head = group.x / (shape.y / shape.z) * width;
-    if (lane == 0u) { span = page_span(group, q_row, arrayLength(&kv) / stride, false, false, page_rows); }
+    // Fused prefill supplies the exact causal span. Its sliding KV can wrap
+    // once inside the batch, including inside a group of four adjacent keys.
+    let rows = arrayLength(&kv) / stride;
+    if (lane == 0u) { span = page_span(group, q_row, rows, normalized, false, page_rows); }
     let visible = workgroupUniformLoad(&span);
     if (visible.x >= visible.y) { return; }
     for (var i = lane; i < width; i += 128u) { weighted[i] = 0.0; }
@@ -123,7 +126,9 @@ fn attend_prefill(group: vec3<u32>, lane: u32, query_rows: u32, page_rows: u32, 
     let row = lane / 32u;
     for (var first = visible.x; first < visible.y; first += 4u) {
         let count = min(4u, visible.y - first);
-        let key = (first + row - shape.w) * stride + kv_head;
+        var slot = first + row - shape.w;
+        if (normalized && slot >= rows) { slot -= rows; }
+        let key = slot * stride + kv_head;
         var dot = 0.0;
         if (row < count) {
             for (var i = part; i < width; i += 32u) {
@@ -148,6 +153,7 @@ fn attend_prefill(group: vec3<u32>, lane: u32, query_rows: u32, page_rows: u32, 
             // Apply the original ordered FP32 recurrence after scoring the rows in parallel.
             for (var r = 0u; r < count; r++) {
                 let scales = row_scales[r];
+                if (normalized && value >= rows * stride) { value -= rows * stride; }
                 sum = sum * scales.x + scales.y * kv[value];
                 value += stride;
             }

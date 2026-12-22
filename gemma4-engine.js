@@ -119,8 +119,10 @@ export async function generateGemma(kernels, model, {
         onProgress?.({ stage, current, total: count, layer: model.layers.length, layers: model.layers.length });
         return decoder.logits(rows);
     }
+    let prefillKv;
     onPrefillStart?.(resumed);
     try {
+        if (!gemmaMedia.length && ids.length - position > textBatch) kernels.beginGemmaPrefill?.(ids.length, textBatch);
         while (position < ids.length) {
             const end = gemmaBatchEnd(position, ids.length, visionEnds, textBatch);
             const rows = await evaluate(ids.slice(position, end), position, "prefill", end, ids.length);
@@ -128,7 +130,7 @@ export async function generateGemma(kernels, model, {
             decoder.commit(position);
             if (end === ids.length) [hidden] = await decoder.features([rows.at(-1)]);
         }
-    } finally { kernels.releaseGemmaPrefillScratch?.(); }
+    } finally { prefillKv = kernels.releaseGemmaPrefillScratch?.(); }
     onPrefillEnd?.();
     if (checkpoint && !gemmaMedia.length && resumed !== position) {
         try {
@@ -290,6 +292,7 @@ export async function generateGemma(kernels, model, {
     }
     return { generated, reason, promptTokens: ids.length, ...(stats ? { mtp: stats } : {}),
         ...(reusedPromptTokens ? { reusedPromptTokens } : {}),
+        ...(prefillKv?.uploadedBytes || prefillKv?.reusedBytes ? { prefillKv } : {}),
         ...(partialSteps ? { partialSteps, partialLayers, residentKernel } : {}),
         ...(residentPairs ? { residentPairs } : {}),
         ...(residentSteps ? { residentSteps, residentKernel } : {}) };
