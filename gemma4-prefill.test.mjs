@@ -4,6 +4,8 @@ import { loadModel } from "./flash-weights.js";
 import { createGemmaHistory } from "./gemma4-attention.js";
 import { generateGemma } from "./gemma4-engine.js";
 import { makeGemmaFixture } from "./gemma4-fixture.js";
+import { gemmaResidentKvPlan } from "./gemma4-resident.js";
+import { gemmaShape } from "./gemma4-weights.js";
 import { bindGemmaPrefillKv, createGemmaPrefillKv } from "./gemma4-prefill.js";
 
 globalThis.GPUBufferUsage ??= { STORAGE: 1, COPY_SRC: 2, COPY_DST: 4 };
@@ -15,7 +17,7 @@ function mockDevice() {
         return { data, size, destroyed: false, destroy() { this.destroyed = true; } };
     }
     const device = {
-        limits: { maxBufferSize: 256 * 1024 ** 2, maxStorageBufferBindingSize: 128 * 1024 ** 2 },
+        limits: { minStorageBufferOffsetAlignment: 256, maxBufferSize: 256 * 1024 ** 2, maxStorageBufferBindingSize: 128 * 1024 ** 2 },
         createBuffer({ size }) {
             const buffer = make(size);
             buffers.push(buffer);
@@ -186,5 +188,117 @@ test("generation releases prefill buffers before scoring and on cancellation", a
         if (abort) await assert.rejects(run, { name: "AbortError" });
         else await run;
         assert.deepEqual(events, [[73, 32], "release", ...(abort ? [] : ["head"])]);
+    }
+});
+
+test("decode takes ownership of compatible rings and global pages only once", () => {
+    const { device, make, buffers } = mockDevice();
+    const retained = createGemmaPrefillKv(device, 524, 32, undefined, 600);
+    const local = createGemmaHistory(1, 1, 11), global = createGemmaHistory(1, 1, 0);
+    const skipped = createGemmaHistory(1, 1, 0);
+    for (const history of [local, global, skipped]) {
+        append(history, 510);
+        const binding = bindGemmaPrefillKv(device, geometry(history, 13), make, retained);
+        if (history.window) {
+            // The restored prefix crosses physical slot zero before the new batch.
+            for (let pos = 500; pos < 510; pos++) {
+                const index = 2 * (pos % 24);
+                assert.deepEqual([...binding.buffer.data.slice(index, index + 2)], [pos + 1, -pos - 1]);
+            }
+        }
+        binding.commit();
+        append(history, 14); // One unfused row after the last GPU commit.
+    }
+    const owned = new Set(), selected = retained.takeForDecode([local, global], 600, 512, owned);
+    assert.deepEqual([...owned], buffers.slice(0, 2));
+    assert.equal(selected.get(local).rows, 24);
+    assert.equal(selected.get(global).rows, 600);
+    assert.equal(selected.get(global).end, 523);
+    assert.equal(retained.bytes, 0);
+    assert.equal(retained.takeForDecode([local, global], 600, 512, owned).size, 0);
+    retained.release();
+    assert.deepEqual(buffers.map((b) => b.destroyed), [false, false, true]);
+    for (const buffer of owned) buffer.destroy();
+});
+
+test("decode rejects stale, unrelated, incomplete or misaligned GPU histories", () => {
+    for (const reason of ["different", "stale", "gap", "uncommitted", "alignment", "short page", "disabled"]) {
+        const { device, make, buffers } = mockDevice();
+        const history = createGemmaHistory(1, 1, 0), other = createGemmaHistory(1, 1, 0);
+        if (reason === "alignment") device.limits.minStorageBufferOffsetAlignment = 8192;
+        if (reason === "short page") device.limits.maxStorageBufferBindingSize = 100 * 8;
+        const retained = createGemmaPrefillKv(device, 40, 40, undefined, reason === "disabled" ? 0 : 600);
+        const batch = reason === "gap" || reason === "disabled" ? 32 : 40;
+        const binding = bindGemmaPrefillKv(device, geometry(history, batch), make, retained);
+        if (reason !== "uncommitted") binding.commit();
+        append(history, reason === "stale" ? 39 : 40);
+        append(other, 40);
+        const owned = new Set(), selected = [reason === "different" ? other : history];
+        assert.equal(retained.takeForDecode(selected, 600, 512, owned).size, 0, reason);
+        assert.equal(owned.size, 0, reason);
+        assert.ok(buffers[0].destroyed, reason);
+    }
+});
+
+test("12B handoff keeps the planned decode capacity within the 1 GiB KV budget", () => {
+    const prompt = 4096, batch = 32, MiB = 1024 ** 2;
+    const { heads, sliding, widths, kvHeads, window } = gemmaShape;
+    for (const [layers, total, expected, liveMiB] of [[16, 4224, 16, 256], [48, 4224, 48, 768], [48, 12288, 8, 128]]) {
+        const { device } = mockDevice();
+        // Test the production dimensions without allocating any payload.
+        device.createBuffer = ({ size }) => ({ size, destroy() { this.destroyed = true; } });
+        const retained = createGemmaPrefillKv(device, prompt, batch, undefined, total);
+        const histories = sliding.slice(0, layers).map((local) => {
+            const width = widths[+local], stride = width * kvHeads[+local] * 2;
+            const history = { width, stride, window: local ? window : 0, end: 0 };
+            assert.ok(retained.acquire(geometry(history, batch), 1));
+            history.end = prompt;
+            retained.commit(history, prompt);
+            return history;
+        });
+        const { capacity, pageRows } = gemmaResidentKvPlan(histories, heads, device.limits, total);
+        assert.equal(capacity, total);
+        const owned = new Set(), selected = retained.takeForDecode(histories, capacity, pageRows, owned);
+        assert.equal(selected.size, expected);
+        // At full capacity there is no space for ring overlap. Only global pages carry over.
+        let live = 0, planned = 0;
+        for (const h of histories) {
+            const size = (n) => 4 * h.stride * Math.min(n, h.window || n);
+            if (selected.has(h)) live += size(prompt);
+            planned += Math.max(size(capacity), selected.get(h)?.buffer.size ?? 0);
+        }
+        assert.equal(live, liveMiB * MiB);
+        assert.ok(planned <= 1024 * MiB);
+        for (const buffer of owned) buffer.destroy();
+    }
+});
+
+test("single-batch handoff releases unclaimed KV on EOS, output failure or cancellation", async () => {
+    const { file, shape } = makeGemmaFixture(), model = await loadModel(file, shape);
+    for (const mode of ["eos", "error", "cancel"]) {
+        const events = [], control = new AbortController();
+        const run = generateGemma({
+            beginGemmaPrefill(prompt, batch, { decodeTotal }) { events.push([prompt, batch, decodeTotal]); },
+            releaseGemmaPrefillScratch(keep) { events.push(keep); },
+            releaseGemmaHandoff() { events.push("release"); },
+            gemmaResident() { assert.fail("Resident setup should not run"); },
+            gemmaMatvec(tensor, inputs) {
+                const rows = inputs.map(() => new Float32Array(tensor.rows));
+                if (tensor === model.head.tensor("token_embd")) {
+                    events.push("head");
+                    if (mode === "error") throw new Error("output failure");
+                    rows[0][1] = 10; // EOS
+                }
+                return rows;
+            },
+            gemmaAttention: (queries) => queries,
+        }, model, {
+            signal: control.signal, messages: [{ role: "user", content: "hello" }], maxTokens: 3,
+            onPrefillEnd() { if (mode === "cancel") control.abort(); },
+        });
+        if (mode === "eos") assert.equal((await run).reason, "eos");
+        else if (mode === "cancel") await assert.rejects(run, { name: "AbortError" });
+        else await assert.rejects(run, /output failure/);
+        assert.deepEqual(events, [[27, 32, 30], true, ...(mode === "cancel" ? [] : ["head"]), "release"]);
     }
 });

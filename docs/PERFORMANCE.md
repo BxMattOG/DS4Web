@@ -1,11 +1,11 @@
 # Gemma 4 12B performance review
 
-The review of [5957ee0](https://github.com/BxMattOG/DS4Web/tree/5957ee051190beaf80affe7edfb8e92c390aac03) identified a gap between the automatic GPU weight cache ceiling of 2 GiB and the 6.24 GiB needed for full Q4_0 residency. **Partial GPU decoding now runs automatically** when at least the first layer fits. At 2 GiB, up to 16 of 48 uniform Q4_0 layers can keep their intermediate results and KV on the GPU across decode steps. The remaining layers and output head still account for most of the weight traffic. [Fused text prefill](#1-reuse-kv-across-text-batches) now keeps eligible layers’ KV on the GPU between prompt batches.
+The review of [5957ee0](https://github.com/BxMattOG/DS4Web/tree/5957ee051190beaf80affe7edfb8e92c390aac03) identified a gap between the automatic GPU weight cache ceiling of 2 GiB and the 6.24 GiB needed for full Q4_0 residency. **Partial GPU decoding now runs automatically** when at least the first layer fits. At 2 GiB, up to 16 of 48 uniform Q4_0 layers can keep their intermediate results and KV on the GPU across decode steps. The remaining layers and output head still account for most of the weight traffic. [Fused text prefill](#1-reuse-kv-across-text-batches) keeps eligible layers’ KV on the GPU between prompt batches and [passes it directly into decoding](#gpu-kv-handoff).
 
 | Order | Experiment | Primary metric | Main risk |
 | --- | --- | --- | --- |
 | 1 | Benchmark partial decoding on real hardware against the same weight budget before this change | Decode tokens/s, mappings and KV uploads per step at the default budget | Stale state after eviction, cancellation or rewind |
-| 2 | Benchmark prefill KV reuse, then test handing the buffers to decode | Prefill tokens/s and bytes uploaded at 1K and 4K context | Memory pressure and ring wrap |
+| 2 | Benchmark KV reuse through the first decode step | Prefill tokens/s, second-token gap and upload bytes at 1K and 4K context | Memory pressure and ring wrap |
 | 3 | Overlap uncached weight reads, uploads and compute with bounded staging | File bytes, queue waits and latency on a partially cached model | Overshooting the memory budget |
 | 4 | Reuse device pipelines and layer constants across turns, then tune the packed matrix and attention kernels | Time to first token, second-token gap and warm throughput | Adapter-specific regressions |
 | 5 | Reduce resident KV readback and sampling overhead | Resident decode tokens/s, tail latency and output parity | Losing exact fallback and sampling semantics |
@@ -92,8 +92,8 @@ During a multi-batch text prompt, [fused prefill](../flash-kernels.js) can now k
 
 - **Global attention** appends rows in order. A layer needs the entire visible history in one storage binding. The limit is the smaller of 32 MiB and the device limit, or up to 8,192 rows for a 12B global layer. Once the next batch would exceed it, that layer releases its buffer and can continue through paged attention.
 - **Sliding attention** reserves up to `window − 1 + batch size` rows in a ring. For a 1,024-row window and a 32-row batch, 1,055 slots preserve the oldest row the first query can see while all 32 new rows are written. The [attention shader](../gemma4-attention.wgsl) reads across wraps in chronological order. A wrapped readback uses two copies into the same mapped buffer.
-- **Fallback and lifetime** depend on the host copy. Only a successful, validated batch advances the GPU position. First use after a restored prefix or a gap seeds the buffer from host pages. If the weight budget shrinks or a fused allocation fails, the engine releases retained KV and can reload the visible rows from the host. A failed allocation gets a retry without retained scratch. Cancellation and the end of prefill free remaining buffers.
-- **Memory** is capped at 1 GiB of retained GPU KV for the prompt, separate from weights, host history and temporary scratch. The group planner still limits the active KV span to 64 MiB. The engine reads new KV rows back for recovery and releases prefill buffers before scoring the first token. Resident decode seeds its own buffers from the host. Passing KV directly into decode remains a separate optimization.
+- **Fallback and lifetime** depend on the host copy. Only a successful, validated batch advances the GPU position. First use after a restored prefix or a gap seeds the buffer from host pages. If the weight budget shrinks or a fused allocation fails, the engine releases retained KV and can reload the visible rows from the host. A failed allocation gets a retry without retained scratch. Cancellation frees retained buffers. Successful prefill releases scratch space and can keep KV through first-token scoring.
+- **Memory** is capped at 1 GiB of retained GPU KV for the prompt, separate from weights, host history and temporary scratch. The group planner still limits the active KV span to 64 MiB. The engine still reads new KV rows back for recovery. When a reply can use the GPU handoff, prefill reserves room for the first decode step in sliding rings and rounds global storage up to a page boundary or the requested context length, whichever comes first.
 
 #### Measured transfers
 
@@ -102,8 +102,8 @@ The same warm weights and prompt were used twice, once with retention disabled a
 | Fixture | GPU weight cache | Prior KV uploaded without reuse | Prior KV uploaded with reuse | All prefill `writeBuffer` bytes without → with reuse | Peak retained KV |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 2 layers, 1 cached | 6 KiB | 1,792 B | 0 B | 67,000 → 65,208 | 4,992 B |
-| 2 layers, 2 cached | 12 KiB | 14,080 B | 0 B | 45,168 → 31,088 | 14,336 B |
-| 48 layers, 16 cached | 84,672 B | 49,664 B | 0 B | 1,223,232 → 1,173,568 | 88,576 B |
+| 2 layers, 2 cached | 12 KiB | 14,080 B | 0 B | 45,168 → 31,088 | 15,360 B |
+| 48 layers, 16 cached | 84,672 B | 49,664 B | 0 B | 1,223,232 → 1,173,568 | 89,344 B |
 
 The prior KV columns cover fused layers only. The trace independently counts bytes passed to `queue.writeBuffer` during prefill. The difference equals the reported reuse. Weight staging via mapped buffers, compute time and physical memory traffic are outside that measurement. Cold layers can still need a one-time upload. On the first 48-layer run, fused prefill uploaded 20,736 bytes and reused 28,928 bytes.
 
@@ -152,18 +152,49 @@ One ordinary text step on the [host-coordinated decoder](../gemma4-layer.js) map
 
 Even with some weights cached, [paged attention](../gemma4-attention.js) packs and uploads the visible history to answer the next query. At a 4,096-token visible context that payload is about 768 MiB across layers per step, in addition to the weight traffic. Page batching limits each individual allocation. It does not remove the repeated transfers.
 
+### GPU KV handoff
+
+For text replies with at least two requested tokens and no assistant, the [resident decoder](../gemma4-resident.js) can take ownership of buffers produced by [fused prefill](../gemma4-prefill.js). Even a single fused batch qualifies. This can eliminate the prompt KV upload between the first two tokens. It leaves the host mirror, weight transfers and per-step KV readback in place.
+
+- **Sliding layers** use the same physical slot for an absolute position in both phases. The ring may include extra rows to cover prefill overlap. Decode still attends to at most one window. The planner keeps a ring only when the extra space fits alongside the full planned decode capacity within 1 GiB.
+- **Global layers** bind aligned byte ranges of the prefill buffer as pages of up to 512 rows. Decode adds new pages as needed. Neither path needs a GPU copy to transfer ownership.
+- **Fallback** uses the matching host history. A final unfused batch of one to seven rows needs only its missing rows uploaded for a compatible layer. An exact prefix hit with no new prefill, incompatible buffers and retries after memory pressure can require a full host upload. Unselected buffers are freed when residency is decided. Early EOS, cancellation and errors release any remaining buffers.
+
+#### Measured decode startup transfers
+
+The [trace](../gemma4-trace.js) compares a warm run with a control that discards GPU KV after the same fused prefill. Both process 73 prompt tokens on SwiftShader with reduced-width matrices. The two-layer cases emit eight tokens and the 48-layer case emits three. Greedy token IDs, prefill and initial head write bytes, decode submissions and readback counts matched within each pair.
+
+| Resident layers and output head | GPU weight cache | Prompt KV uploaded from host, control → handoff | All decode `writeBuffer` bytes, control → handoff | Decode submits / maps |
+| --- | ---: | ---: | ---: | ---: |
+| 1 of 2, paged head | 6 KiB | 1,024 → 0 | 91,208 → 90,184 | 70 / 42 |
+| 2 of 2, paged head | 12 KiB | 10,368 → 0 | 21,936 → 11,568 | 14 / 14 |
+| 2 of 2, resident head | 4 MiB | 10,368 → 0 | 19,936 → 9,568 | 7 / 7 |
+| 16 of 48, paged head | 84,672 B | 33,024 → 0 | 398,032 → 365,008 | 570 / 260 |
+
+The reduction in `queue.writeBuffer` payloads matches the reported KV reuse exactly. These counts exclude mapped weight staging. They measure requested uploads, and hardware timing remains unverified. To reproduce, run the following from the idle app’s developer console.
+
+```js
+const { traceGemma } = await import("./gemma4-trace.js")
+console.log(await traceGemma({ compareHandoff: true }))
+console.log(await traceGemma({ compareHandoff: true, fullDepth: true }))
+```
+
+The [Gemma self-test](../gemma4-probe.js) restores 510 rows, fuses 13 more, then evaluates one row outside fusion. The decoder uploaded just that last row per layer. Over the next three steps the maximum absolute error against scalar logits and new KV was 7.15e-7. Separate tests with a 1,024-row sliding window crossed ring growth, global page growth and wrap boundaries. Six decode steps matched the host-upload control exactly for prompts ending at 126, 510, 1,094 and 1,222 rows.
+
+**12B estimate at 4,096 tokens.** If the first 16 layers have compatible prefill buffers, decode can avoid uploading `14 × 1,024 × 16 KiB + 2 × 4,096 × 4 KiB = 256 MiB` once per reply. For all 48 layers the corresponding estimate is 768 MiB. Short tails, partial fusion and memory pressure reduce the savings. For example, the [12B shape test](../gemma4-prefill.test.mjs) reserves all 12,288 decode slots in the 1 GiB plan. With no space left for sliding overlap, the eight global layers can still reuse 128 MiB at a 4,096-token prompt. To measure latency on hardware, compare with [the version before handoff](https://github.com/BxMattOG/DS4Web/tree/9f68934) at the same cache budget and record the second-token gap and peak memory.
+
 ### Partially resident path
 
 After the first token, [the planner](../gemma4-resident.js) starts at layer zero and stops at the first missing tile, unsupported projection format or capacity limit. It checks the weight cache without loading extra weights. Each included layer must have all its Q4_0 or Q8_0 projections cached and space for the next KV row. If the first layer is incomplete, the entire step uses paged WebGPU. Later cached tiles still help individual projections.
 
-1. Seed the selected sliding rings and global pages once from the host histories after prefill or prompt reuse. Keep them on the GPU for the reply.
+1. Take the selected sliding rings and global pages from prefill when possible. Upload any missing history from the host and keep the buffers on the GPU for the reply.
 2. Embed the token on the host. Recheck the cached tiles immediately before submission. Run the selected layers in groups of up to eight per submission, keeping intermediate activations on the GPU.
 3. Map one buffer containing the last selected layer's residual and each selected layer's newest KV row. Mirror the rows on the host so the existing decoder can resume. Run the remaining layers, final normalization and output head on the paged path. If all layers fit, only normalization and the head remain.
 4. Commit after scoring. On eviction or KV exhaustion, continue with paged execution. On a recoverable GPU allocation failure, discard any uncommitted rows, release resident state and retry the current input without sampling or emitting it again. Cancellation and validation errors propagate.
 
 For `n` resident layers and a paged head, the lower bound is `1 + 4 × (48 − n) + 1` mappings per step. The first mapping crosses the layer boundary and the last reads the head. Longer histories can require more attention mappings. Fully resident decoding has its own output path.
 
-**12B example, calculated from tensor shapes.** At 2 GiB, 16 fully cached Q4_0 layers would reduce the lower bound from 193 to 130 mappings. Those layers comprise 14 sliding and two global layers. At 4,096 visible tokens that is 256 MiB of KV that can stay on device between steps. Each step reads back 232 KiB of new KV plus a 15 KiB residual for this prefix. The host still stores all layers' histories. The initial upload, pipeline setup and uncached weights can dominate short replies.
+**12B example, calculated from tensor shapes.** At 2 GiB, 16 fully cached Q4_0 layers would reduce the lower bound from 193 to 130 mappings. Those layers comprise 14 sliding and two global layers. At 4,096 visible tokens that is 256 MiB of KV that can stay on device between steps. Each step reads back 232 KiB of new KV plus a 15 KiB residual for this prefix. The host still stores all layers' histories. Pipeline setup, uncached weights and any remaining initial uploads can dominate short replies.
 
 To isolate this change, compare with [the previous version](https://github.com/BxMattOG/DS4Web/tree/ac3b41a) using the same model, prompt, device and weight cache budget. Check the actual layer and step counts in Diagnostics. Disabling the weight cache changes both synchronization and weight transfers.
 
@@ -171,7 +202,7 @@ To isolate this change, compare with [the previous version](https://github.com/B
 
 Full residency in [`createGemmaResident`](../gemma4-resident.js) requires Q4_0 or Q8_0 for every projection and the output head, a complete set of GPU weight tiles, compatible device limits and space for the next KV row. Media and assistant turns bypass both resident decode modes. A tied head permits on-device embedding. The [worker](../probe-worker.js) requests subgroups only for a fixed 32-lane adapter with the required feature and WGSL support.
 
-- **Resident initialization** follows the first emitted token. It loads shader modules, builds pipelines and bind groups, allocates state and seeds KV. `generateGemma` destroys the resident state at the end of each reply. Cache immutable modules and pipelines per device, keyed by constants and feature set. Reuse safe static bindings until eviction or device loss. Measure the first-to-second-token gap and peak memory separately from later tokens.
+- **Resident initialization** follows the first emitted token. It loads shader modules, builds pipelines and bind groups, allocates state and reuses or seeds KV. `generateGemma` destroys the resident state at the end of each reply. Cache immutable modules and pipelines per device, keyed by constants and feature set. Reuse safe static bindings until eviction or device loss. Measure the first-to-second-token gap and peak memory separately from later tokens.
 - To maintain the **host KV mirror**, each step submits six eight-layer groups, copies the new KV for all 48 layers and maps a combined result. Compact greedy selection reduces a 1 MiB logits row to 4 KiB of candidates, but still returns 672 KiB of KV. Greedy pairing can reduce the score component to 16 bytes per step and share a mapping across two steps. The KV copy remains. Test asynchronous double-buffered host snapshots with bounded lag. Never release the only valid copy of a dirty page. Require eviction, wrap, cancellation and rejected-pair tests before delaying a commit.
 - **Submission overhead** includes scanning the resident tile map and encoding the layer passes again at each step. Test fewer submits per token and a cache generation counter to avoid rebuilding tile lists when unchanged. Preserve synchronous validation before submission, cooperative cancellation and watchdog headroom on slower devices.
 - The **resident attention** path already splits longer histories into 32-row tiles and merges the summaries on device. Benchmark tile width and the current 128-row threshold across short and long histories. The portable [attention shader](../gemma4-attention.wgsl) performs a barrier-based reduction for each key. A subgroup variant should retain the portable fallback and compare logits around ring wrap and global page transitions.
@@ -202,6 +233,7 @@ The optional assistant shares target histories and proposes one token. The targe
 | --- | --- |
 | Prefill | Newly evaluated rows divided by time from the end of prefix restoration through final prompt features and scratch release. Includes embedding reads, compilation during this phase and transfers. Excludes tokenizer setup, checkpoint writes and the output head. A complete prefix hit skips the rate. |
 | Fused prefill KV | Bytes of prior KV reused on the GPU or uploaded from host history for fused batches. Peak retained KV counts live persistent prefill buffers. Paged attention, new rows and the decode phase are excluded. |
+| Decode startup KV | Live prompt KV bytes reused directly from the GPU and bytes uploaded from host history when initializing resident layers. Counts include successful reinitializations. Subsequent token writes and host readbacks are separate. |
 | Worker time to first token | Start of `runGeneration` through the first generated token ID. Includes model setup inside that function, prompt work, any disk verification, initial output head and sampling. Excludes worker startup, device acquisition, main-thread media decoding, UI paint and API transport. |
 | Decode | `(generated − 1) / seconds from first to last emitted token ID`. Includes resident startup and draft work between emissions. Excludes final EOS evaluation and cleanup. Requires two output tokens. Paired tokens may arrive together. |
 | Second token gap | Time from the first to second token ID. A large gap with a fast later stream warrants checking resident setup or the first draft. |
