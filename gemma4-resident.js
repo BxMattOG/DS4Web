@@ -1,7 +1,6 @@
 import { flashRowBytes, Q4_0, Q8_0 } from "./flash-kernels.js";
-import { weightSize } from "./weight-cache.js";
 import { kvPageRows } from "./gemma4-attention.js";
-import { filterGemmaLogits, gemmaEmbedding, gemmaFrequencies, gemmaGreedyCandidate, gemmaGreedyToken } from "./gemma4-layer.js";
+import { filterGemmaLogits, gemmaEmbedding, gemmaFrequencies, gemmaGreedyCandidate, gemmaGreedyToken, gemmaLayerTensors } from "./gemma4-layer.js";
 import { loadComputeShader, storageLimit, withGpuErrors } from "./gpu-dispatch.js";
 
 const gpuKvBudget = 1024 ** 3;
@@ -30,42 +29,56 @@ export function gemmaResidentKvPlan(histories, heads, limits, total) {
     return { capacity: low, pageRows, partialBytes };
 }
 
-export async function createGemmaResident(device, cache, pipelines, model, histories, total, signal, onOptimization) {
+// The weight cache already enforces its byte budget, including tile padding. Only
+// admit complete layers that are there now. Probe calls do not count as traffic.
+export async function planGemmaResident(model, histories, total, limits, cache, tileRows) {
+    const { shape, head } = model, max = storageLimit(limits);
+    const plans = [];
+    let historyBytes = 0, layers = 0, kv;
+    if (Math.ceil(Math.max(shape.hidden, shape.embedding) / 128) > limits.maxComputeWorkgroupsPerDimension) return null;
+
+    async function admit(tensors) {
+        const batch = [];
+        for (const tensor of tensors) {
+            if (tensor.type !== Q4_0 && tensor.type !== Q8_0) return false;
+            const stride = flashRowBytes(tensor.type, tensor.columns), tile = tileRows(stride);
+            if (tile < 1) return false;
+            batch.push({ tensor, rows: tensor.rows, stride, tile });
+        }
+        if (!await cache.useResidentBatch(batch)) return false;
+        plans.push(...batch);
+        return true;
+    }
+
+    for (const [i, layer] of model.layers.entries()) {
+        const bytes = historyBytes + 4 * histories[i].stride;
+        if (bytes + 4 * shape.embedding > max) break;
+        const next = gemmaResidentKvPlan(histories.slice(0, i + 1), shape.heads, limits, total);
+        if (histories[i].end >= next.capacity || !await admit(gemmaLayerTensors(layer, shape.sliding[i]))) break;
+        kv = next;
+        historyBytes = bytes;
+        layers++;
+    }
+    if (!layers) return null;
+    const full = layers === model.layers.length && historyBytes + 4 * shape.vocab <= max &&
+        await admit([head.tensor(model.tied ? "token_embd" : "output")]);
+    return { layers, full, plans, historyBytes, ...kv };
+}
+
+export async function createGemmaResident(device, cache, pipelines, model, allHistories, total, signal, onOptimization) {
     const { shape, head } = model, { embedding, hidden, heads, widths, vocab, epsilon } = shape;
-    const outputWeight = head.tensor(model.tied ? "token_embd" : "output");
-    const tensors = model.layers.flatMap((layer, i) => [
-        "attn_q", "attn_k", ...(shape.sliding[i] ? ["attn_v"] : []), "attn_output", "ffn_gate", "ffn_up", "ffn_down",
-    ].map((name) => layer.tensor(name)));
-    tensors.push(outputWeight);
-    if (!tensors.every(({ type }) => type === Q4_0 || type === Q8_0)) {
-        onOptimization?.("Paged decode: resident Gemma requires Q4_0 or Q8_0 for every projection and the output head.");
+    const plan = await planGemmaResident(model, allHistories, total, device.limits, cache, pipelines.tileRows);
+    if (!plan) {
+        onOptimization?.("Using paged decode. The first layer needs cached Q4_0/Q8_0 weights and space for GPU KV.");
         return null;
     }
-    const plans = tensors.map((tensor) => {
-        const stride = flashRowBytes(tensor.type, tensor.columns);
-        return { tensor, rows: tensor.rows, stride, tile: pipelines.tileRows(stride) };
-    });
+    const { layers, full, plans, historyBytes, capacity, pageRows, partialBytes } = plan;
+    const histories = allHistories.slice(0, layers);
     const max = storageLimit(device.limits), limit = device.limits.maxComputeWorkgroupsPerDimension;
-    const logitsBytes = vocab * 4;
+    const outputBytes = (full ? vocab : embedding) * 4;
     const candidateGroups = Math.ceil(vocab / 1024), candidateBytes = candidateGroups * 16;
-    const compactGreedy = candidateBytes < logitsBytes && candidateGroups <= limit &&
+    const compactGreedy = full && candidateBytes < outputBytes && candidateGroups <= limit &&
         device.limits.maxComputeInvocationsPerWorkgroup >= 128 && device.limits.maxComputeWorkgroupSizeX >= 128;
-    const historyBytes = histories.reduce((bytes, history) => bytes + 4 * history.stride, 0);
-    if ((logitsBytes + historyBytes) > max || Math.ceil(Math.max(hidden, embedding) / 128) > limit ||
-        plans.some(({ tile }) => tile < 1)) {
-        onOptimization?.("Paged decode: the device limits are too small for resident Gemma.");
-        return null;
-    }
-    if (!await cache.useResidentBatch(plans)) {
-        const bytes = plans.reduce((sum, { rows, stride }) => sum + rows * stride, 0);
-        onOptimization?.(`Paged decode: the GPU cache does not contain all ${weightSize(bytes)} of Gemma projection weights.`);
-        return null;
-    }
-    const { capacity, pageRows, partialBytes } = gemmaResidentKvPlan(histories, heads, device.limits, total);
-    if (histories.some(({ end }) => end >= capacity)) {
-        onOptimization?.(`Prompt fills the resident Gemma KV limit (${capacity} context tokens); using paged decode.`);
-        return null;
-    }
     const paged = partialBytes > 0 && capacity > pageRows;
     const tilePageBytes = partialBytes * (pageRows / tileRows);
     const ringScratchBytes = Math.max(0, ...histories.filter(({ window }) => window).map(({ width, window }) =>
@@ -132,7 +145,7 @@ export async function createGemmaResident(device, cache, pipelines, model, histo
                 tiled ? compile(attention, "gemma_attend_ring_tiles", tileConstants) : null,
                 tiled ? compile(attention, "gemma_attend_page_tiles", tileConstants) : null,
                 tiled ? compile(attention, "gemma_merge_tiles", tileConstants) : null,
-                model.tied ? compile(resident, "gemma_embed") : null,
+                full && model.tied ? compile(resident, "gemma_embed") : null,
                 compactGreedy ? compile(resident, "gemma_greedy_candidates") : null,
             ]);
             const [global, local] = await Promise.all([gemmaFrequencies(model, false), gemmaFrequencies(model, true)]);
@@ -140,10 +153,10 @@ export async function createGemmaResident(device, cache, pipelines, model, histo
                 frequencies, data: new Float32Array(2 * frequencies.length),
                 buffer: allocate(8 * frequencies.length, storage | io),
             }));
-            const x = allocate(embedding * 4, storage | io);
+            const x = allocate(embedding * 4, storage | io | (full ? 0 : copy));
             const embedParams = embed ? allocate(16, uniform | io) : null;
-            const embedData = Uint32Array.of(0, outputWeight.type, 0, 0);
-            new Float32Array(embedData.buffer)[3] = Math.sqrt(embedding);
+            const embedData = embed ? Uint32Array.of(0, plans.at(-1).tensor.type, 0, 0) : null;
+            if (embed) new Float32Array(embedData.buffer)[3] = Math.sqrt(embedding);
             const embedGroups = [];
             const normalized = allocate(embedding * 4, storage), projected = allocate(embedding * 4, storage);
             const qLength = Math.max(...widths) * heads, kvLength = Math.max(...histories.map(({ stride }) => stride / 2));
@@ -152,13 +165,16 @@ export async function createGemmaResident(device, cache, pipelines, model, histo
             const scratchBytes = tiled ? tileScratchBytes : paged ? Math.ceil(capacity / pageRows) * partialBytes : 0;
             const partials = scratchBytes ? allocate(scratchBytes, storage) : null;
             const gate = allocate(hidden * 4, storage), up = allocate(hidden * 4, storage);
-            const logits = allocate(logitsBytes, storage | copy);
-            const readback = allocate(logitsBytes + historyBytes, GPUBufferUsage.MAP_READ | io);
+            const output = full ? allocate(outputBytes, storage | copy) : x;
+            const readback = allocate(outputBytes + historyBytes, GPUBufferUsage.MAP_READ | io);
             const candidates = greedyPick ? allocate(candidateBytes, storage | copy) : null;
             const greedyReadback = candidates ? allocate(candidateBytes + historyBytes, GPUBufferUsage.MAP_READ | io) : null;
-            const mask = new Uint32Array(Math.ceil(vocab / 32));
-            for (const id of model.suppressed) mask[id >>> 5] |= 1 << (id & 31);
-            const pick = greedyPick ? work(greedyPick, { 0: logits, 15: upload(mask), 16: candidates }, candidateGroups) : null;
+            let pick;
+            if (greedyPick) {
+                const mask = new Uint32Array(Math.ceil(vocab / 32));
+                for (const id of model.suppressed) mask[id >>> 5] |= 1 << (id & 31);
+                pick = work(greedyPick, { 0: output, 15: upload(mask), 16: candidates }, candidateGroups);
+            }
             const positionBuffer = allocate(16, uniform | io), normalizedParams = upload(Float32Array.of(epsilon, 1, 0, 0), uniform);
             const activate = work(gelu, { 0: up, 2: gate }, Math.ceil(hidden / 128));
             const alignment = Math.max(16, device.limits.minUniformBufferOffsetAlignment), layout = packed.getBindGroupLayout(0);
@@ -189,7 +205,7 @@ export async function createGemmaResident(device, cache, pipelines, model, histo
             }
             const blocks = [];
             let offset = 0;
-            for (const [i, layer] of model.layers.entries()) {
+            for (const [i, layer] of model.layers.slice(0, layers).entries()) {
                 signal?.throwIfAborted();
                 const history = histories[i], { width, window, heads: kvHeads, stride } = history, bytes = stride * 4;
                 const sliding = shape.sliding[i];
@@ -284,7 +300,9 @@ export async function createGemmaResident(device, cache, pipelines, model, histo
                 });
                 offset += bytes;
             }
-            const finish = [normalize(norm, x, normalized, await head.vector("output_norm")), project(normalized, logits)];
+            const finish = full ? [
+                normalize(norm, x, normalized, await head.vector("output_norm")), project(normalized, output),
+            ] : [];
             async function mapFloats(target) {
                 await target.mapAsync(GPUMapMode.READ);
                 try { return new Float32Array(target.getMappedRange()).slice(); }
@@ -338,7 +356,7 @@ export async function createGemmaResident(device, cache, pipelines, model, histo
                     for (let i = first; i < end; i++) blocks[i].dispatch(pass, weights, position);
                     if (last) {
                         for (const step of finish) step(pass, weights);
-                        if (score !== logits) pick(pass);
+                        if (score !== output) pick(pass);
                         reduce?.(pass);
                     }
                     pass.end();
@@ -353,6 +371,38 @@ export async function createGemmaResident(device, cache, pipelines, model, histo
                     histories[i].append(position, values.subarray(at, at + half), values.subarray(at + half, at + 2 * half));
                 }
             }
+            async function runSingle(id, position, compact) {
+                validateStep(id, position);
+                const row = embed ? null : await gemmaEmbedding(model, id);
+                const target = compact ? greedyReadback : readback;
+                const scoreBytes = compact ? candidateBytes : outputBytes;
+                return withGpuErrors(device, "Gemma resident step", async () => {
+                    const submitted = await cache.useResidentBatch(plans, (weights) => {
+                        prepare(position);
+                        let readEmbedding;
+                        if (embed) readEmbedding = readTied(id, weights);
+                        else device.queue.writeBuffer(x, 0, row);
+                        enqueue(position, weights, readEmbedding, target, compact ? candidates : output, scoreBytes);
+                    });
+                    return submitted ? mapFloats(target) : null;
+                });
+            }
+            const kernel = subgroup ? "32-lane subgroups" : "portable single-token";
+            if (!full) {
+                // Return the unnormalized residual and the new prefix KV rows in one mapping.
+                // Keep the host histories untouched until submission and validation succeed.
+                return { capacity, destroy, kernel, prefixLayers: layers,
+                    async stepPrefix(id, position) {
+                        const values = await runSingle(id, position, false);
+                        if (!values) return null;
+                        signal?.throwIfAborted();
+                        if (values.some((value) => !Number.isFinite(value))) throw new Error("Nonfinite Gemma resident prefix.");
+                        appendKv(position, values, embedding);
+                        return values.subarray(0, embedding);
+                    },
+                };
+            }
+
             const pickBytes = 16, pairStride = pickBytes + historyBytes;
             const canChain = Boolean(embed && pick && 2 * pairStride <= max);
             let chainState;
@@ -363,7 +413,7 @@ export async function createGemmaResident(device, cache, pipelines, model, histo
                 const { tile, stride, rows } = plans.at(-1), tiles = Math.ceil(rows / tile);
                 const choice = allocate(pickBytes, storage | copy);
                 const indirect = allocate(tiles * 12, storage | GPUBufferUsage.INDIRECT);
-                const params = Uint32Array.of(tile, stride, outputWeight.type, embedData[3]);
+                const params = Uint32Array.of(tile, stride, embedData[1], embedData[3]);
                 const chain = upload(params, uniform);
                 const target = allocate(2 * pairStride, GPUBufferUsage.MAP_READ | io);
                 const choose = work(select, { 16: candidates, 17: choice, 18: indirect, 19: chain });
@@ -381,8 +431,7 @@ export async function createGemmaResident(device, cache, pipelines, model, histo
                 } };
             }
             return {
-                capacity, destroy,
-                kernel: subgroup ? "32-lane subgroups" : "portable single-token",
+                capacity, destroy, kernel,
                 preferGreedyPairs: subgroup && canChain,
                 stepPair: canChain ? async (id, position, stop) => {
                     validateStep(id, position, 2);
@@ -415,24 +464,10 @@ export async function createGemmaResident(device, cache, pipelines, model, histo
                     return { next };
                 } : null,
                 async step(id, position, greedy = false) {
-                    validateStep(id, position);
-                    const row = embed ? null : await gemmaEmbedding(model, id);
                     const compact = greedy && pick;
-                    const target = compact ? greedyReadback : readback;
-                    const scoreBytes = compact ? candidateBytes : logitsBytes;
-                    const values = await withGpuErrors(device, "Gemma resident step", async () => {
-                        const submitted = await cache.useResidentBatch(plans, (weights) => {
-                            prepare(position);
-                            let readEmbedding;
-                            if (embed) readEmbedding = readTied(id, weights);
-                            else device.queue.writeBuffer(x, 0, row);
-                            enqueue(position, weights, readEmbedding, target, compact ? candidates : logits, scoreBytes);
-                        });
-                        if (!submitted) return null;
-                        return mapFloats(target);
-                    });
+                    const values = await runSingle(id, position, compact);
                     if (!values) return null;
-                    const scoreLength = scoreBytes / 4;
+                    const scoreLength = compact ? candidateBytes / 4 : vocab;
                     if (values.subarray(greedy ? scoreLength : 0).some((value) => !Number.isFinite(value))) {
                         throw new Error("Nonfinite Gemma resident decode result.");
                     }
@@ -443,7 +478,7 @@ export async function createGemmaResident(device, cache, pipelines, model, histo
                         if (next === null) {
                             const rawScores = await withGpuErrors(device, "Gemma greedy tie readback", async () => {
                                 const encoder = device.createCommandEncoder();
-                                encoder.copyBufferToBuffer(logits, 0, readback, 0, logitsBytes);
+                                encoder.copyBufferToBuffer(output, 0, readback, 0, outputBytes);
                                 device.queue.submit([encoder.finish()]);
                                 return mapFloats(readback);
                             });

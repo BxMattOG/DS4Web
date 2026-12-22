@@ -86,6 +86,12 @@ export async function gemmaEmbedding(model, id) {
     return (await model.head.vector("token_embd", id)).map((value) => value * scale);
 }
 
+// Projection order is shared by the fused prefill and resident decode passes.
+export function gemmaLayerTensors(layer, local) {
+    return ["attn_q", "attn_k", ...(local ? ["attn_v"] : []), "attn_output",
+        "ffn_gate", "ffn_up", "ffn_down"].map((name) => layer.tensor(name));
+}
+
 export function createGemmaDecoder(kernels, model, targetHistory) {
     const { shape, head } = model, { embedding, epsilon, widths, sliding } = shape;
     const histories = sliding.map((local) => targetHistory
@@ -118,8 +124,7 @@ export function createGemmaDecoder(kernels, model, targetHistory) {
         for (let index = start; index < Math.min(start + 4, model.layers.length); index++) {
             const layer = model.layers[index], history = histories[index], local = sliding[index];
             if (!positions.every((position, i) => position === history.end + i)) break;
-            const tensors = ["attn_q", "attn_k", ...(local ? ["attn_v"] : []), "attn_output",
-                "ffn_gate", "ffn_up", "ffn_down"].map((name) => layer.tensor(name));
+            const tensors = gemmaLayerTensors(layer, local);
             layers.push({ tensors, history, prepare: () => ({ epsilon, parameters: layerParameters(layer, local),
                 attnScale: layer.vector("attn_norm") }) });
         }

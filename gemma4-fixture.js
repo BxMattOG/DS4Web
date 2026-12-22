@@ -37,13 +37,14 @@ function meta(key, value) {
     return out;
 }
 
-export function makeGemmaFixture({ badShape = false } = {}) {
+export function makeGemmaFixture({ badShape = false, fullDepth = false } = {}) {
     const tokens = ["<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>", "<|think|>", "<|channel>", "<channel|>",
         "<|image>", "<image|>", "<|audio>", "<audio|>", "<|image|>", "<|audio|>", "<|video|>",
         ...Array.from({ length: 256 }, (_, i) => `<0x${i.toString(16).toUpperCase().padStart(2, "0")}>`),
         "\u2581", "\n", "\n\n", ...Array.from({ length: 94 }, (_, i) => String.fromCharCode(i + 33)), "he", "hel", "hell", "hello"];
-    const shape = { ...gemmaShape, embedding: 32, hidden: 64, layers: 2, heads: 4, widths: [16, 8], kvHeads: [1, 2],
-        window: 8, context: 512, sliding: [true, false], vocab: tokens.length };
+    const sliding = fullDepth ? gemmaShape.sliding : [true, false];
+    const shape = { ...gemmaShape, embedding: 32, hidden: 64, layers: sliding.length, heads: 4, widths: [16, 8], kvHeads: [1, 2],
+        window: 8, context: 512, sliding, vocab: tokens.length };
     const assistantShape = { ...shape, embedding: 16, hidden: 32, softcap: 0, targetWidth: shape.embedding };
     const mediaShape = { patch: 3, pos: 16, audio: 32, embedding: shape.embedding, epsilon: shape.epsilon };
     const random = fixtureRandom(), typed = (spec, type) => ({ ...spec, type, stride: flashRowBytes(type, spec.dims[0]) });

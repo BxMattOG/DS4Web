@@ -268,6 +268,40 @@ export async function runGemmaProbe(device, signal) {
     }
     reports.push("Gemma partial and exact in-memory KV prefixes preserved greedy tokens.");
     const output = model.head.tensor("token_embd"), draftHead = assistant.head.tensor("token_embd");
+    // Only the first layer fits. Start beyond the tiled attention threshold and wrap its ring.
+    const smallCache = createWeightCache(device, { gpuLimit: 6 * 1024, ramLimit: 0 }, { signal });
+    const partial = await createFlashKernels(device, signal, smallCache);
+    partial.gemmaAttention = gpu.gemmaAttention;
+    const longPrompt = [{ role: "user", content: "hello ".repeat(52) }];
+    async function capture(kernels) {
+        const scores = [], promptCache = {};
+        const result = await run({ ...kernels, async gemmaMatvec(tensor, rows) {
+            const out = await kernels.gemmaMatvec(tensor, rows);
+            if (tensor === output) scores.push(out[0].slice());
+            return out;
+        } }, { messages: longPrompt, promptCache });
+        const kv = promptCache.prefix.decoder.histories.flatMap((h) =>
+            [...h.range(result.promptTokens, h.end)].map(([, values]) => values));
+        return { result, scores, kv, promptCache };
+    }
+    const reference = await capture(cpu), hybrid = await capture(partial);
+    const partialError = Math.max(maxError(hybrid.scores, reference.scores), maxError(hybrid.kv, reference.kv));
+    if (hybrid.result.partialLayers !== 1 || hybrid.result.partialSteps !== 4 ||
+        hybrid.result.tokenIds !== reference.result.tokenIds || !(partialError < 2e-5)) {
+        throw new Error(`Partial Gemma decode changed tokens, scores or KV (max error ${partialError}).`);
+    }
+    const sampling = { messages: longPrompt, temperature: 0.7, random: () => 0.4 };
+    const sampled = await run(cpu, sampling);
+    const evicted = await run(partial, { ...sampling, promptCache: hybrid.promptCache,
+        onProgress({ stage, current }) {
+            if (stage === "resident" && current === 3) smallCache.releaseGpu();
+        } });
+    if (evicted.reusedPromptTokens !== evicted.promptTokens || evicted.partialSteps !== 1 ||
+        evicted.tokenIds !== sampled.tokenIds || evicted.reason !== sampled.reason) {
+        throw new Error("Partial Gemma decode changed sampled tokens after rewind and GPU weight eviction.");
+    }
+    reports.push(`Partial Gemma decode matched scalar logits and KV (max error ${partialError.toExponential(2)}) ` +
+        "and preserved sampled tokens after prompt reuse and eviction.");
     const targetId = [model.tokens.indexOf("!"), model.tokens.indexOf("?")], omit = model.specialIds[1];
     function scripted(accepts) {
         let n = 0;
