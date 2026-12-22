@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DS4 Chat</title>
+  <script>
+    (() => {
+      const param = new URLSearchParams(window.location.search).get("scoutTheme");
+      const theme =
+        param || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      document.documentElement.setAttribute("data-theme", theme);
+    })();
+  </script>
+  <style>
+    :root {
+      color-scheme: light;
+      --cp-bg: #f7f4ef;
+      --cp-bg-elevated: #fcfbf8;
+      --cp-surface: #ffffff;
+      --cp-surface-soft: #f5f5f5;
+      --cp-border: #dedede;
+      --cp-border-strong: #919191;
+      --cp-text: #242424;
+      --cp-text-muted: #5c5c5c;
+      --cp-text-soft: #6f6f6f;
+      --cp-accent: #b11f4b;
+      --cp-accent-hover: #9a1a41;
+      --cp-accent-soft: rgba(177, 31, 75, 0.08);
+      --cp-accent-fg: #ffffff;
+      --cp-success: #16a34a;
+      --cp-danger: #dc2626;
+      --cp-warning: #f59e0b;
+      --cp-link: #0078d4;
+      --cp-shadow: 0 18px 48px rgba(0, 0, 0, 0.12);
+      --cp-overlay: rgba(255, 255, 255, 0.8);
+      --cp-panel: rgba(255, 255, 255, 0.86);
+      --cp-panel-strong: rgba(255, 255, 255, 0.96);
+      --cp-sheen: rgba(255, 255, 255, 0.55);
+      --cp-highlight: rgba(177, 31, 75, 0.12);
+    }
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --cp-bg: #3d3b3a;
+      --cp-bg-elevated: #343231;
+      --cp-surface: #292929;
+      --cp-surface-soft: #2e2e2e;
+      --cp-border: #474747;
+      --cp-border-strong: #5f5f5f;
+      --cp-text: #dedede;
+      --cp-text-muted: #919191;
+      --cp-text-soft: #b0b0b0;
+      --cp-accent: #fd8ea1;
+      --cp-accent-hover: #fb7b91;
+      --cp-accent-soft: rgba(253, 142, 161, 0.14);
+      --cp-accent-fg: #1a1a1a;
+      --cp-success: #4ade80;
+      --cp-danger: #f87171;
+      --cp-warning: #fbbf24;
+      --cp-link: #4da6ff;
+      --cp-shadow: 0 18px 48px rgba(0, 0, 0, 0.32);
+      --cp-overlay: rgba(41, 41, 41, 0.88);
+      --cp-panel: rgba(41, 41, 41, 0.72);
+      --cp-panel-strong: rgba(41, 41, 41, 0.96);
+      --cp-sheen: rgba(255, 255, 255, 0.04);
+      --cp-highlight: rgba(253, 142, 161, 0.12);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--cp-bg);
+      color: var(--cp-text);
+      font: 1rem/1.5 "Segoe UI", Aptos, Calibri, -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    [hidden] { display: none !important; }
+    main {
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+      width: min(100%, 60rem);
+      height: 100dvh;
+      min-height: 30rem;
+      margin: auto;
+      padding: 1.5rem 1rem 1rem;
+    }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: 1.25rem; line-height: 1.2; }
+    h2 { font-size: 1.125rem; }
+    p { color: var(--cp-text-muted); }
+    label { display: grid; gap: 0.25rem; }
+    button, input, textarea, select, .model-picker {
+      min-width: 0;
+      font: inherit;
+      border: 1px solid var(--cp-border);
+      border-radius: 0.625rem;
+      padding: 0.5rem 0.75rem;
+    }
+    input, textarea, select { background: var(--cp-bg-elevated); color: var(--cp-text); }
+    input[type="file"], input[type="number"] { width: 100%; }
+    input[type="checkbox"] { accent-color: var(--cp-accent); }
+    textarea { width: 100%; resize: vertical; max-height: 30dvh; }
+    button, .model-picker {
+      display: inline-flex;
+      justify-content: center;
+      align-items: center;
+      gap: 0.5rem;
+      min-height: 2.5rem;
+      cursor: pointer;
+      color: var(--cp-accent-fg);
+      background: var(--cp-accent);
+      border-color: transparent;
+      font-weight: 600;
+    }
+    button:hover:enabled, .model-picker:not(:has(input:disabled)):hover { background: var(--cp-accent-hover); }
+    button:disabled, .model-picker:has(input:disabled) { cursor: default; opacity: 0.55; }
+    :focus-visible, .model-picker:focus-within { outline: 2px solid var(--cp-accent); outline-offset: 2px; }
+    .secondary {
+      color: var(--cp-text);
+      background: var(--cp-surface-soft);
+      border-color: var(--cp-border);
+    }
+    button.secondary:hover:enabled { background: var(--cp-bg-elevated); }
+    .sr-only {
+      position: absolute;
+      width: 1px !important;
+      height: 1px;
+      padding: 0;
+      border: 0;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+    svg { width: 1rem; height: 1rem; flex: none; }
+    .row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+    .topbar, .brand, .model-bar, .composer-actions, .dialog-header {
+      display: flex;
+      gap: 0.75rem;
+      align-items: center;
+    }
+    .topbar, .model-bar, .composer-actions, .dialog-header { justify-content: space-between; }
+    .brand { min-width: 0; }
+    .brand-mark, .empty-mark {
+      display: grid;
+      place-items: center;
+      flex: none;
+      color: var(--cp-accent);
+      background: var(--cp-accent-soft);
+      border-radius: 0.625rem;
+    }
+    .brand-mark { width: 2.5rem; height: 2.5rem; font-size: 0.875rem; font-weight: 750; }
+    .eyebrow { font-size: 0.75rem; font-weight: 600; color: var(--cp-text-muted); }
+    .chat {
+      display: flex;
+      flex: 1;
+      flex-direction: column;
+      min-height: 0;
+      background: var(--cp-surface);
+      border: 1px solid var(--cp-border);
+      border-radius: 16px;
+    }
+    .model-bar { padding: 0.75rem 1rem; border-bottom: 1px solid var(--cp-border); }
+    .model-info { min-width: 0; }
+    #model-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--cp-text); font-size: 0.9rem; font-weight: 600; }
+    .model-picker { position: relative; flex: none; font-size: 0.875rem; }
+    #conversation {
+      min-height: 0;
+      flex: 1;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      padding: 1rem clamp(1rem, 4vw, 2.5rem);
+    }
+    .empty {
+      display: grid;
+      justify-items: center;
+      align-content: center;
+      gap: 0.5rem;
+      min-height: 100%;
+      text-align: center;
+    }
+    .empty-mark { width: 3rem; height: 3rem; margin-bottom: 0.5rem; }
+    .empty-mark svg { width: 1.5rem; height: 1.5rem; }
+    .empty h2 { font-size: clamp(1.125rem, 3vw, 1.5rem); }
+    .empty p { max-width: 29rem; text-wrap: pretty; }
+    #chat-log { list-style: none; margin: 0; padding: 0.5rem 0; display: grid; gap: 1.25rem; }
+    .message { min-width: 0; max-width: min(100%, 43rem); display: grid; gap: 0.25rem; justify-items: start; }
+    .message.user { justify-self: end; justify-items: end; max-width: min(90%, 38rem); }
+    .sender { padding: 0 0.25rem; font-size: 0.75rem; color: var(--cp-text-muted); font-weight: 650; }
+    .bubble {
+      min-width: 0;
+      max-width: 100%;
+      padding: 0.625rem 0.875rem;
+      border-radius: 0.625rem;
+      background: var(--cp-surface-soft);
+      color: var(--cp-text);
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
+    }
+    .user .bubble { background: var(--cp-accent-soft); }
+    .bubble:empty { display: none; }
+    .message-note { font-size: 0.8rem; color: var(--cp-text-muted); overflow-wrap: anywhere; }
+    .message-note[data-state="fail"] { color: var(--cp-danger); }
+    .composer { display: grid; gap: 0.5rem; padding: 0.75rem 1rem; border-top: 1px solid var(--cp-border); }
+    #prompt { resize: none; min-height: 3.5rem; }
+    .composer-actions .row { min-width: 0; }
+    .quiet { font-size: 0.8rem; color: var(--cp-text-muted); }
+    #chat-status { min-height: 1.25rem; overflow-wrap: anywhere; }
+    #attachment-summary { max-height: 6rem; overflow-y: auto; }
+    .attachment-list { min-width: 0; max-width: 100%; display: flex; flex-wrap: wrap; gap: 0.25rem; overflow-wrap: anywhere; }
+    .attachment-list span { background: var(--cp-surface-soft); border-radius: 0.625rem; padding: 0.25rem 0.5rem; font-size: 0.8rem; }
+    footer { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+    footer button { font-size: 0.8rem; min-height: 2rem; padding: 0.25rem 0.625rem; }
+    dialog {
+      width: min(35rem, calc(100% - 2rem));
+      max-height: calc(100dvh - 2rem);
+      padding: 1rem;
+      color: var(--cp-text);
+      background: var(--cp-surface);
+      border: 1px solid var(--cp-border);
+      border-radius: 16px;
+      overflow: auto;
+    }
+    dialog::backdrop { background: var(--cp-overlay); }
+    .dialog-header { margin-bottom: 0.75rem; }
+    .stack { display: grid; gap: 0.75rem; min-width: 0; }
+    .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem; }
+    .inline { display: flex; align-items: center; gap: 0.5rem; }
+    details { background: var(--cp-bg-elevated); border: 1px solid var(--cp-border); border-radius: 0.625rem; padding: 0.625rem 0.75rem; }
+    details[open] > summary { margin-bottom: 0.625rem; }
+    summary { cursor: pointer; font-weight: 600; }
+    #result, #reply {
+      margin: 0;
+      padding: 1rem;
+      background: var(--cp-surface-soft);
+      border: 1px solid var(--cp-border);
+      border-radius: 0.625rem;
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
+      font: 0.875rem/1.5 Consolas, "Courier New", Courier, monospace;
+    }
+    #result[data-state="pass"] { border-color: var(--cp-success); }
+    #result[data-state="fail"] { border-color: var(--cp-danger); }
+    @media (max-width: 32rem) {
+      main { gap: 0.5rem; padding: 0.75rem 0.5rem 0.5rem; }
+      .topbar { padding: 0 0.25rem; }
+      .topbar .secondary { font-size: 0.875rem; padding-inline: 0.625rem; }
+      .model-bar, .composer { padding-inline: 0.75rem; }
+      #conversation { padding-inline: 0.75rem; }
+      .desktop-hint { display: none; }
+    }
+    @media (max-width: 23rem) {
+      .brand-mark { display: none; }
+      .fields { grid-template-columns: minmax(0, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">DS</span>
+        <div><h1>DS4 Chat</h1><p class="eyebrow">Local WebGPU</p></div>
+      </div>
+      <div class="row">
+        <button type="button" id="new-chat" class="secondary" disabled>New chat</button>
+        <button type="button" class="secondary" data-open="settings" data-lock>Settings</button>
+      </div>
+    </header>
+    <section class="chat" aria-label="Chat">
+      <div class="model-bar">
+        <div class="model-info"><p class="eyebrow">Local model</p><p id="model-name">No model selected</p></div>
+        <label class="model-picker">
+          <span id="model-action" aria-hidden="true">Choose model</span>
+          <input id="weights" class="sr-only" type="file" aria-label="Choose model weights" aria-describedby="model-name"
+            accept=".gguf,.part1,.part2" multiple data-lock>
+        </label>
+      </div>
+      <div id="conversation" role="region" aria-label="Conversation" tabindex="0">
+        <div id="empty-chat" class="empty">
+          <span class="empty-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round">
+              <path d="M4 4h16v12H9l-5 4z"/><path d="M8 9h8m-8 3h5"/>
+            </svg>
+          </span>
+          <h2>Chat with your local model</h2>
+          <p id="empty-hint">Choose a GGUF file to start. For split models, select all parts together.</p>
+        </div>
+        <ol id="chat-log" aria-label="Messages" hidden></ol>
+      </div>
+      <form id="generate" class="composer">
+        <label class="sr-only" for="prompt">Message</label>
+        <textarea id="prompt" rows="2" placeholder="Message your local model" aria-describedby="composer-hint"></textarea>
+        <div id="attachment-summary" class="row" hidden>
+          <div id="attachment-names" class="attachment-list"></div>
+          <button type="button" id="clear-attachments" class="secondary" data-lock>Clear attachments</button>
+        </div>
+        <div class="composer-actions">
+          <div class="row">
+            <button type="button" class="secondary" data-open="attachments" data-lock>Attach</button>
+            <span id="composer-hint" class="quiet desktop-hint">Enter to send. Shift+Enter for a new line.</span>
+          </div>
+          <button type="submit" id="start-generation" disabled>Send</button>
+          <button type="button" id="stop-generation" class="secondary" hidden>Stop</button>
+        </div>
+        <p id="chat-status" class="quiet" role="status">Choose a local model to start.</p>
+      </form>
+    </section>
+    <footer>
+      <p class="quiet">Inference runs on this device. Chats reset on reload.</p>
+      <button type="button" class="secondary" data-open="diagnostics">Diagnostics</button>
+    </footer>
+    <dialog id="settings" aria-labelledby="settings-title">
+      <div class="dialog-header">
+        <h2 id="settings-title">Settings</h2>
+        <button type="button" class="secondary" data-close>Done</button>
+      </div>
+      <div class="stack">
+        <label>System prompt (optional) <textarea id="system" rows="2"></textarea></label>
+        <div class="fields">
+          <label>Max new tokens <input id="max-tokens" type="number" min="1" step="1" value="128" required></label>
+          <label>Temperature <input id="temperature" type="number" min="0" step="0.1" value="0" required></label>
+        </div>
+        <label class="inline"><input id="thinking" type="checkbox"> Thinking mode</label>
+        <details>
+          <summary>Weight memory</summary>
+          <div class="stack">
+            <p id="weight-memory-hint">Leave both limits blank for automatic budgeting. Enter 0 to disable a cache. Missing weights are read from SSD.</p>
+            <div class="fields">
+              <label>GPU weight cache (GiB) <input id="gpu-weight-cache" type="number" min="0" step="any" placeholder="Auto" aria-describedby="weight-memory-hint"></label>
+              <label>RAM weight cache (GiB) <input id="ram-weight-cache" type="number" min="0" step="any" placeholder="Auto" aria-describedby="weight-memory-hint"></label>
+            </div>
+          </div>
+        </details>
+        <details>
+          <summary>Model-specific options</summary>
+          <div class="stack">
+            <div class="fields">
+              <label>V4.1 reasoning effort (0-100) <input id="think-level" type="number" min="0" max="100" step="1" value="75" required></label>
+              <label>Mistral reasoning effort
+                <select id="mistral-effort"><option value="low">Low</option><option value="high" selected>High</option><option value="max">Max</option></select>
+              </label>
+            </div>
+            <label class="inline"><input id="mistral-mtp" type="checkbox"> Mistral 5 speculative decoding (MTP)</label>
+            <label>Gemma MTP assistant GGUF (optional) <input id="gemma-assistant" type="file" accept=".gguf"></label>
+            <label class="inline"><input id="gemma-kv" type="checkbox"> Save and reuse a text prompt KV checkpoint on this device</label>
+            <p>Disk KV verifies the entire model file once per selection. Browser storage holds the saved prompt tokens and KV.</p>
+          </div>
+        </details>
+      </div>
+    </dialog>
+    <dialog id="attachments" aria-labelledby="attachments-title">
+      <div class="dialog-header">
+        <h2 id="attachments-title">Attachments</h2>
+        <button type="button" class="secondary" data-close>Done</button>
+      </div>
+      <div class="stack">
+        <p>Attachments apply to the next message only. Reattach a file if you want the model to refer to it again.</p>
+        <label>Image file(s) <input id="images" type="file" accept="image/*" multiple data-lock></label>
+        <label>Separate vision GGUF <input id="vision-weights" type="file" accept=".gguf" data-lock></label>
+        <p class="quiet">Mistral 5 and Qwen4 use their built-in encoders by default. Select the matching separate projector or encoder when the model requires it. For Gemma, this projector also handles audio and video.</p>
+        <label>Gemma audio clip (up to 30 seconds) <input id="gemma-audio" type="file" accept="audio/*" data-lock></label>
+        <label>Gemma video clip (sampled frames, no soundtrack) <input id="gemma-video" type="file" accept="video/*" data-lock></label>
+      </div>
+    </dialog>
+    <dialog id="diagnostics" aria-labelledby="diagnostics-title">
+      <div class="dialog-header">
+        <h2 id="diagnostics-title">Diagnostics</h2>
+        <button type="button" class="secondary" data-close>Done</button>
+      </div>
+      <div class="stack">
+        <div id="result" role="status" data-state="idle">Ready.</div>
+        <button type="button" id="stop-diagnostic" class="secondary" hidden>Stop</button>
+        <pre id="reply" aria-label="Generated text from diagnostics or API" hidden></pre>
+        <details>
+          <summary>Synthetic self-tests</summary>
+          <div class="stack">
+            <p>No model files are required for these checks.</p>
+            <div class="row">
+              <button type="button" id="self-test" class="secondary" data-self-test="kernel">Run self-test</button>
+              <button type="button" id="layer-test" class="secondary" data-self-test="layer">Run layer 3 self-test</button>
+              <button type="button" id="generation-test" class="secondary" data-self-test="flash">Run generation self-test</button>
+              <button type="button" id="v41-test" class="secondary" data-self-test="v41">Run V4.1 generation self-test</button>
+              <button type="button" id="deepseek-vision-test" class="secondary" data-self-test="deepseek-vision">Run DeepSeek vision self-test</button>
+              <button type="button" id="glm-test" class="secondary" data-self-test="glm">Run GLM generation self-test</button>
+              <button type="button" id="glm-vision-test" class="secondary" data-self-test="glm-vision">Run GLM vision self-test</button>
+              <button type="button" id="mistral-test" class="secondary" data-self-test="mistral">Run Mistral generation self-test</button>
+              <button type="button" id="mistral-mtp-test" class="secondary" data-self-test="mistral-mtp">Run Mistral MTP self-test</button>
+              <button type="button" id="vision-test" class="secondary" data-self-test="mistral-vision">Run Mistral vision self-test</button>
+              <button type="button" id="qwen-test" class="secondary" data-self-test="qwen">Run Qwen generation self-test</button>
+              <button type="button" id="qwen-vision-test" class="secondary" data-self-test="qwen-vision">Run Qwen vision self-test</button>
+              <button type="button" id="gemma-test" class="secondary" data-self-test="gemma">Run Gemma 4 self-test</button>
+            </div>
+          </div>
+        </details>
+        <details>
+          <summary>Local weight diagnostics</summary>
+          <form id="local-test" class="stack">
+            <p>Check up to 128 rows of a named Q8_0 tensor, or run layer 3 with a synthetic residual.</p>
+            <label>Tensor name <input id="tensor-name" type="text" value="output.weight" required></label>
+            <div class="row">
+              <button type="submit" id="run-local" class="secondary" data-lock>Check tensor</button>
+              <button type="button" id="run-layer-file" class="secondary" data-lock>Run layer 3 from file</button>
+            </div>
+          </form>
+        </details>
+        <details>
+          <summary>Gemma loopback API</summary>
+          <div class="stack">
+            <p>Start the server with <code>--gemma-api</code>, select Gemma weights, and connect this tab with the bearer token printed by the server. The API accepts local text chat requests only.</p>
+            <label>Local API bearer token <input id="gemma-api-token" type="password" autocomplete="off"></label>
+            <div><button type="button" id="gemma-api-toggle" class="secondary">Connect local API</button></div>
+            <p id="gemma-api-status" aria-live="polite">Disconnected.</p>
+          </div>
+        </details>
+        <div><button type="button" id="clear-gemma-kv" class="secondary" data-lock>Delete Gemma disk checkpoint</button></div>
+      </div>
+    </dialog>
+  </main>
+  <script type="module" src="./chat-ui.js"></script>
+</body>
+</html>

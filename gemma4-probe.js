@@ -1,0 +1,306 @@
+import { createGemmaAttention, createGemmaHistory } from "./gemma4-attention.js";
+import { generateGemma } from "./gemma4-engine.js";
+import { makeGemmaFixture, gemmaScalarProjection } from "./gemma4-fixture.js";
+import { bindGemmaCheckpoint } from "./gemma4-kv.js";
+import { encodeGemmaAudio, encodeGemmaImage, loadGemmaMedia } from "./gemma4-media.js";
+import { createFlashKernels, flashRowBytes, Q4_0, Q8_0 } from "./flash-kernels.js";
+import { fixtureRandom, packedWeights } from "./flash-fixture.js";
+import { loadModel } from "./flash-weights.js";
+import { loadGemmaAssistant } from "./gemma4-weights.js";
+import { gelu } from "./numeric.js";
+import { createGemmaDecoder } from "./gemma4-layer.js";
+import { createWeightCache } from "./weight-cache.js";
+
+function scalarAttention(queries, history, ranges) {
+    return queries.map((query, r) => {
+        const output = new Float32Array(query.length), groups = query.length / history.width / history.heads;
+        const data = [...history.range(...ranges[r])].map(([, data]) => data);
+        for (let h = 0; h < query.length / history.width; h++) {
+            const keys = [], vals = [], start = h * history.width, kv = Math.floor(h / groups) * history.width;
+            for (const page of data) for (let i = 0; i < page.length; i += history.stride) {
+                let dot = 0;
+                for (let j = 0; j < history.width; j++) dot += page[i + kv + j] * query[start + j];
+                keys.push(dot);
+                const at = i + kv + history.stride / 2;
+                vals.push(page.subarray(at, at + history.width));
+            }
+            const peak = Math.max(...keys), mass = keys.map((x) => Math.exp(x - peak)), sum = mass.reduce((a, b) => a + b, 0);
+            for (let j = 0; j < history.width; j++) {
+                output[start + j] = vals.reduce((a, v, i) => a + v[j] * mass[i], 0) / sum;
+            }
+        }
+        return output;
+    });
+}
+
+function maxError(a, b) {
+    if (a.length !== b.length || a.some((row, i) => row.length !== b[i].length)) return Infinity;
+    return a.reduce((error, row, i) => row.reduce((max, x, j) => Math.max(max, Math.abs(x - b[i][j])), error), 0);
+}
+
+export async function runGemmaProbe(device, signal) {
+    const fixture = makeGemmaFixture();
+    const model = await loadModel(fixture.file, fixture.shape);
+    const assistant = await loadGemmaAssistant(fixture.assistantFile, model, fixture.assistantShape);
+    const gpu = await createFlashKernels(device, signal);
+    gpu.gemmaAttention = await createGemmaAttention(device, signal);
+    const cpu = { gemmaMatvec: gemmaScalarProjection, gemmaAttention: scalarAttention };
+    const reports = [];
+    for (const [type, name] of [[Q4_0, "Q4_0"], [Q8_0, "Q8_0"]]) {
+        const columns = 96, rows = 7, stride = flashRowBytes(type, columns);
+        const data = packedWeights({ id: "weight", type, dims: [columns, rows], stride }, fixtureRandom());
+        const tensor = { type, columns, rows, readRows: async (start, count) => data.subarray(start * stride, (start + count) * stride) };
+        const input = Array.from({ length: 9 }, (_, r) => Float32Array.from({ length: columns }, (_, i) => Math.sin(r + i)));
+        const single = await gpu.gemmaMatvec(tensor, input.slice(0, 1));
+        const batch = await gpu.gemmaMatvec(tensor, input);
+        const reference = await gemmaScalarProjection(tensor, input);
+        const error = Math.max(maxError(single, reference.slice(0, 1)), maxError(batch, reference));
+        if (!(error < 1e-6)) throw new Error(`Gemma packed ${name} projection differs from the scalar result: ${error}.`);
+        reports.push(`Gemma packed ${name} matched scalar projections for decode and batched rows (max error ${error.toExponential(2)}).`);
+    }
+    const [gate, up, down] = ["ffn_gate", "ffn_up", "ffn_down"].map((name) => model.layers[0].tensor(name));
+    const inputs = Array.from({ length: 5 }, (_, j) => Float32Array.from({ length: model.shape.embedding }, (_, i) => Math.cos(j + i * 0.3)));
+    const gates = await gemmaScalarProjection(gate, inputs), ups = await gemmaScalarProjection(up, inputs);
+    const intermediate = gates.map((g, r) => g.map((v, i) => gelu(v, true) * ups[r][i]));
+    const ffnError = maxError(await gpu.gemmaFfn(gate, up, down, inputs), await gemmaScalarProjection(down, intermediate));
+    if (!(ffnError < 1e-6)) throw new Error(`Gemma GPU feed-forward differs from the scalar result: ${ffnError}.`);
+    reports.push(`GPU feed-forward matched the scalar gated activation (max error ${ffnError.toExponential(2)}).`);
+    const qkv = ["attn_q", "attn_k", "attn_v"].map((name) => model.layers[0].tensor(name));
+    const grouped = await gpu.gemmaQkv(qkv, inputs);
+    const qkvError = Math.max(...await Promise.all(qkv.map(async (tensor, i) =>
+        maxError(grouped[i], await gemmaScalarProjection(tensor, inputs)))));
+    if (!(qkvError < 1e-6)) throw new Error(`Gemma grouped QKV differs from scalar projections: ${qkvError}.`);
+    reports.push(`Grouped QKV matched scalar projections (max error ${qkvError.toExponential(2)}).`);
+    const cache = createWeightCache(device, { gpuLimit: 4 * 1024 * 1024, ramLimit: 0 }, { signal });
+    const cached = await createFlashKernels(device, signal, cache);
+    cached.gemmaAttention = gpu.gemmaAttention;
+    // This window forces ring growth, a new global page, and a wrap on adjacent steps.
+    const extended = { ...model, shape: { ...model.shape, window: 513 } };
+    const baseDecoder = createGemmaDecoder(cpu, extended), cachedDecoder = createGemmaDecoder(cached, extended);
+    async function decode(decoder, id, pos) {
+        let rows = [await decoder.begin(id)];
+        for (const [i, layer] of model.layers.entries()) rows = await decoder.block(layer, rows, i, [pos]);
+        decoder.commit(pos + 1);
+        return (await decoder.logits(await decoder.features(rows)))[0];
+    }
+    const ids = [model.specialIds[0], ...Array.from({ length: 11 }, (_, i) => 16 + 17 * i)];
+    for (let i = 0; i < 5; i++) {
+        await decode(baseDecoder, ids[i], i);
+        await decode(cachedDecoder, ids[i], i);
+    }
+    let fusedLayers = 0, fullLayers = 0, fusedError = 0;
+    const fused = createGemmaDecoder({ ...cached, async gemmaPrefillAttention(...args) {
+        const result = await cached.gemmaPrefillAttention(...args);
+        if (result) fusedLayers++;
+        return result;
+    }, async gemmaPrefillLayer(...args) {
+        // Compare attention-only on the first batch and the full layer on its continuation.
+        if (args[2].history.end === 0) return null;
+        const result = await cached.gemmaPrefillLayer(...args);
+        if (result) fullLayers++;
+        return result;
+    } }, model);
+    const host = createGemmaDecoder(gpu, model);
+    const acrossLayers = createGemmaDecoder(cached, model);
+    let crossLayerError = 0;
+    for (const [first, count] of [[0, 9], [9, 13]]) {
+        const positions = Array.from({ length: count }, (_, i) => first + i);
+        let expected = await Promise.all(positions.map((i) => host.begin(ids[i % ids.length])));
+        const group = await acrossLayers.prefillGroup(expected, 0, positions);
+        if (group?.count !== model.layers.length) throw new Error("Gemma fixture did not chain both resident layers.");
+        let actual = expected;
+        for (const [index, layer] of model.layers.entries()) {
+            expected = await host.block(layer, expected, index, positions);
+            actual = await fused.block(layer, actual, index, positions, undefined, true);
+            const span = (decoder) => [...decoder.histories[index].range(first, first + count)].map(([, values]) => values);
+            fusedError = Math.max(fusedError, maxError(actual, expected), maxError(span(fused), span(host)));
+            crossLayerError = Math.max(crossLayerError, maxError(span(acrossLayers), span(host)));
+        }
+        crossLayerError = Math.max(crossLayerError, maxError(group.rows, expected));
+        host.commit(first + count);
+        fused.commit(first + count);
+        acrossLayers.commit(first + count);
+    }
+    if (fusedLayers !== model.layers.length || fullLayers !== model.layers.length || !(fusedError < 2e-5)) {
+        throw new Error(`Resident prefill output or new KV differs from the host path: ${fusedError}, ${fusedLayers} attention-only and ${fullLayers} full layers.`);
+    }
+    const global = model.shape.sliding.indexOf(false), globalLayer = model.layers[global], history = host.histories[global];
+    const oversizedHistory = { ...history, end: 100_000_000, range() { throw new Error("Oversized history was accessed."); } };
+    const tensors = ["attn_q", "attn_k", "attn_output"].map((name) => globalLayer.tensor(name));
+    const inputsForFallback = Array.from({ length: 8 }, () => new Float32Array(model.shape.embedding));
+    if (await cached.gemmaPrefillAttention(tensors, inputsForFallback, { history: oversizedHistory }) !== null) {
+        throw new Error("Resident prefill did not defer an oversized history to the host path.");
+    }
+    reports.push(`Resident prefill full layers, attention fallback and KV matched the sliding and global host paths (max error ${fusedError.toExponential(2)}).`);
+    if (!(crossLayerError < 2e-5)) throw new Error(`Chained Gemma layers changed output or KV: ${crossLayerError}.`);
+    reports.push(`Chained Gemma layers matched host activations and KV across two prefill batches (max error ${crossLayerError.toExponential(2)}).`);
+    const prefix = 510;
+    for (let position = 5; position < prefix; position++) {
+        for (const [i, history] of baseDecoder.histories.entries()) {
+            const keys = Float32Array.from({ length: history.stride / 2 }, (_, j) => Math.sin(position * 0.31 + j));
+            const values = Float32Array.from(keys, (_, j) => Math.cos(position * 0.17 + j) +
+                (!history.window && position < 128 ? 3 : 0));
+            history.append(position, keys, values);
+            cachedDecoder.histories[i].append(position, keys, values);
+        }
+    }
+    baseDecoder.commit(prefix);
+    cachedDecoder.commit(prefix);
+    const residentModel = { ...extended, head: { ...model.head, vector(name, row) {
+        if (name === "token_embd") throw new Error("Resident tied embedding was read from the host.");
+        return model.head.vector(name, row);
+    } } };
+    async function activateResident() {
+        const decoder = await cached.gemmaResident(residentModel, cachedDecoder.histories, 10_000);
+        if (!decoder) throw new Error("Gemma fixture did not activate the resident GPU path with a long reply budget.");
+        return decoder;
+    }
+    let resident = await activateResident();
+    let residentError = 0;
+    const compare = (actual, expected) => {
+        for (let j = 0; j < expected.length; j++) {
+            if (expected[j] === -Infinity && actual[j] === -Infinity) continue;
+            residentError = Math.max(residentError, Math.abs(actual[j] - expected[j]));
+        }
+    };
+    try {
+        const paired = await resident.stepPair(ids[5], prefix, () => false);
+        const greedy = (row) => row.indexOf(Math.max(...row));
+        if (paired?.next?.length !== 2 ||
+            paired.next[0] !== greedy(await decode(baseDecoder, ids[5], prefix)) ||
+            paired.next[1] !== greedy(await decode(baseDecoder, paired.next[0], prefix + 1))) {
+            throw new Error("Greedy GPU pairing changed the prediction across global KV page growth.");
+        }
+        cachedDecoder.commit(prefix + 2);
+        const stop = await resident.stepPair(ids[7], prefix + 2, () => true);
+        if (stop?.next?.length !== 1 || stop.next[0] !== greedy(await decode(baseDecoder, ids[7], prefix + 2)) ||
+            cachedDecoder.histories.some(({ end }) => end !== prefix + 3)) {
+            throw new Error("Greedy GPU pairing committed a token after a stop.");
+        }
+        cachedDecoder.commit(prefix + 3);
+        resident.destroy();
+        resident = await activateResident();
+        for (let i = 8; i < ids.length - 1; i++) {
+            const position = prefix + i - 5;
+            if (position === 515) {
+                resident.destroy();
+                resident = await activateResident();
+            }
+            const greedy = i % 2 === 0;
+            const row = await resident.step(ids[i], position, greedy);
+            if (row === null) throw new Error("Gemma resident decoder paused unexpectedly.");
+            cachedDecoder.commit(position + 1);
+            const expected = await decode(baseDecoder, ids[i], position);
+            if (greedy) {
+                if (row !== expected.indexOf(Math.max(...expected))) throw new Error("Resident greedy candidates changed the selected token.");
+            } else compare(row, expected);
+        }
+        cache.releaseGpu();
+        const resumed = acrossLayers.histories[0].end;
+        const positions = Array.from({ length: 8 }, (_, j) => resumed + j);
+        if (await acrossLayers.prefillGroup(inputsForFallback, 0, positions) !== null ||
+            acrossLayers.histories.some(({ end }) => end !== resumed)) {
+            throw new Error("Gemma layer group modified the host prefix after weight eviction.");
+        }
+        const i = ids.length - 1, position = prefix + i - 5;
+        if (await resident.step(ids[i], position) !== null) {
+            throw new Error("Gemma resident weights stayed active after eviction.");
+        }
+        compare(await decode(cachedDecoder, ids[i], position), await decode(baseDecoder, ids[i], position));
+    } finally {
+        resident.destroy();
+    }
+    if (!(residentError < 2e-5)) throw new Error(`Gemma resident decode or eviction fallback changed logits: ${residentError}.`);
+    reports.push(`Resident KV ring growth, wrap, reload, global pages and eviction fallback (${resident.kernel}) ` +
+        `matched scalar logits (max error ${residentError.toExponential(2)}).`);
+    reports.push("Two greedy GPU steps matched the scalar path across page growth and stopped without committing the next KV row.");
+    const h = createGemmaHistory(8, 2, 0);
+    for (let i = 0; i < 1313; i++) {
+        h.append(i, Float32Array.from({ length: 16 }, (_, j) => Math.sin(i * Math.E + j)),
+            Float32Array.from({ length: 16 }, (_, j) => Math.cos(i * Math.PI + j)));
+    }
+    const queries = Array.from({ length: 16 }, (_, row) => Float32Array.from({ length: 32 }, (_, i) => Math.cos(i * 0.5 + row)));
+    const spans = [[5, 1160], [127, 139], [1200, 1313], [0, 1], [3, 5], [255, 258], [510, 514], [1280, 1313]];
+    const ranges = [...spans, ...spans], expected = scalarAttention(queries, h, ranges);
+    const error = Math.max(maxError(await gpu.gemmaAttention(queries.slice(0, 8), h, spans), expected.slice(0, 8)),
+        maxError(await gpu.gemmaAttention(queries, h, ranges), expected));
+    if (!(error < 2e-6)) throw new Error(`Gemma paged GQA differs from a full scalar softmax: ${error}.`);
+    reports.push(`Parallel paged prefill matched scalar softmax across partial, masked and multi-batch pages (max error ${error.toExponential(2)}).`);
+
+    const projector = await loadGemmaMedia(fixture.mediaFile, true, true, fixture.mediaShape);
+    const mediaWith = async (kernels) => [
+        { kind: "image", rows: await encodeGemmaImage(kernels, projector, fixture.image, { budget: 2, signal }) },
+        { kind: "video", timestamp: 62.5, rows: await encodeGemmaImage(kernels, projector, fixture.image, { budget: 2, signal }) },
+        { kind: "audio", rows: await encodeGemmaAudio(kernels, projector, fixture.audio, signal) },
+    ];
+    const media = await mediaWith(gpu), scalarMedia = await mediaWith(cpu);
+    const mediaError = Math.max(...media.map(({ rows }, i) => maxError(rows, scalarMedia[i].rows)));
+    if (media.some(({ rows }) => rows.length !== 2) || !(mediaError < 2e-5)) {
+        throw new Error(`Gemma unified media embeddings differ from the scalar projection: ${mediaError}.`);
+    }
+    reports.push(`Image, video frame, and audio projection matched scalar values (max error ${mediaError.toExponential(2)}).`);
+
+    async function run(kernels, options = {}) {
+        const tokenIds = [], reports = [];
+        const result = await generateGemma(kernels, model, {
+            messages: [{ role: "user", content: "hello hello\n\nhello" }], maxTokens: 5, signal,
+            onToken: ({ id }) => { if (id !== undefined) tokenIds.push(id); },
+            onCheckpoint: (note) => reports.push(note),
+            ...options,
+        });
+        return { ...result, tokenIds: tokenIds.join(","), reports };
+    }
+    const plain = await run(gpu, { gemmaMedia: media }), scalar = await run(cpu, { gemmaMedia: scalarMedia });
+    if (!plain.generated || plain.tokenIds !== scalar.tokenIds || plain.promptTokens !== scalar.promptTokens) {
+        throw new Error("Gemma WebGPU multimodal generation differed from scalar generation.");
+    }
+    const promptCache = {};
+    await run(gpu, { promptCache });
+    const followUp = [{ role: "user", content: "hello hello\n\nhello" }, { role: "assistant", content: "hello" },
+        { role: "user", content: "hello again" }];
+    const cold = await run(gpu, { messages: followUp });
+    const warm = await run(gpu, { messages: followUp, promptCache });
+    const repeated = await run(gpu, { messages: followUp, promptCache });
+    if (!warm.reusedPromptTokens || warm.reusedPromptTokens >= warm.promptTokens ||
+        repeated.reusedPromptTokens !== repeated.promptTokens ||
+        warm.tokenIds !== cold.tokenIds || repeated.tokenIds !== cold.tokenIds) {
+        throw new Error("Gemma in-memory KV reuse differed from a cold text turn.");
+    }
+    reports.push("Gemma partial and exact in-memory KV prefixes preserved greedy tokens.");
+    const output = model.head.tensor("token_embd"), draftHead = assistant.head.tensor("token_embd");
+    const targetId = [model.tokens.indexOf("!"), model.tokens.indexOf("?")], omit = model.specialIds[1];
+    function scripted(accepts) {
+        let n = 0;
+        const matvec = gpu.gemmaMatvec;
+        const pick = (id) => Float32Array.from({ length: model.shape.vocab }, (_, i) => i === id ? 10 : -10);
+        return { ...gpu, async gemmaMatvec(tensor, rows) {
+            if (tensor === output) return rows.map((_, i) => pick(i && n === 3 && accepts ? omit : targetId[0]));
+            if (tensor === draftHead) {
+                await matvec(tensor, rows);
+                return [pick(n++ === 0 && !accepts ? targetId[1] : targetId[0])];
+            }
+            return matvec(tensor, rows);
+        } };
+    }
+    const base = await run(scripted(true), { temperature: 0.7, random: () => 0.4 });
+    const greedy = await run(scripted(true), { assistant, temperature: 0.7, random: () => 0.4 });
+    const rebound = await run(scripted(false), { assistant, temperature: 0.7, random: () => 0.4 });
+    if (base.tokenIds !== greedy.tokenIds || base.tokenIds !== rebound.tokenIds ||
+        !greedy.mtp.accepted || !rebound.mtp.rollbacks || !rebound.mtp.accepted) {
+        throw new Error("Gemma assistant did not preserve output through both acceptance and rejection.");
+    }
+    reports.push(`Gemma assistant accepted ${greedy.mtp.accepted} proposals; rejecting a wrong proposal preserved sampled output.`);
+    const root = await navigator.storage.getDirectory(), name = `gemma4-self-test-${crypto.randomUUID()}`;
+    const directory = await root.getDirectoryHandle(name, { create: true });
+    try {
+        const checkpoint = bindGemmaCheckpoint(directory, new Uint8Array(32).fill(42), signal);
+        const saved = await run(gpu, { checkpoint }), restored = await run(gpu, { checkpoint });
+        if (saved.tokenIds !== restored.tokenIds || !saved.reports[0]?.startsWith("Saved") || !restored.reports[0]?.startsWith("Reused")) {
+            throw new Error("Gemma disk KV round trip changed generation or did not restore.");
+        }
+        reports.push(restored.reports[0]);
+    } finally {
+        await root.removeEntry(name, { recursive: true });
+    }
+    return reports;
+}

@@ -1,0 +1,808 @@
+import { createGpuScratchPool, createVectorDispatch, loadComputeShader, storageLimit, WebGpuMemoryError, withGpuErrors, withStorageInputs } from "./gpu-dispatch.js";
+import { roundEven } from "./numeric.js";
+import { q8RowBytes } from "./q8-matvec.js";
+import { weightUploadWindow, withWeightTile } from "./weight-cache.js";
+
+export const F32 = 0;
+export const F16 = 1;
+export const Q4_0 = 2;
+export const Q4_1 = 3;
+export const Q8_0 = 8;
+export const Q2_K = 10;
+export const Q4_K = 12;
+export const Q5_K = 13;
+export const Q6_K = 14;
+export const IQ2_XXS = 16;
+export const I8 = 24;
+export const I32 = 26;
+export const BF16 = 30;
+export const MXFP4 = 39;
+
+// GGML's IQ2_XXS grid (see LICENSE), as two-bit indices into [8, 25, 43].
+const gridBytes = atob(
+    "AAACAAUACAAKABEAFAAgACIAKAAqAEEARABQAFgAYQBkAIAAggCKAKIAAQEEARABFQFAAYQBmAEA" +
+    "AgICIgKCAgEEBAQQBCEEJARABEIESARgBIEEhASQBKQEAAUCBQgFIAVGBWkFgAWRBQkGEAZABoQG" +
+    "pAYACAUICAgUCCgIQQhECFAIUgiICAQJQAkCChQKARAEEBAQIRBAEGAQhBCQEJUQABEIESARUBFa" +
+    "EYARJBJFEgAUCBQgFCUUSRSAFBgVYhUAFhYWARgEGBAYQBiBGAAZBRmgGVEaACACIAogRCBhIIAg" +
+    "giApIUghACICIgEkBCQQJEAkViQAJUElZCWQJggoICiUKEQqAUAEQBBAGEAhQCRAQEBIQFZAYECB" +
+    "QIRAkEAAQSBBYUGAQYVBAUIQQkhCVkJoQgBECEQgRIBEmUQSRSRFAEYBSARIEEhASEVIAElYSWFJ" +
+    "gklFSpBKAFAIUBFQGVAgUIBQiFAEUUJRpFGRUpBUklQKVQFWVFYAWBFYGVhkWEBZCFoEYBBgQGBo" +
+    "YABhVWEYYmBiAGQFZBBlEmWEZUJoAIACgAqAQYCCgASBGIFAgRGCAYQEhBCEFYRAhGCEAIVGhZSF" +
+    "CYZAhmCGAogEiRGKBJAQkCSQQJChkBaRgJFFkgCUIpRElFGVgZggmQKgUKCFoAmhAKIYpFCoBKk=");
+export const iq2Grid = Uint32Array.from({ length: 256 }, (_, i) =>
+    gridBytes.charCodeAt(2 * i) | (gridBytes.charCodeAt(2 * i + 1) << 8));
+
+export function flashRowBytes(type, columns) {
+    if (!Number.isSafeInteger(columns) || columns <= 0) throw new RangeError("Invalid tensor width.");
+    if (type === F32 || type === I32) return columns * 4;
+    if (type === I8) return columns;
+    if (type === F16 || type === BF16) return columns * 2;
+    if (type === Q8_0) return q8RowBytes(columns);
+    if (type === MXFP4 && columns % 32 === 0) return columns / 32 * 17;
+    if (type === Q4_0 && columns % 32 === 0) return columns / 32 * 18;
+    if (type === Q4_1 && columns % 32 === 0) return columns / 32 * 20;
+    if (columns % 256 === 0) {
+        if (type === IQ2_XXS) return columns / 256 * 66;
+        if (type === Q2_K) return columns / 256 * 84;
+        if (type === Q4_K) return columns / 256 * 144;
+        if (type === Q5_K) return columns / 256 * 176;
+        if (type === Q6_K) return columns / 256 * 210;
+    }
+    throw new Error(`Unsupported tensor type or block width: type ${type}, ${columns} columns.`);
+}
+
+export function quantizedInput(input, useK) {
+    const width = useK ? 256 : 32;
+    if (!input.length || input.length % width) throw new Error(`Expected ${width}-aligned activations.`);
+    const values = new Int32Array(input.length + input.length / width);
+    const scales = new Float32Array(values.buffer, input.length * 4);
+    for (let offset = 0; offset < input.length; offset += width) {
+        let extreme = 0;
+        for (let i = offset; i < offset + width; i++) {
+            if (!Number.isFinite(input[i])) throw new Error("Nonfinite projection activation.");
+            if (Math.abs(input[i]) > Math.abs(extreme)) extreme = input[i];
+        }
+        if (extreme === 0) continue;
+        const scale = useK ? 0 : Math.fround(Math.abs(extreme) / 127);
+        const multiplier = useK ? Math.fround(-127 / extreme) : scale === 0 ? 0 : Math.fround(1 / scale);
+        scales[offset / width] = useK ? Math.fround(1 / multiplier) : scale;
+        for (let i = offset; i < offset + width; i++) {
+            values[i] = Math.max(-128, Math.min(127, roundEven(Math.fround(multiplier * input[i]))));
+        }
+    }
+    return values;
+}
+
+async function createMistralFfn(device, module, signal, weightCache) {
+    const [project, sum] = await Promise.all([
+        device.createComputePipelineAsync({
+            label: "Mistral expert projection", layout: "auto", compute: { module, entryPoint: "expert_project" },
+        }),
+        createVectorDispatch(device, module, "expert_sum"),
+    ]);
+    const layout = project.getBindGroupLayout(0);
+    const limit = storageLimit(device.limits), groups = device.limits.maxComputeWorkgroupsPerDimension;
+    const allowed = [F32, F16, BF16, Q8_0, IQ2_XXS, Q2_K, Q4_K, MXFP4];
+
+    return async (up, down, inputs, clamp, routes) => {
+        const hidden = down.columns, experts = up.rows / hidden, width = down.rows / experts;
+        const rows = inputs.length, selected = routes?.[0]?.length ?? 1, jobs = rows * selected;
+        if (!Number.isInteger(experts) || experts < 1 || !Number.isInteger(width) || width < 1 ||
+            !rows || rows > groups || !selected || !Number.isFinite(clamp) || clamp < 0 ||
+            (!routes && experts !== 1) || (routes && routes.length !== rows) ||
+            inputs.some((x) => !(x instanceof Float32Array) || x.length !== up.columns) ||
+            !allowed.includes(up.type) || !allowed.includes(down.type) ||
+            jobs * Math.max(up.columns, hidden, width, 2) * 4 > limit || Math.ceil(rows * width / 64) > groups) {
+            throw new Error("Unsupported Mistral feed-forward shape or WebGPU work size.");
+        }
+
+        const byExpert = new Map(), blend = new Uint32Array(jobs * 2), scales = new Float32Array(blend.buffer);
+        for (let row = 0; row < rows; row++) {
+            const route = routes ? routes[row] : [{ id: 0, weight: 1 }];
+            if (route.length !== selected) throw new Error("Inconsistent Mistral expert selection width.");
+            for (const [slot, { id, weight }] of route.entries()) {
+                if (!Number.isInteger(id) || id < 0 || id >= experts || !Number.isFinite(weight)) {
+                    throw new Error("Invalid Mistral expert selection.");
+                }
+                if (!byExpert.has(id)) byExpert.set(id, []);
+                byExpert.get(id).push({ row, slot, weight });
+            }
+        }
+        const activations = new Float32Array(jobs * up.columns), batches = [];
+        let next = 0;
+        for (const [id, uses] of byExpert) {
+            batches.push({ id, first: next, count: uses.length });
+            for (const { row, slot, weight } of uses) {
+                const at = (row * selected + slot) * 2;
+                blend[at] = next;
+                scales[at + 1] = weight;
+                activations.set(inputs[row], next++ * up.columns);
+            }
+        }
+        const shape = new Uint32Array(4), span = new Uint32Array(4);
+        const activation = new Float32Array(span.buffer);
+        async function forward() {
+            const scratch = [];
+            try {
+                return await withGpuErrors(device, "Mistral feed-forward", async () => {
+                    const make = (size, usage) => {
+                        const buffer = device.createBuffer({ size, usage });
+                        scratch.push(buffer);
+                        return buffer;
+                    };
+                    const mid = make(jobs * hidden * 4, GPUBufferUsage.STORAGE);
+                    const contributions = make(jobs * width * 4, GPUBufferUsage.STORAGE);
+                    const params = make(16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+                    const offsets = make(16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+                    return withStorageInputs(device, [activations, iq2Grid, blend], async (input, grid, route) => {
+                        let queuedBytes = 0;
+                        async function tiles(tensor, from, to, widthOut, batch, limitValue) {
+                            const stride = flashRowBytes(tensor.type, tensor.columns);
+                            const tile = Math.min(groups, Math.floor(Math.min(limit, 4 * 1024 * 1024) / stride));
+                            if (tile < 1) throw new Error("Mistral expert tile exceeds WebGPU limits.");
+                            shape.set([tensor.columns, stride, tensor.type, 3]);
+                            span.set([batch.first, 0, widthOut, 0]);
+                            activation[3] = limitValue;
+                            for (let row = 0; row < widthOut; row += tile) {
+                                signal?.throwIfAborted();
+                                const n = Math.min(tile, widthOut - row), size = n * stride;
+                                span[1] = row;
+                                const submit = (weights) => {
+                                    device.queue.writeBuffer(params, 0, shape);
+                                    device.queue.writeBuffer(offsets, 0, span);
+                                    const bind = device.createBindGroup({ layout,
+                                        entries: [weights, from, to, params, grid, offsets].map((buffer, binding) =>
+                                            ({ binding, resource: { buffer } })) });
+                                    const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
+                                    pass.setPipeline(project);
+                                    pass.setBindGroup(0, bind);
+                                    pass.dispatchWorkgroups(n, batch.count);
+                                    pass.end();
+                                    device.queue.submit([encoder.finish()]);
+                                };
+                                await withWeightTile(weightCache, tensor, batch.id * widthOut + row, n, size, signal,
+                                    (packed) => ArrayBuffer.isView(packed) ? withStorageInputs(device, [packed], submit) : submit(packed));
+                                queuedBytes += size;
+                                // Keep the amount of in-flight weight streaming bounded without mapping an expert's output.
+                                if (queuedBytes >= 32 * 1024 * 1024) {
+                                    await device.queue.onSubmittedWorkDone();
+                                    queuedBytes = 0;
+                                }
+                            }
+                        }
+                        for (const batch of batches) {
+                            await tiles(up, input, mid, hidden, batch, clamp);
+                            await tiles(down, mid, contributions, width, batch, -1);
+                        }
+                        signal?.throwIfAborted();
+                        const output = await sum(contributions, route, Uint32Array.of(width, selected, rows, 0),
+                            Math.ceil(rows * width / 64), rows * width);
+                        if (output.some((x) => !Number.isFinite(x))) throw new Error("Nonfinite Mistral feed-forward result.");
+                        return Array.from({ length: rows }, (_, i) => output.subarray(i * width, (i + 1) * width));
+                    });
+                });
+            } finally {
+                for (const buffer of scratch) buffer.destroy();
+            }
+        }
+        try {
+            return await forward();
+        } catch (error) {
+            if (!(error instanceof WebGpuMemoryError) || !weightCache?.releaseGpu()) throw error;
+            signal?.throwIfAborted();
+            await device.queue.onSubmittedWorkDone();
+            return forward();
+        }
+    };
+}
+
+export async function createFlashKernels(device, signal, weightCache) {
+    const module = await loadComputeShader(device, new URL("./flash-kernels.wgsl", import.meta.url));
+    const [project, attend, indexScores] = await Promise.all([
+        createVectorDispatch(device, module, "project"),
+        createVectorDispatch(device, module, "attend"),
+        createVectorDispatch(device, module, "index_scores"),
+    ]);
+    const storageBytes = storageLimit(device.limits);
+    const workgroups = device.limits.maxComputeWorkgroupsPerDimension;
+    async function matvecBatch(tensor, inputs, start = 0, count = tensor.rows, { floatQ8 = false, floatK = false } = {}) {
+        const { type, columns, rows } = tensor;
+        if (type === I8 || type === I32 || type === Q4_1 || inputs.length < 1 || inputs.length > workgroups ||
+            inputs.some((input) => !(input instanceof Float32Array) || input.length !== columns) ||
+            !Number.isSafeInteger(start) || !Number.isSafeInteger(count) || start < 0 || count <= 0 || count > rows - start) {
+            throw new Error("Invalid projection layout or row range.");
+        }
+        const stride = flashRowBytes(type, columns);
+        const floatInput = type === F32 || type === F16 || type === BF16 || type === MXFP4 ||
+            type === Q4_0 || (type === Q8_0 && floatQ8) ||
+            (floatK && (type === Q2_K || type === IQ2_XXS || type === Q4_K));
+        const vectors = floatInput ? inputs : inputs.map((input) => quantizedInput(input, type !== Q8_0));
+        const batch = vectors.length, size = vectors[0].length;
+        const tile = Math.min(workgroups, Math.floor(Math.min(storageBytes, 4 * 1024 * 1024) / stride),
+            Math.floor(storageBytes / (4 * batch)));
+        if (tile < 1 || batch * size * 4 > storageBytes) throw new Error("Projection exceeds WebGPU limits.");
+        let act = vectors[0];
+        if (batch > 1) {
+            act = new Uint32Array(batch * size);
+            for (const [i, v] of vectors.entries()) act.set(new Uint32Array(v.buffer, v.byteOffset, size), i * size);
+        }
+        const params = new Uint32Array([columns, stride, type, Number(floatQ8) | (Number(floatK) << 1)]);
+        const out = Array.from({ length: batch }, () => new Float32Array(count));
+        for (let base = 0; base < count; base += tile) {
+            signal?.throwIfAborted();
+            const n = Math.min(tile, count - base);
+            const values = await withWeightTile(weightCache, tensor, start + base, n, n * stride, signal,
+                (packed) => project(packed, act, params, [n, batch], n * batch, iq2Grid));
+            if (values.some((value) => !Number.isFinite(value))) {
+                throw new Error(`Nonfinite projection result (GGML type ${type}, row ${start + base}).`);
+            }
+            for (let i = 0; i < batch; i++) out[i].set(values.subarray(i * n, (i + 1) * n), base);
+        }
+        return out;
+    }
+    let mistralFfn, gemmaProjection, packedModule, packed, packedDecode, packedPrefill, packedGateUp, gelu;
+    async function compileGemmaPacked(entryPoint) {
+        packedModule ??= loadComputeShader(device, new URL("./gemma4-packed.wgsl", import.meta.url));
+        return device.createComputePipelineAsync({
+            layout: "auto", compute: { module: await packedModule, entryPoint },
+        });
+    }
+    const gemmaTileBytes = (weightCache?.stats().gpuLimit ?? 0) >= 4 * 1024 ** 3 ? 16 * 1024 ** 2 : 4 * 1024 ** 2;
+    // Keep the original kernel on the portable path, where tiling didn't speed up prefill.
+    const tiledPrefill = device.features.has("subgroups") && device.limits.maxComputeWorkgroupStorageSize >= 16 * 1024 &&
+        device.limits.maxComputeInvocationsPerWorkgroup >= 128 && device.limits.maxComputeWorkgroupSizeX >= 128;
+    const packedFfn = !tiledPrefill && device.adapterInfo?.vendor === "intel" && device.adapterInfo.architecture === "xe-lpg";
+    const gemmaPipelines = {
+        prefillScratch: weightCache ? createGpuScratchPool(device, 96 * 1024 ** 2) : null,
+        // Use the same tile keys before and after any cache pressure adjustment.
+        tileRows: (stride) => Math.min(workgroups, Math.floor(Math.min(storageBytes, gemmaTileBytes) / stride)),
+        packed: () => packed ??= compileGemmaPacked("gemma_packed"),
+        packedDecode: () => packedDecode ??= compileGemmaPacked("gemma_packed_decode"),
+        packedPrefill: tiledPrefill ? () => packedPrefill ??= compileGemmaPacked("gemma_packed_prefill") : null,
+        packedGateUp: packedFfn
+            ? () => packedGateUp ??= compileGemmaPacked("gemma_prefill_gate_up_q4") : null,
+        gelu: () => gelu ??= device.createComputePipelineAsync({
+            layout: "auto", compute: { module, entryPoint: "gemma_geglu" },
+        }),
+    };
+    return {
+        matvecBatch,
+        releaseGemmaPrefillScratch() { gemmaPipelines.prefillScratch?.clear(); },
+        gemmaPrefillRows: tiledPrefill && storageBytes >= 16 * 1024 ** 2 && workgroups >= 12288 ? 96 : undefined,
+        async gemmaMatvec(tensor, inputs) {
+            gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
+            return gemmaProjection.project([tensor], inputs);
+        },
+        async gemmaQkv(tensors, inputs) {
+            gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
+            return gemmaProjection.project(tensors, inputs, "parallel");
+        },
+        async gemmaPrefillAttention(tensors, inputs, options) {
+            if (!weightCache?.stats().gpuBytes) return null;
+            gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
+            return gemmaProjection.project(tensors, inputs, "attention", options);
+        },
+        async gemmaPrefillLayer(tensors, inputs, options) {
+            if (!weightCache?.stats().gpuBytes) return null;
+            gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
+            return gemmaProjection.project(tensors, inputs, "layer", options);
+        },
+        async gemmaPrefillLayers(layers, inputs) {
+            if (!weightCache?.stats().gpuBytes) return null;
+            gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
+            return gemmaProjection.prefillLayers(layers, inputs);
+        },
+        async gemmaFfn(gate, up, down, inputs) {
+            gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
+            return gemmaProjection.project([gate, up, down], inputs, "ffn");
+        },
+        async gemmaResident(model, histories, total, onOptimization) {
+            if (!weightCache) return null;
+            const { createGemmaResident } = await import("./gemma4-resident.js");
+            return createGemmaResident(device, weightCache, gemmaPipelines, model, histories, total, signal, onOptimization);
+        },
+        async mistralFfn(up, down, inputs, clamp, routes) {
+            mistralFfn ??= await createMistralFfn(device, module, signal, weightCache);
+            return mistralFfn(up, down, inputs, clamp, routes);
+        },
+        async matvec(tensor, input, start, count, options) {
+            return (await matvecBatch(tensor, [input], start, count, options))[0];
+        },
+        async attention(q, kv, sinks, width, keyWidth = width, values = null, kvHeads = 1) {
+            signal?.throwIfAborted();
+            const heads = q.length / width;
+            const rows = kv.length / (width * kvHeads);
+            if (!Number.isInteger(width) || width < 1 || width > 576 || !Number.isInteger(rows) ||
+                rows < 1 || kv.byteLength + (values?.byteLength ?? 0) > storageBytes || heads < 1 || heads > workgroups ||
+                !Number.isInteger(heads) || (sinks && sinks.length !== heads) ||
+                !Number.isInteger(kvHeads) || kvHeads < 1 || heads % kvHeads !== 0 ||
+                (values ? (sinks || values.length !== kv.length) : kvHeads !== 1) ||
+                !Number.isInteger(keyWidth) || keyWidth < 1 || q.byteLength + (sinks?.byteLength ?? 0) > storageBytes) {
+                throw new Error("Invalid mixed-attention shape or WebGPU capacity exceeded.");
+            }
+            const input = new Float32Array(q.length + (sinks ? heads : 0));
+            input.set(q);
+            if (sinks) input.set(sinks, q.length);
+            const params = new Uint32Array([width, rows, values ? kvHeads : heads, 0]);
+            if (!sinks) new Float32Array(params.buffer)[3] = (values ? -1 : 1) / Math.sqrt(keyWidth);
+            let data = kv;
+            if (values) {
+                data = new Float32Array(kv.length + values.length);
+                data.set(kv);
+                data.set(values, kv.length);
+            }
+            return attend(data, input, params, heads, q.length);
+        },
+        async indexScores(q, keys, weights, width) {
+            const heads = weights.length;
+            const input = new Float32Array(q.length + heads);
+            if (width < 1 || heads < 1 || input.byteLength > storageBytes || heads * width !== q.length) {
+                throw new Error("Invalid indexer shape or WebGPU capacity exceeded.");
+            }
+            input.set(q);
+            input.set(weights, q.length);
+            const tile = Math.min(workgroups, 2048, Math.floor(storageBytes / (4 * width)));
+            const result = new Float32Array(keys.length);
+            for (let offset = 0; offset < keys.length; offset += tile) {
+                signal?.throwIfAborted();
+                const rows = Math.min(tile, keys.length - offset);
+                const kv = new Float32Array(rows * width);
+                for (let i = 0; i < rows; i++) kv.set(keys[offset + i], i * width);
+                result.set(await indexScores(kv, input, new Uint32Array([width, rows, heads, 0]), rows, rows), offset);
+            }
+            if (result.some((v) => !Number.isFinite(v))) throw new Error("Nonfinite indexer score.");
+            return result;
+        },
+    };
+}
+
+function encodeGemmaProjection(device, pass, plan, from, to, params, offsets, batch, align, first, last, weightAt, grid) {
+    const { rows, packed, tiled, tile, layout, pipeline } = plan;
+    pass.setPipeline(pipeline);
+    for (let i = first; i < last; i++) {
+        const entries = [weightAt(i), from, to, params, ...(!packed ? [grid] : [])]
+            .map((buffer, binding) => ({ binding, resource: { buffer } }));
+        entries.push({ binding: entries.length, resource: { buffer: offsets, offset: i * align, size: 16 } });
+        pass.setBindGroup(0, device.createBindGroup({ layout, entries }));
+        const count = Math.min(tile, rows - i * tile);
+        if (tiled) pass.dispatchWorkgroups(Math.ceil(count / 16), Math.ceil(batch / 16));
+        else pass.dispatchWorkgroups(count, packed ? Math.ceil(batch / 4) : batch);
+    }
+}
+
+async function runGemmaResidentPrefill(device, signal, cache, parts, input, batch, align, pool) {
+    const outWidth = parts[0].geometry.outWidth, outBytes = batch * outWidth * 4;
+    const storage = GPUBufferUsage.STORAGE, uniform = GPUBufferUsage.UNIFORM, buffers = [];
+    const workspaces = new Map(), kvOffsets = [];
+    let readbackBytes = outBytes;
+    for (const { geometry } of parts) {
+        kvOffsets.push(readbackBytes);
+        readbackBytes += geometry.historyBytes;
+    }
+    const make = (size, usage) => {
+        const buffer = pool ? pool.take(size, usage) : device.createBuffer({ size, usage });
+        buffers.push(buffer);
+        return buffer;
+    };
+    const upload = (values, usage = storage) => {
+        const buffer = make(values.byteLength, usage | GPUBufferUsage.COPY_DST);
+        device.queue.writeBuffer(buffer, 0, values);
+        return buffer;
+    };
+    const scratch = (name, size, usage = storage) => {
+        const key = `${name}:${size}`;
+        if (!workspaces.has(key)) workspaces.set(key, make(size, usage));
+        return workspaces.get(key);
+    };
+    function run(pass, pipeline, bindings, x, y = 1) {
+        const entries = Object.entries(bindings).map(([binding, buffer]) => ({ binding: Number(binding), resource: { buffer } }));
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
+        pass.dispatchWorkgroups(x, y);
+    }
+    function encode(encoder, act, readback, { plans, geometry, options }, weights, kvOffset) {
+        const { first, end, width, heads, window, stride, kvBytes, qBytes, historyBytes, history } = geometry;
+        const { writeQkv, attend, freq, qNorm, kNorm, epsilon, layer } = options;
+        const qWidth = plans[0].rows, kvWidth = stride / 2, qHeads = qWidth / width;
+        const attentionOut = window ? 3 : 2;
+        const q = scratch("q", batch * qWidth * 4);
+        const k = scratch("k", batch * kvWidth * 4), v = window ? scratch("v", batch * kvWidth * 4) : k;
+        const query = scratch("query", qBytes), mix = scratch("mix", batch * qWidth * 4);
+        // Distinct slabs allow all host prefixes to be uploaded before the group submission.
+        const kv = make(kvBytes, storage | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
+        const projected = scratch("projected", outBytes, storage | (layer ? 0 : GPUBufferUsage.COPY_SRC));
+        if (first < end) for (const [pos, values] of history.range(first, end)) {
+            device.queue.writeBuffer(kv, (pos - first) * stride * 4, values);
+        }
+        const phases = new Float32Array(batch * width), scales = new Float32Array(2 * width);
+        scales.set(qNorm);
+        scales.set(kNorm, width);
+        for (let row = 0; row < batch; row++) for (let i = 0; i < freq.length; i++) {
+            const angle = (end + row) * freq[i], offset = row * width + 2 * i;
+            phases[offset] = Math.cos(angle);
+            phases[offset + 1] = Math.sin(angle);
+        }
+        const pass = encoder.beginComputePass();
+        const project = (index, from, to) => {
+            const plan = plans[index];
+            encodeGemmaProjection(device, pass, plan, from, to, upload(plan.shape, uniform), upload(plan.spans, uniform),
+                batch, align, 0, plan.tiles, (i) => weights[index][i]);
+        };
+        const normParams = upload(Float32Array.of(epsilon, 1, 0, 0), uniform);
+        const normalize = (pipeline, from, scale, to, params = normParams) =>
+            run(pass, pipeline, [from, upload(scale), to, params], batch);
+        const normalized = layer ? scratch("normalized", input.byteLength) : act;
+        if (layer) normalize(layer.norm, act, layer.attnScale, normalized);
+        project(0, normalized, q);
+        project(1, normalized, k);
+        if (v !== k) project(2, normalized, v);
+        run(pass, writeQkv, { 3: normParams,
+            4: q, 5: k, 6: v, 7: upload(scales), 8: upload(phases), 9: query, 10: kv,
+            11: upload(Uint32Array.of(width, qHeads, heads, window), uniform),
+            12: upload(Uint32Array.of(end, end - first, 0, 0), uniform) }, qHeads + 2 * heads, batch);
+        run(pass, attend, [kv, query, mix, upload(Uint32Array.of(width, qHeads, heads, first), uniform)], qHeads, batch);
+        project(attentionOut, mix, projected);
+        if (layer) {
+            normalize(layer.residual, projected, layer.postAttn, act);
+            normalize(layer.norm, act, layer.ffnScale, normalized);
+            const elements = batch * plans[attentionOut + 1].rows;
+            const gate = scratch("gate", elements * 4);
+            const g = plans[attentionOut + 1], u = plans[attentionOut + 2];
+            if (layer.packedGateUp && g.tensor.type === Q4_0 && u.tensor.type === Q4_0) {
+                const params = upload(g.shape, uniform), spans = upload(g.spans, uniform);
+                for (let i = 0; i < g.tiles; i++) {
+                    pass.setPipeline(layer.packedGateUp);
+                    pass.setBindGroup(0, device.createBindGroup({ layout: layer.packedGateUp.getBindGroupLayout(0), entries: [
+                        { binding: 0, resource: { buffer: weights[attentionOut + 1][i] } },
+                        { binding: 1, resource: { buffer: normalized } },
+                        { binding: 2, resource: { buffer: gate } },
+                        { binding: 3, resource: { buffer: params } },
+                        { binding: 4, resource: { buffer: spans, offset: i * align, size: 16 } },
+                        { binding: 5, resource: { buffer: weights[attentionOut + 2][i] } },
+                    ] }));
+                    pass.dispatchWorkgroups(Math.min(g.tile, g.rows - i * g.tile), Math.ceil(batch / 4));
+                }
+            } else {
+                const up = scratch("up", elements * 4);
+                project(attentionOut + 1, normalized, gate);
+                project(attentionOut + 2, normalized, up);
+                run(pass, layer.gelu, { 0: up, 2: gate }, Math.ceil(elements / 128));
+            }
+            project(attentionOut + 3, gate, projected);
+            normalize(layer.residual, projected, layer.postFfn, act,
+                upload(Float32Array.of(epsilon, layer.factor, 0, 0), uniform));
+        }
+        pass.end();
+        encoder.copyBufferToBuffer(kv, (end - first) * stride * 4, readback, kvOffset, historyBytes);
+        return layer ? act : projected;
+    }
+    let reusable = false;
+    try {
+        const result = await withGpuErrors(device, "Gemma resident prefill", async () => {
+            let readback;
+            const found = await cache.useResidentBatch(parts.flatMap(({ plans }) => plans), (weights) => {
+                const act = upload(input, storage | GPUBufferUsage.COPY_SRC);
+                readback = make(readbackBytes, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+                const encoder = device.createCommandEncoder();
+                let offset = 0, output;
+                for (const [index, part] of parts.entries()) {
+                    signal?.throwIfAborted();
+                    const end = offset + part.plans.length;
+                    output = encode(encoder, act, readback, part, weights.slice(offset, end), kvOffsets[index]);
+                    offset = end;
+                }
+                encoder.copyBufferToBuffer(output, 0, readback, 0, outBytes);
+                device.queue.submit([encoder.finish()]);
+            });
+            if (!found) return null;
+            await readback.mapAsync(GPUMapMode.READ);
+            let values;
+            try { values = new Float32Array(readback.getMappedRange()).slice(); }
+            finally { readback.unmap(); }
+            signal?.throwIfAborted();
+            if (values.some((value) => !Number.isFinite(value))) throw new Error("Nonfinite Gemma resident prefill output.");
+            return { output: Array.from({ length: batch }, (_, i) => values.subarray(i * outWidth, (i + 1) * outWidth)),
+                kv: parts.map(({ geometry }, i) => values.subarray(kvOffsets[i] / 4, (kvOffsets[i] + geometry.historyBytes) / 4)) };
+        });
+        reusable = Boolean(result);
+        return result;
+    } finally {
+        if (reusable && pool) for (const buffer of buffers) pool.release(buffer);
+        else {
+            for (const buffer of buffers) buffer.destroy();
+            pool?.clear();
+        }
+    }
+}
+
+function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
+    let generic, residentShader, fusedAttention, fusedLayer;
+    let fusedUnavailable = false, layerUnavailable = false, groupUnavailable = false;
+    const storage = GPUBufferUsage.STORAGE;
+    const max = storageLimit(device.limits), groups = device.limits.maxComputeWorkgroupsPerDimension;
+    const offsetStride = Math.max(16, device.limits.minUniformBufferOffsetAlignment);
+    const isPacked = (type) => type === Q4_0 || type === Q8_0;
+    const compile = (shader, entryPoint) => device.createComputePipelineAsync({ layout: "auto", compute: { module: shader, entryPoint } });
+
+    function residentGeometry(tensors, batch, history, fullLayer) {
+        const { width, window, heads, end, stride } = history;
+        const out = window ? 3 : 2, output = tensors[out], columns = tensors[0].columns;
+        const qHeads = tensors[0].rows / width;
+        const first = Math.max(0, window ? end + 1 - window : 0);
+        const kvBytes = (end + batch - first) * stride * 4;
+        const qBytes = batch * (tensors[0].rows + 2) * 4, historyBytes = batch * stride * 4;
+        if (fusedUnavailable || (fullLayer && layerUnavailable) || batch < 8 || batch > groups ||
+            device.limits.maxComputeInvocationsPerWorkgroup < 128 || device.limits.maxComputeWorkgroupSizeX < 128 ||
+            width > 512 || width % 2 || !Number.isInteger(qHeads) || qHeads % heads || qHeads + 2 * heads > groups ||
+            kvBytes > Math.min(max, 32 * 1024 ** 2) ||
+            Math.max(qBytes, batch * output.rows * 4 + historyBytes, columns * batch * 4) > max ||
+            tensors.some(({ type }) => !isPacked(type)) || output.columns !== tensors[0].rows ||
+            tensors.slice(0, out).some((tensor, i) => tensor.columns !== columns || (i > 0 && tensor.rows * 2 !== stride))) return null;
+        if (fullLayer) {
+            const [gate, up, down] = tensors.slice(out + 1);
+            const elements = gate.rows * batch;
+            if (output.rows !== columns || gate.columns !== columns || up.columns !== columns ||
+                gate.rows !== up.rows || down.columns !== gate.rows || down.rows !== columns ||
+                elements * 4 > max || Math.ceil(elements / 128) > groups) return null;
+        }
+        return { first, end, width, heads, window, stride, kvBytes, qBytes, historyBytes, history, outWidth: output.rows };
+    }
+
+    function weightTiles(tensors) {
+        return tensors.map((tensor) => {
+            const { type, columns, rows } = tensor;
+            const stride = flashRowBytes(type, columns);
+            return { tensor, rows, stride, tile: gemmaPipelines.tileRows(stride) };
+        });
+    }
+
+    async function projectionPlans(tilesToRead, batch) {
+        const plans = [];
+        for (const { tensor, rows, stride, tile } of tilesToRead) {
+            const { type, columns } = tensor, packed = isPacked(type);
+            if (tile < 1 || !(packed || [F32, F16, BF16].includes(type))) throw new Error("Unsupported Gemma matrix layout.");
+            const tiled = packed && batch >= 8 && gemmaPipelines.packedPrefill !== null;
+            const pipeline = tiled ? await gemmaPipelines.packedPrefill()
+                : packed ? await gemmaPipelines.packed() : (generic ??= await compile(module, "expert_project"));
+            const tiles = Math.ceil(rows / tile), spans = new Uint32Array(tiles * offsetStride / 4);
+            for (let i = 0; i < tiles; i++) spans.set([0, i * tile, rows, 0xbf800000], i * offsetStride / 4);
+            plans.push({ tensor, rows, packed, tiled, stride, tile, tiles, spans, pipeline, layout: pipeline.getBindGroupLayout(0),
+                shape: Uint32Array.of(columns, stride, type, packed ? batch : 1) });
+        }
+        return plans;
+    }
+
+    function packInput(inputs, columns) {
+        const a = new Float32Array(inputs.length * columns);
+        inputs.forEach((row, i) => a.set(row, i * columns));
+        return a;
+    }
+
+    async function residentOptions(options, fullLayer) {
+        residentShader ??= loadComputeShader(device, new URL("./gemma4-resident.wgsl", import.meta.url));
+        fusedAttention ??= Promise.all([
+            residentShader.then((shader) => compile(shader, "gemma_prefill_qkv")),
+            loadComputeShader(device, new URL("./gemma4-attention.wgsl", import.meta.url)).then((shader) =>
+                compile(shader, "gemma_attend_prefill_resident")),
+        ]);
+        if (fullLayer) fusedLayer ??= Promise.all([
+            residentShader.then((shader) => compile(shader, "gemma_prefill_norm")),
+            residentShader.then((shader) => compile(shader, "gemma_prefill_residual")),
+            gemmaPipelines.gelu(),
+            gemmaPipelines.packedGateUp?.(),
+        ]);
+        const [[writeQkv, attend], [freq, qNorm, kNorm, postAttn, ffnScale, postFfn, [factor]], layer, attnScale] =
+            await Promise.all([fusedAttention, options.parameters, fullLayer ? fusedLayer : null, options.attnScale]);
+        return { writeQkv, attend, freq, qNorm, kNorm, epsilon: options.epsilon, layer: layer && {
+            norm: layer[0], residual: layer[1], gelu: layer[2], packedGateUp: layer[3], attnScale, postAttn, ffnScale, postFfn, factor,
+        } };
+    }
+
+    async function runResident(parts, input, batch) {
+        const pool = gemmaPipelines.prefillScratch;
+        try {
+            return await runGemmaResidentPrefill(device, signal, cache, parts, input, batch, offsetStride, pool);
+        } catch (error) {
+            if (!pool || !(error instanceof WebGpuMemoryError)) throw error;
+            // Retry without retaining scratch before abandoning the resident path.
+            signal?.throwIfAborted();
+            return runGemmaResidentPrefill(device, signal, cache, parts, input, batch, offsetStride);
+        }
+    }
+
+    async function prefillLayers(layers, inputs) {
+        if (groupUnavailable || layers.length < 2) return null;
+        const batch = inputs.length, columns = inputs[0].length;
+        const candidates = [];
+        let kvBytes = 0, readbackBytes = batch * columns * 4;
+        for (const layer of layers) {
+            const geometry = residentGeometry(layer.tensors, batch, layer.history, true);
+            if (!geometry || geometry.outWidth !== columns || kvBytes + geometry.kvBytes > 64 * 1024 ** 2 ||
+                readbackBytes + geometry.historyBytes > max) break;
+            const tiles = weightTiles(layer.tensors);
+            if (tiles.some(({ tile }) => tile < 1)) break;
+            candidates.push({ layer, geometry, tiles });
+            kvBytes += geometry.kvBytes;
+            readbackBytes += geometry.historyBytes;
+        }
+        if (candidates.length < 2 || !await cache.useResidentBatch(candidates.flatMap(({ tiles }) => tiles))) return null;
+        try {
+            const parts = await Promise.all(candidates.map(async ({ layer, geometry, tiles }) => {
+                const [plans, options] = await Promise.all([projectionPlans(tiles, batch), residentOptions(layer.prepare(), true)]);
+                return { plans, geometry, options };
+            }));
+            return await runResident(parts, packInput(inputs, columns), batch);
+        } catch (error) {
+            if (!(error instanceof WebGpuMemoryError)) throw error;
+            groupUnavailable = true;
+            console.warn("Not enough WebGPU memory for Gemma multi-layer prefill; using per-layer fallback.", error);
+            return null;
+        }
+    }
+
+    async function project(tensors, inputs, mode, options) {
+        const batch = inputs.length, columns = tensors[0].columns, rows = tensors.at(-1).rows;
+        const ffn = mode === "ffn", parallel = mode === "parallel", fullLayer = mode === "layer";
+        const attention = mode === "attention" || fullLayer;
+        const elements = ffn ? tensors[0].rows * batch : 0;
+        const results = parallel ? tensors.map((tensor) => tensor.rows) : [rows];
+        const bytes = batch * 4 * results.reduce((sum, width) => sum + width, 0);
+        const geometry = attention ? residentGeometry(tensors, batch, options.history, fullLayer) : null;
+        if (attention && !geometry) return null;
+        if (!batch || batch > groups || Math.max(bytes, columns * batch * 4, elements * 4) > max ||
+            inputs.some((input) => input.length !== columns) || (parallel && tensors.some((tensor) => tensor.columns !== columns)) || (ffn &&
+                (tensors[1].columns !== columns || tensors[1].rows !== tensors[0].rows ||
+                tensors[2].columns !== tensors[0].rows || Math.ceil(elements / 128) > groups))) {
+            throw new Error("Gemma projection exceeds WebGPU limits or has an unsupported weight layout.");
+        }
+        const tilesToRead = weightTiles(tensors);
+        if (attention && (tilesToRead.some(({ tile }) => tile < 1) || !await cache.useResidentBatch(tilesToRead))) return null;
+        const plans = await projectionPlans(tilesToRead, batch);
+        const geluPipeline = ffn ? await gemmaPipelines.gelu() : null;
+        const a = packInput(inputs, columns);
+
+        if (attention) {
+            try {
+                const part = { plans, geometry, options: await residentOptions(options, fullLayer) };
+                const result = await runResident([part], a, batch);
+                return result && { output: result.output, kv: result.kv[0] };
+            } catch (error) {
+                if (!(error instanceof WebGpuMemoryError)) throw error;
+                if (fullLayer) layerUnavailable = true;
+                else fusedUnavailable = true;
+                console.warn(`Not enough WebGPU memory for Gemma resident prefill ${fullLayer ? "layer" : "attention"}; using fallback.`, error);
+                return null;
+            }
+        }
+
+        async function forward() {
+            const buffers = [];
+            try {
+                const make = (size, usage) => {
+                    const buffer = device.createBuffer({ size, usage });
+                    buffers.push(buffer);
+                    return buffer;
+                };
+                return await withGpuErrors(device, "Gemma projection", () => withStorageInputs(
+                    device, plans.every(({ packed }) => packed) ? [a] : [a, iq2Grid], async (input, grid) => {
+                    const readback = make(bytes, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
+                    const uploadUniform = (data) => {
+                        const buffer = make(data.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+                        device.queue.writeBuffer(buffer, 0, data);
+                        return buffer;
+                    };
+                    let queued = 0;
+                    let nextRead, allowReadAhead = true;
+                    const windowEnd = ({ tile, stride, tiles }, first, pendingBytes) =>
+                        Math.min(first + Math.max(1, Math.floor((weightUploadWindow - pendingBytes) / (tile * stride))), tiles);
+                    async function project(plan, from, to, copyOffset) {
+                        const { tensor, rows, stride, tile, tiles, spans, shape } = plan;
+                        const copyResult = copyOffset !== undefined, resultBytes = batch * rows * 4;
+                        const params = uploadUniform(shape), offsets = uploadUniform(spans);
+                        const command = (first, last, weightAt) => {
+                            const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
+                            encodeGemmaProjection(device, pass, plan, from, to, params, offsets, batch,
+                                offsetStride, first, last, weightAt, grid);
+                            pass.end();
+                            if (copyResult && last === tiles) encoder.copyBufferToBuffer(to, 0, readback, copyOffset, resultBytes);
+                            device.queue.submit([encoder.finish()]);
+                        };
+                        const submitted = await cache?.useResident(tensor, rows, tile, stride, (weights) => {
+                            const group = Math.max(1, Math.floor(128 * 1024 * 1024 / (tile * stride)));
+                            for (let first = 0; first < tiles; first += group) {
+                                signal?.throwIfAborted();
+                                command(first, Math.min(first + group, tiles), (i) => weights[i]);
+                            }
+                        });
+                        if (submitted) return;
+                        for (let i = 0; i < tiles;) {
+                            signal?.throwIfAborted();
+                            const row = i * tile, count = Math.min(tile, rows - row);
+                            const end = windowEnd(plan, i, queued);
+                            const groupBytes = (Math.min(end * tile, rows) - row) * stride;
+                            if (nextRead && (nextRead.plan !== plan || nextRead.first !== i || nextRead.last !== end)) {
+                                allowReadAhead = false;
+                            }
+                            const current = allowReadAhead ? nextRead ?? cache?.prefetchColdDense(plan, i, end) : null;
+                            nextRead = null;
+                            if (current) {
+                                const nextPlan = end < tiles ? plan : plans[plans.indexOf(plan) + 1];
+                                if (nextPlan) {
+                                    const nextStart = end < tiles ? end : 0, total = queued + groupBytes;
+                                    const pending = total >= weightUploadWindow && !(copyResult && end === tiles) ? 0 : total;
+                                    // Only one future file window is retained while this one is uploaded and dispatched.
+                                    nextRead = cache.prefetchColdDense(nextPlan, nextStart, windowEnd(nextPlan, nextStart, pending));
+                                }
+                            }
+                            if ((current || end > i + 1) && await cache?.useColdDense(plan, i, end,
+                                (weights) => command(i, end, (index) => weights[index - i]), current)) {
+                                queued += groupBytes;
+                                i = end;
+                            } else {
+                                if (current) {
+                                    nextRead = null;
+                                    allowReadAhead = false;
+                                }
+                                const size = count * stride, submit = (weights) => command(i, i + 1, () => weights);
+                                await withWeightTile(cache, tensor, row, count, size, signal,
+                                    (bytes) => ArrayBuffer.isView(bytes) ? withStorageInputs(device, [bytes], submit) : submit(bytes));
+                                queued += size;
+                                i++;
+                            }
+                            if (queued >= weightUploadWindow && !(copyResult && i === tiles)) {
+                                await device.queue.onSubmittedWorkDone();
+                                queued = 0;
+                            }
+                        }
+                    }
+                    if (ffn) {
+                        const output = make(bytes, storage | GPUBufferUsage.COPY_SRC);
+                        const gate = make(elements * 4, storage), up = make(elements * 4, storage);
+                        await project(plans[0], input, gate);
+                        await project(plans[1], input, up);
+                        signal?.throwIfAborted();
+                        const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
+                        pass.setPipeline(geluPipeline);
+                        pass.setBindGroup(0, device.createBindGroup({ layout: geluPipeline.getBindGroupLayout(0), entries: [
+                            { binding: 0, resource: { buffer: up } }, { binding: 2, resource: { buffer: gate } },
+                        ] }));
+                        pass.dispatchWorkgroups(Math.ceil(elements / 128));
+                        pass.end();
+                        device.queue.submit([encoder.finish()]);
+                        await project(plans[2], gate, output, 0);
+                    } else {
+                        let offset = 0;
+                        for (const plan of plans) {
+                            const size = batch * plan.rows * 4, output = make(size, storage | GPUBufferUsage.COPY_SRC);
+                            await project(plan, input, output, offset);
+                            offset += size;
+                        }
+                    }
+                    await readback.mapAsync(GPUMapMode.READ);
+                    const values = new Float32Array(readback.getMappedRange()).slice();
+                    readback.unmap();
+                    if (values.some((value) => !Number.isFinite(value))) throw new Error("Nonfinite Gemma projection result.");
+                    let offset = 0;
+                    const vectors = results.map((width) => {
+                        const rows = inputs.map((_, i) => values.subarray(offset + i * width, offset + (i + 1) * width));
+                        offset += rows.length * width;
+                        return rows;
+                    });
+                    return parallel ? vectors : vectors[0];
+                }));
+            } finally {
+                buffers.forEach((buffer) => buffer.destroy());
+            }
+        }
+        try {
+            return await forward();
+        } catch (error) {
+            if (!(error instanceof WebGpuMemoryError) || !cache?.releaseGpu()) throw error;
+            signal?.throwIfAborted();
+            await device.queue.onSubmittedWorkDone();
+            return forward();
+        }
+    }
+
+    return { project, prefillLayers };
+}

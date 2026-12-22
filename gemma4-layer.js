@@ -1,0 +1,221 @@
+import { createGemmaHistory, gemmaAttentionBounds } from "./gemma4-attention.js";
+import { rms } from "./flash-layer.js";
+import { gelu } from "./numeric.js";
+
+export const gemmaPrefillRows = 32;
+
+const add = (a, b) => a.map((x, i) => x + b[i]);
+
+function rmsHeads(row, width, weights, epsilon) {
+    const out = new Float32Array(row.length);
+    for (let at = 0; at < row.length; at += width) out.set(rms(row.subarray(at, at + width), weights, epsilon), at);
+    return out;
+}
+
+export function gemmaRope(row, width, position, inverseFrequencies) {
+    const half = width / 2;
+    for (let i = 0; i < half; i++) {
+        const angle = position * inverseFrequencies[i], cos = Math.cos(angle), sin = Math.sin(angle);
+        for (let start = 0; start < row.length; start += width) {
+            const lo = start + i, hi = lo + half, a = row[lo], b = row[hi];
+            row[lo] = a * cos - b * sin;
+            row[hi] = b * cos + a * sin;
+        }
+    }
+    return row;
+}
+
+export async function gemmaFrequencies(model, local) {
+    const { widths, theta } = model.shape;
+    const d = widths[+local];
+    const divisors = local ? null : await model.head.vector("rope_freqs");
+    if (divisors?.some((value) => value <= 0)) throw new Error("Invalid Gemma proportional RoPE factors.");
+    return Float64Array.from({ length: d / 2 }, (_, i) => theta[+local] ** (-2 * i / d) / (divisors?.[i] ?? 1));
+}
+
+export function filterGemmaLogits(row, model) {
+    const { softcap } = model.shape;
+    if (softcap) for (let i = 0; i < row.length; i++) row[i] = softcap * Math.tanh(row[i] / softcap);
+    for (const id of model.suppressed) row[id] = -Infinity;
+    return row;
+}
+
+function greedyScore(value, softcap) {
+    return softcap ? Math.fround(softcap * Math.tanh(value / softcap)) : value;
+}
+
+export function gemmaGreedyToken(row, { shape: { softcap }, suppressed }) {
+    const mask = new Set(suppressed);
+    let best = -1, rawMax = -Infinity, cappedMax = -Infinity;
+    for (let id = 0; id < row.length; id++) {
+        const value = row[id];
+        if (!Number.isFinite(value)) throw new Error("Nonfinite Gemma resident decode result.");
+        if (value <= rawMax || mask.has(id)) continue;
+        rawMax = value;
+        // The cap is monotone, but rounding it to f32 can turn a higher raw logit into a tie.
+        const score = greedyScore(value, softcap);
+        if (score > cappedMax) {
+            best = id;
+            cappedMax = score;
+        }
+    }
+    if (best < 0) throw new Error("No finite output logits.");
+    return best;
+}
+
+export function gemmaGreedyCandidate(tiles, softcap) {
+    const metadata = new Uint32Array(tiles.buffer, tiles.byteOffset, tiles.length);
+    let best = -Infinity, second = -Infinity, id = Infinity;
+    for (let i = 0; i < tiles.length; i += 4) {
+        if (metadata[i + 3]) throw new Error("Nonfinite Gemma resident decode result.");
+        const leader = tiles[i], runnerUp = tiles[i + 1], token = metadata[i + 2];
+        if (token === 0xffffffff) continue;
+        if (leader > best || (leader === best && token < id)) {
+            second = Math.max(best, runnerUp);
+            best = leader;
+            id = token;
+        } else second = Math.max(second, leader);
+    }
+    if (id === Infinity) throw new Error("No finite output logits.");
+    // A lower raw score can tie after rounding the cap. In that case the full row is needed.
+    return softcap && second !== -Infinity && greedyScore(best, softcap) === greedyScore(second, softcap) ? null : id;
+}
+
+export async function gemmaEmbedding(model, id) {
+    const scale = Math.sqrt(model.shape.embedding);
+    return (await model.head.vector("token_embd", id)).map((value) => value * scale);
+}
+
+export function createGemmaDecoder(kernels, model, targetHistory) {
+    const { shape, head } = model, { embedding, epsilon, widths, sliding } = shape;
+    const histories = sliding.map((local) => targetHistory
+        ? targetHistory[+local]
+        : createGemmaHistory(widths[+local], shape.kvHeads[+local], local ? shape.window : 0));
+    const frequencies = [];
+    function layerParameters(layer, local) {
+        return Promise.all([
+            frequencies[+local] ??= gemmaFrequencies(model, local),
+            layer.vector("attn_q_norm"),
+            targetHistory ? null : layer.vector("attn_k_norm"),
+            layer.vector("post_attention_norm"),
+            layer.vector("ffn_norm"),
+            layer.vector("post_ffw_norm"),
+            layer.vector("layer_output_scale"),
+        ]);
+    }
+
+    function appendKv(history, positions, rows) {
+        const { stride } = history;
+        for (const [i, pos] of positions.entries()) {
+            const at = i * stride;
+            history.append(pos, rows.subarray(at, at + stride / 2), rows.subarray(at + stride / 2, at + stride));
+        }
+    }
+
+    async function prefillGroup(rows, start, positions) {
+        if (rows.length < 8) return null;
+        const layers = [];
+        for (let index = start; index < Math.min(start + 4, model.layers.length); index++) {
+            const layer = model.layers[index], history = histories[index], local = sliding[index];
+            if (!positions.every((position, i) => position === history.end + i)) break;
+            const tensors = ["attn_q", "attn_k", ...(local ? ["attn_v"] : []), "attn_output",
+                "ffn_gate", "ffn_up", "ffn_down"].map((name) => layer.tensor(name));
+            layers.push({ tensors, history, prepare: () => ({ epsilon, parameters: layerParameters(layer, local),
+                attnScale: layer.vector("attn_norm") }) });
+        }
+        if (layers.length < 2) return null;
+        const result = await kernels.gemmaPrefillLayers(layers, rows);
+        if (!result) return null;
+        for (const [index, kv] of result.kv.entries()) appendKv(layers[index].history, positions, kv);
+        return { count: result.kv.length, rows: result.output };
+    }
+
+    async function block(layer, rows, index, positions, visionEnds, textPrefill = false) {
+        const local = sliding[index], width = widths[+local], history = histories[index];
+        const project = (id, x) => kernels.gemmaMatvec(layer.tensor(id), x);
+        const attnScale = await layer.vector("attn_norm");
+        let normalized;
+        const normalizedRows = () => normalized ??= rows.map((x) => rms(x, attnScale, epsilon));
+        const names = targetHistory ? ["attn_q"] : local ? ["attn_q", "attn_k", "attn_v"] : ["attn_q", "attn_k"];
+        const qkv = names.map((name) => layer.tensor(name));
+        async function attentionProjections() {
+            if (!targetHistory && kernels.gemmaQkv) {
+                return kernels.gemmaQkv(qkv, normalizedRows());
+            }
+            const projected = [];
+            for (const name of names) projected.push(await project(name, normalizedRows()));
+            return projected;
+        }
+        const parameters = layerParameters(layer, local);
+        let projected, fullLayer = false;
+        if (textPrefill && !targetHistory && rows.length >= 8 && (kernels.gemmaPrefillLayer || kernels.gemmaPrefillAttention) &&
+            positions.every((position, i) => position === history.end + i)) {
+            const tensors = [...qkv, layer.tensor("attn_output")], options = { history, parameters, epsilon, attnScale };
+            const residentPrefill = async () => {
+                if (kernels.gemmaPrefillLayer) {
+                    const ffn = ["ffn_gate", "ffn_up", "ffn_down"].map((name) => layer.tensor(name));
+                    const result = await kernels.gemmaPrefillLayer([...tensors, ...ffn], rows, options);
+                    if (result) {
+                        fullLayer = true;
+                        return result;
+                    }
+                }
+                return kernels.gemmaPrefillAttention?.(tensors, normalizedRows(), options);
+            };
+            [projected] = await Promise.all([residentPrefill(), parameters]);
+        }
+        let attentionOutput;
+        if (projected) {
+            appendKv(history, positions, projected.kv);
+            if (fullLayer) return projected.output;
+            attentionOutput = projected.output;
+        } else {
+            const [[q, keys, values = keys], [freq, qNorm, kNorm]] = await Promise.all([attentionProjections(), parameters]);
+            const queries = q.map((q, i) => gemmaRope(rmsHeads(q, width, qNorm, epsilon), width, positions[i], freq));
+            if (!targetHistory) {
+                // Global K and V share a projection, not the subsequent normalization or RoPE.
+                for (const [i, pos] of positions.entries()) {
+                    history.append(pos, gemmaRope(rmsHeads(keys[i], width, kNorm, epsilon), width, pos, freq),
+                        rmsHeads(values[i], width, null, epsilon));
+                }
+            }
+            const ranges = positions.map((pos) => targetHistory
+                ? [Math.max(0, local ? history.end - shape.window : 0), history.end]
+                : gemmaAttentionBounds(pos, history.window, visionEnds?.get(pos) ?? pos + 1));
+            attentionOutput = await project("attn_output", await kernels.gemmaAttention(queries, history, ranges));
+        }
+        const [, , , postAttn, ffnScale, postFfn, [factor]] = await parameters;
+        const residuals = attentionOutput.map((x, i) => add(rows[i], rms(x, postAttn, epsilon)));
+        const ffn = residuals.map((x) => rms(x, ffnScale, epsilon));
+        let down;
+        // An entire bidirectional image span can be larger than a text batch.
+        const maxFfnRows = visionEnds?.size ? gemmaPrefillRows : kernels.gemmaPrefillRows ?? gemmaPrefillRows;
+        if (kernels.gemmaFfn && rows.length <= maxFfnRows) {
+            down = await kernels.gemmaFfn(layer.tensor("ffn_gate"), layer.tensor("ffn_up"), layer.tensor("ffn_down"), ffn);
+        } else {
+            const gates = await project("ffn_gate", ffn), up = await project("ffn_up", ffn);
+            const activated = gates.map((g, i) => g.map((x, j) => gelu(x, true) * up[i][j]));
+            down = await project("ffn_down", activated);
+        }
+        return down.map((x, i) => add(residuals[i], rms(x, postFfn, epsilon)).map((value) => value * factor));
+    }
+    return {
+        histories, block, prefillGroup: !targetHistory && kernels.gemmaPrefillLayers ? prefillGroup : null,
+        async begin(id, media) {
+            if (media) {
+                if (media.length !== embedding) throw new Error("Gemma media rows must match the language embedding width.");
+                return media;
+            }
+            return gemmaEmbedding(model, id);
+        },
+        async features(rows) {
+            const norm = await head.vector("output_norm");
+            return rows.map((row) => rms(row, norm, epsilon));
+        },
+        async logits(rows) {
+            const out = await kernels.gemmaMatvec(head.tensor(model.tied ? "token_embd" : "output"), rows);
+            return out.map((row) => filterGemmaLogits(row, model));
+        },
+        commit(position) { for (const history of histories) history.commit(position); },
+    };
+}

@@ -1,0 +1,269 @@
+import { sampleFlashToken } from "./flash-engine.js";
+import { gemmaKvBytes } from "./gemma4-attention.js";
+import { createGemmaDecoder, gemmaPrefillRows } from "./gemma4-layer.js";
+import { createGemmaTokenizer } from "./gemma4-tokenizer.js";
+import { WebGpuMemoryError } from "./gpu-dispatch.js";
+
+const maxRewindReserveBytes = 512 * 1024 ** 2;
+
+export function gemmaBatchEnd(start, total, visionEnds, batch = gemmaPrefillRows) {
+    if (visionEnds.has(start)) return visionEnds.get(start);
+    const end = Math.min(total, start + batch);
+    for (let i = start + 1; i < end; i++) if (visionEnds.has(i)) return i;
+    return end;
+}
+
+export async function generateGemma(kernels, model, {
+    messages, thinking = false, maxTokens, temperature = 0, topP = 1, minP = 0.05, random = Math.random,
+    gemmaMedia = [], assistant, checkpoint, promptCache, kvLimit = 1024 ** 3, signal, onProgress, onToken, onCheckpoint, onOptimization,
+}) {
+    if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) throw new Error("Set a positive generation length.");
+    if (!(Number.isFinite(temperature) && temperature >= 0 && topP > 0 && topP <= 1 && minP >= 0 && minP <= 1)) {
+        throw new Error("Invalid sampling settings.");
+    }
+    const tokenizer = promptCache ? (promptCache.tokenizer ??= createGemmaTokenizer(model)) : createGemmaTokenizer(model);
+    const { ids, embeddings, visionEnds, replyStart } = tokenizer.chat(messages, thinking, gemmaMedia);
+    const total = ids.length + maxTokens;
+    if (total > model.context) throw new Error(`Prompt and generation exceed Gemma's ${model.context}-token context.`);
+    let maxBatch = gemmaPrefillRows;
+    const vision = new Map();
+    for (const [start, end] of visionEnds) {
+        for (let i = start; i < end; i++) vision.set(i, end);
+        maxBatch = Math.max(maxBatch, end - start);
+    }
+    if (gemmaKvBytes(model.shape, total, maxBatch) > kvLimit) {
+        throw new Error("Gemma KV memory budget exceeded. Shorten the prompt, media, or generation limit.");
+    }
+    let textBatch = gemmaPrefillRows;
+    if (!gemmaMedia.length && kernels.gemmaPrefillRows > textBatch &&
+        gemmaKvBytes(model.shape, total, kernels.gemmaPrefillRows) <= kvLimit) {
+        textBatch = kernels.gemmaPrefillRows;
+    }
+    let previous = promptCache?.prefix;
+    if (promptCache) promptCache.prefix = null;
+    let decoder, position = 0, hidden;
+    if (previous && !gemmaMedia.length) {
+        const length = Math.min(ids.length, previous.ids.length);
+        let match = 0;
+        while (match < length && ids[match] === previous.ids[match]) match++;
+        // Only the hidden row at the end of the old prompt is available for scoring.
+        if (match === ids.length && match < previous.ids.length) match--;
+        if (match > 0 && previous.decoder.histories.every((history) => history.canRewind(match))) {
+            decoder = previous.decoder;
+            const restored = decoder.histories.some((history) => !history.canRewind(match, false));
+            for (const history of decoder.histories) history.rewind(match);
+            position = match;
+            if (position === ids.length) hidden = previous.hidden;
+            onCheckpoint?.(`Reused ${position} prompt tokens from in-memory KV.`);
+            if (restored) onCheckpoint?.("Restored protected sliding KV pages for the matching prompt.");
+        }
+    }
+    if (previous && !decoder) for (const history of previous.decoder.histories) history.releaseRewind();
+    previous = null;
+    const reusedPromptTokens = position;
+    decoder ??= createGemmaDecoder(kernels, model);
+    if (checkpoint && !position && !gemmaMedia.length) {
+        try {
+            const saved = await checkpoint.read(model, ids, decoder);
+            if (saved) {
+                ({ position, hidden } = saved);
+                onCheckpoint?.(`Reused ${position} prompt tokens from the disk KV checkpoint.`);
+            }
+        } catch (error) {
+            signal?.throwIfAborted();
+            onCheckpoint?.(`Disk KV checkpoint skipped: ${error.message}`);
+            decoder = createGemmaDecoder(kernels, model);
+        }
+    }
+    if (promptCache && !gemmaMedia.length) {
+        const headroom = kvLimit - gemmaKvBytes(model.shape, total, Math.max(maxBatch, textBatch));
+        const reserve = decoder.histories.reduce((bytes, history) => bytes + history.rewindReserveBytes(replyStart, ids.length, total), 0);
+        if (reserve > 0 && reserve <= Math.min(headroom, maxRewindReserveBytes)) {
+            // Hold evicted pages by reference, and only through the evaluated prompt.
+            for (const history of decoder.histories) history.protectRewind(replyStart, ids.length);
+        }
+    }
+    const resumed = position;
+    const shared = [false, true].map((local) => decoder.histories[model.shape.sliding.lastIndexOf(local)]);
+    const draft = assistant ? createGemmaDecoder(kernels, assistant, shared) : null;
+    const stats = draft ? { proposed: 0, accepted: 0, rollbacks: 0 } : null;
+
+    async function evaluate(tokens, first, stage, current, count) {
+        signal?.throwIfAborted();
+        const positions = tokens.map((_, i) => first + i);
+        const textPrefill = stage === "prefill" && !gemmaMedia.length;
+        let rows = [];
+        for (const [i, id] of tokens.entries()) rows.push(await decoder.begin(id, embeddings.get(positions[i])));
+        for (let layer = 0; layer < model.layers.length;) {
+            signal?.throwIfAborted();
+            onProgress?.({ stage, first: stage === "prefill" ? first + 1 : undefined,
+                current, total: count, layer, layers: model.layers.length });
+            const fused = textPrefill ? await decoder.prefillGroup?.(rows, layer, positions) : null;
+            if (fused) {
+                rows = fused.rows;
+                layer += fused.count;
+            } else {
+                rows = await decoder.block(model.layers[layer], rows, layer, positions, vision, textPrefill);
+                layer++;
+            }
+        }
+        return rows;
+    }
+    async function output(rows, stage, current, count) {
+        signal?.throwIfAborted();
+        onProgress?.({ stage, current, total: count, layer: model.layers.length, layers: model.layers.length });
+        return decoder.logits(rows);
+    }
+    try {
+        while (position < ids.length) {
+            const end = gemmaBatchEnd(position, ids.length, visionEnds, textBatch);
+            const rows = await evaluate(ids.slice(position, end), position, "prefill", end, ids.length);
+            position = end;
+            decoder.commit(position);
+            if (end === ids.length) [hidden] = await decoder.features([rows.at(-1)]);
+        }
+    } finally { kernels.releaseGemmaPrefillScratch?.(); }
+    if (checkpoint && !gemmaMedia.length && resumed !== position) {
+        try {
+            const saved = await checkpoint.write(model, ids, decoder, hidden);
+            onCheckpoint?.(saved ? `Saved a local KV checkpoint for ${position} prompt tokens.` :
+                "Disk KV checkpoint skipped: this prefix exceeds the 256 MiB disk limit.");
+        } catch (error) {
+            signal?.throwIfAborted();
+            onCheckpoint?.(`Could not save the disk KV checkpoint: ${error.message}`);
+        }
+    }
+    let [logits] = await output([hidden], "prefill", ids.length, ids.length);
+    const promptHidden = hidden;
+    const sample = (row) => sampleFlashToken(row, temperature, { topP, minP, random });
+    const text = new TextDecoder("utf-8", { ignoreBOM: true });
+    let generated = 0, residentSteps = 0, residentPairs = 0, residentKernel, reason = "length", pending, resident;
+    let chainGreedy = temperature === 0;
+    function emit(id) {
+        onToken?.({ text: text.decode(tokenizer.bytes(id), { stream: true }), id, generated: ++generated });
+    }
+    try {
+        while (generated < maxTokens) {
+            signal?.throwIfAborted();
+            const id = pending ?? sample(logits);
+            pending = undefined;
+            if (tokenizer.stop(id)) {
+                reason = "eos";
+                break;
+            }
+            emit(id);
+            if (generated === maxTokens) break;
+            if (resident && position >= resident.capacity) {
+                resident.destroy();
+                onOptimization?.(`Gemma reached the resident KV limit (${resident.capacity} context tokens); continuing with paged decode.`);
+                resident = null;
+            }
+            if (!draft && !gemmaMedia.length && kernels.gemmaResident && resident !== null) {
+                try {
+                    resident ??= await kernels.gemmaResident(model, decoder.histories, total, onOptimization);
+                    if (resident) {
+                        onProgress?.({ stage: "resident", current: generated + 1, total: maxTokens });
+                        if (chainGreedy && resident.preferGreedyPairs && resident.stepPair &&
+                            maxTokens - generated >= 2 && position + 1 < resident.capacity) {
+                            let pair;
+                            try {
+                                pair = await resident.stepPair(id, position, tokenizer.stop);
+                            } catch (error) {
+                                if (!(error instanceof WebGpuMemoryError)) throw error;
+                                pair = { retry: true };
+                                onOptimization?.("Not enough WebGPU memory for greedy pairing; retrying one token at a time.");
+                            }
+                            signal?.throwIfAborted();
+                            if (pair?.next) {
+                                const { next } = pair;
+                                position += next.length;
+                                decoder.commit(position);
+                                residentSteps += next.length;
+                                residentPairs++;
+                                residentKernel = resident.kernel;
+                                if (next.length === 2) emit(next[0]);
+                                pending = next.at(-1);
+                                continue;
+                            }
+                            if (pair?.retry) {
+                                // A tentative step may have overwritten sliding GPU rows. Start again from host KV.
+                                chainGreedy = false;
+                                resident.destroy();
+                                resident = await kernels.gemmaResident(model, decoder.histories, total, onOptimization);
+                                onOptimization?.("Greedy pair not committed; using the exact single-token path.");
+                            }
+                        }
+                        const next = resident ? await resident.step(id, position, temperature === 0) : null;
+                        if (next !== null) {
+                            if (typeof next === "number") pending = next;
+                            else logits = next;
+                            decoder.commit(++position);
+                            residentSteps++;
+                            residentKernel = resident.kernel;
+                            continue;
+                        }
+                        onOptimization?.("GPU-resident Gemma decode ended when weights were evicted; using paged decode.");
+                    }
+                } catch (error) {
+                    if (!(error instanceof WebGpuMemoryError)) throw error;
+                    onOptimization?.("Not enough WebGPU memory for Gemma resident state; using paged decode.");
+                }
+                resident?.destroy();
+                resident = null;
+            }
+            let proposal;
+            if (draft) {
+                onProgress?.({ stage: "draft", current: generated + 1, total: maxTokens });
+                const input = new Float32Array(2 * model.shape.embedding);
+                input.set(await decoder.begin(id));
+                input.set(hidden, model.shape.embedding);
+                let rows = await kernels.gemmaMatvec(assistant.head.tensor("pre"), [input]);
+                for (const [layer, weights] of assistant.layers.entries()) {
+                    signal?.throwIfAborted();
+                    rows = await draft.block(weights, rows, layer, [position]);
+                }
+                const [draftLogits] = await draft.logits(await draft.features(rows));
+                proposal = sampleFlashToken(draftLogits, 0);
+                stats.proposed++;
+            }
+            const pair = proposal !== undefined && !tokenizer.stop(proposal);
+            const stage = draft ? "verify" : "decode";
+            const rows = await evaluate(pair ? [id, proposal] : [id], position, stage, generated + 1, maxTokens);
+            const features = await decoder.features(rows);
+            const next = await output(features, stage, generated + 1, maxTokens);
+            if (!draft) {
+                [hidden] = features;
+                [logits] = next;
+                decoder.commit(++position);
+                continue;
+            }
+            const chosen = sample(next[0]);
+            if (chosen === proposal) stats.accepted++;
+            if (pair && chosen === proposal) {
+                position += 2;
+                decoder.commit(position);
+                hidden = features[1];
+                logits = next[1];
+                emit(proposal);
+            } else {
+                decoder.commit(++position);
+                if (pair) stats.rollbacks++;
+                [hidden] = features;
+                pending = chosen;
+            }
+        }
+    } finally {
+        resident?.destroy();
+    }
+    const tail = text.decode();
+    if (tail) onToken?.({ text: tail, generated });
+    signal?.throwIfAborted();
+    if (promptCache && !gemmaMedia.length) {
+        // Decode may have appended rows, but reuse only tokens computed during prefill.
+        promptCache.prefix = { ids, hidden: promptHidden, decoder };
+    }
+    return { generated, reason, promptTokens: ids.length, ...(stats ? { mtp: stats } : {}),
+        ...(reusedPromptTokens ? { reusedPromptTokens } : {}),
+        ...(residentPairs ? { residentPairs } : {}),
+        ...(residentSteps ? { residentSteps, residentKernel } : {}) };
+}
