@@ -1,3 +1,4 @@
+import { createGemmaRotations, gemmaRotationTable, rotateGemmaRow } from "./gemma4-rope.js";
 import { createGemmaHistory, gemmaAttentionBounds } from "./gemma4-attention.js";
 import { gemmaMinFusedRows } from "./gemma4-prefill.js";
 import { rms } from "./flash-layer.js";
@@ -14,16 +15,7 @@ function rmsHeads(row, width, weights, epsilon) {
 }
 
 export function gemmaRope(row, width, position, inverseFrequencies) {
-    const half = width / 2;
-    for (let i = 0; i < half; i++) {
-        const angle = position * inverseFrequencies[i], cos = Math.cos(angle), sin = Math.sin(angle);
-        for (let start = 0; start < row.length; start += width) {
-            const lo = start + i, hi = lo + half, a = row[lo], b = row[hi];
-            row[lo] = a * cos - b * sin;
-            row[hi] = b * cos + a * sin;
-        }
-    }
-    return row;
+    return rotateGemmaRow(row, width, gemmaRotationTable(inverseFrequencies, [position]), 0);
 }
 
 export async function gemmaFrequencies(model, local) {
@@ -98,10 +90,11 @@ export function createGemmaDecoder(kernels, model, targetHistory) {
     const histories = sliding.map((local) => targetHistory
         ? targetHistory[+local]
         : createGemmaHistory(widths[+local], shape.kvHeads[+local], local ? shape.window : 0));
-    const frequencies = [];
-    function layerParameters(layer, local) {
+    const frequencies = [], rotations = createGemmaRotations();
+    function layerParameters(layer, local, positions) {
+        const schedule = frequencies[+local] ??= gemmaFrequencies(model, local);
         return Promise.all([
-            frequencies[+local] ??= gemmaFrequencies(model, local),
+            schedule.then((freq) => rotations.get(freq, positions)),
             layer.vector("attn_q_norm"),
             targetHistory ? null : layer.vector("attn_k_norm"),
             layer.vector("post_attention_norm"),
@@ -126,7 +119,7 @@ export function createGemmaDecoder(kernels, model, targetHistory) {
             const layer = model.layers[index], history = histories[index], local = sliding[index];
             if (!positions.every((position, i) => position === history.end + i)) break;
             const tensors = gemmaLayerTensors(layer, local);
-            layers.push({ tensors, history, prepare: () => ({ owner: layer, epsilon, parameters: layerParameters(layer, local),
+            layers.push({ tensors, history, prepare: () => ({ owner: layer, epsilon, parameters: layerParameters(layer, local, positions),
                 attnScale: layer.vector("attn_norm") }) });
         }
         if (layers.length < 2) return null;
@@ -152,7 +145,7 @@ export function createGemmaDecoder(kernels, model, targetHistory) {
             for (const name of names) projected.push(await project(name, normalizedRows()));
             return projected;
         }
-        const parameters = layerParameters(layer, local);
+        const parameters = layerParameters(layer, local, positions);
         let projected, fullLayer = false;
         if (textPrefill && !targetHistory && rows.length >= gemmaMinFusedRows && (kernels.gemmaPrefillLayer || kernels.gemmaPrefillAttention) &&
             positions.every((position, i) => position === history.end + i)) {
@@ -176,12 +169,12 @@ export function createGemmaDecoder(kernels, model, targetHistory) {
             if (fullLayer) return projected.output;
             attentionOutput = projected.output;
         } else {
-            const [[q, keys, values = keys], [freq, qNorm, kNorm]] = await Promise.all([attentionProjections(), parameters]);
-            const queries = q.map((q, i) => gemmaRope(rmsHeads(q, width, qNorm, epsilon), width, positions[i], freq));
+            const [[q, keys, values = keys], [{ data: phases }, qNorm, kNorm]] = await Promise.all([attentionProjections(), parameters]);
+            const queries = q.map((q, i) => rotateGemmaRow(rmsHeads(q, width, qNorm, epsilon), width, phases, i));
             if (!targetHistory) {
                 // Global K and V share a projection, not the subsequent normalization or RoPE.
                 for (const [i, pos] of positions.entries()) {
-                    history.append(pos, gemmaRope(rmsHeads(keys[i], width, kNorm, epsilon), width, pos, freq),
+                    history.append(pos, rotateGemmaRow(rmsHeads(keys[i], width, kNorm, epsilon), width, phases, i),
                         rmsHeads(values[i], width, null, epsilon));
                 }
             }
@@ -222,6 +215,9 @@ export function createGemmaDecoder(kernels, model, targetHistory) {
             const out = await kernels.gemmaMatvec(head.tensor(model.tied ? "token_embd" : "output"), rows);
             return out.map((row) => filterGemmaLogits(row, model));
         },
-        commit(position) { for (const history of histories) history.commit(position); },
+        commit(position) {
+            rotations.clear();
+            for (const history of histories) history.commit(position);
+        },
     };
 }
