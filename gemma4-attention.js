@@ -1,4 +1,5 @@
-import { createVectorDispatch, loadComputeShader, storageLimit, WebGpuMemoryError } from "./gpu-dispatch.js";
+import { gemmaShaders } from "./gemma4-setup.js";
+import { createVectorDispatch, storageLimit, WebGpuMemoryError } from "./gpu-dispatch.js";
 
 export const kvPageRows = 128;
 const pageBatchBytes = 16 * 1024 ** 2;
@@ -107,7 +108,7 @@ export function gemmaKvBytes(shape, tokens, batch) {
 }
 
 export async function createGemmaAttention(device, signal) {
-    const module = await loadComputeShader(device, new URL("./gemma4-attention.wgsl", import.meta.url));
+    const module = await gemmaShaders(device).module("attention");
     const dispatch = await createVectorDispatch(device, module, "gemma_attend");
     const bindingLimit = storageLimit(device.limits);
     const parallelPrefill = device.limits.maxComputeInvocationsPerWorkgroup >= 128 && device.limits.maxComputeWorkgroupSizeX >= 128;

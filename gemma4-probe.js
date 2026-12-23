@@ -255,7 +255,12 @@ export async function runGemmaProbe(device, signal) {
         }
         cachedDecoder.commit(prefix + 3);
         resident.destroy();
+        const previous = cached.gemmaSetupStats();
         resident = await activateResident();
+        const warm = cached.gemmaSetupStats();
+        if (!previous.bytes || warm.reusedBytes <= previous.reusedBytes) {
+            throw new Error("Gemma resident reload did not reuse cached GPU parameters.");
+        }
         for (let i = 8; i < ids.length - 1; i++) {
             const position = prefix + i - 5;
             if (position === 515) {
@@ -286,6 +291,8 @@ export async function runGemmaProbe(device, signal) {
     } finally {
         resident.destroy();
     }
+    if (cached.gemmaSetupStats().bytes) throw new Error("GPU parameters survived weight cache eviction and decoder teardown.");
+    reports.push("Gemma reused immutable GPU parameters on reload and released them after weight eviction.");
     if (!(residentError < 2e-5)) throw new Error(`Gemma resident decode or eviction fallback changed logits: ${residentError}.`);
     reports.push(`Resident KV ring growth, wrap, reload, global pages and eviction fallback (${resident.kernel}) ` +
         `matched scalar logits (max error ${residentError.toExponential(2)}).`);

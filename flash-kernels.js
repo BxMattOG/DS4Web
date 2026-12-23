@@ -1,3 +1,4 @@
+import { createGemmaParameters, gemmaShaders } from "./gemma4-setup.js";
 import { createGemmaWeightStream } from "./gemma4-stream.js";
 import { bindGemmaPrefillKv, createGemmaPrefillKv, gemmaMinFusedRows, gemmaPrefillSlabLimit } from "./gemma4-prefill.js";
 import { createGpuScratchPool, createVectorDispatch, loadComputeShader, storageLimit, WebGpuMemoryError, withGpuErrors, withStorageInputs } from "./gpu-dispatch.js";
@@ -242,13 +243,9 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
         }
         return out;
     }
-    let mistralFfn, gemmaProjection, packedModule, packed, packedDecode, packedPrefill, packedGateUp, gelu;
-    async function compileGemmaPacked(entryPoint) {
-        packedModule ??= loadComputeShader(device, new URL("./gemma4-packed.wgsl", import.meta.url));
-        return device.createComputePipelineAsync({
-            layout: "auto", compute: { module: await packedModule, entryPoint },
-        });
-    }
+    let mistralFfn, gemmaProjection, gelu;
+    const { pipeline } = gemmaShaders(device);
+    const parameters = createGemmaParameters(device, weightCache);
     const gemmaTileBytes = (weightCache?.stats().gpuLimit ?? 0) >= 4 * 1024 ** 3 ? 16 * 1024 ** 2 : 4 * 1024 ** 2;
     // Keep the original kernel on the portable path, where tiling didn't speed up prefill.
     const tiledPrefill = device.features.has("subgroups") && device.limits.maxComputeWorkgroupStorageSize >= 16 * 1024 &&
@@ -258,13 +255,16 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
         prefillScratch: weightCache ? createGpuScratchPool(device, 96 * 1024 ** 2) : null,
         // Use the same tile keys before and after any cache pressure adjustment.
         tileRows: (stride) => Math.min(workgroups, Math.floor(Math.min(storageBytes, gemmaTileBytes, gemmaTileLimit) / stride)),
-        packed: () => packed ??= compileGemmaPacked("gemma_packed"),
-        packedDecode: () => packedDecode ??= compileGemmaPacked("gemma_packed_decode"),
-        packedPrefill: tiledPrefill ? () => packedPrefill ??= compileGemmaPacked("gemma_packed_prefill") : null,
-        packedGateUp: packedFfn
-            ? () => packedGateUp ??= compileGemmaPacked("gemma_prefill_gate_up_q4") : null,
+        parameters,
+        packed: () => pipeline("packed", "gemma_packed"),
+        packedDecode: () => pipeline("packed", "gemma_packed_decode"),
+        packedPrefill: tiledPrefill ? () => pipeline("packed", "gemma_packed_prefill") : null,
+        packedGateUp: packedFfn ? () => pipeline("packed", "gemma_prefill_gate_up_q4") : null,
         gelu: () => gelu ??= device.createComputePipelineAsync({
             layout: "auto", compute: { module, entryPoint: "gemma_geglu" },
+        }).catch((error) => {
+            gelu = null;
+            throw error;
         }),
     };
     let prefillWeightLimit;
@@ -284,6 +284,7 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
     }
     return {
         matvecBatch,
+        gemmaSetupStats: parameters.stats,
         beginGemmaPrefill(promptRows, batchRows, options = {}) {
             const { budget, decodeTotal } = typeof options === "number" ? { budget: options } : options;
             releaseGemmaHandoff();
@@ -294,6 +295,7 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
         },
         releaseGemmaPrefillScratch(keepKv = false) {
             gemmaPipelines.prefillScratch?.clear();
+            parameters.checkBudget();
             if (keepKv && gemmaPipelines.prefillKv?.bytes) return gemmaPipelines.prefillKv.stats;
             return releaseGemmaHandoff();
         },
@@ -406,7 +408,7 @@ function encodeGemmaProjection(device, pass, plan, from, to, params, offsets, ba
     }
 }
 
-async function runGemmaResidentPrefill(device, signal, cache, parts, input, batch, align, pool, retained) {
+async function runGemmaResidentPrefill(device, signal, cache, parts, input, batch, align, pool, retained, parameters) {
     const outWidth = parts[0].geometry.outWidth, outBytes = batch * outWidth * 4;
     const storage = GPUBufferUsage.STORAGE, uniform = GPUBufferUsage.UNIFORM, buffers = [];
     const workspaces = new Map(), kvOffsets = [], bindings = [];
@@ -425,6 +427,8 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
         device.queue.writeBuffer(buffer, 0, values);
         return buffer;
     };
+    const fixed = parameters.bind(upload);
+    const spans = (plan) => fixed.table(`spans:${plan.rows}:${plan.tile}`, plan.spans);
     const scratch = (name, size, usage = storage) => {
         const key = `${name}:${size}`;
         if (!workspaces.has(key)) workspaces.set(key, make(size, usage));
@@ -447,9 +451,8 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
         const kv = bindGemmaPrefillKv(device, geometry, make, retained);
         bindings.push(kv);
         const projected = scratch("projected", outBytes, storage | (layer ? 0 : GPUBufferUsage.COPY_SRC));
-        const phases = new Float32Array(batch * width), scales = new Float32Array(2 * width);
-        scales.set(qNorm);
-        scales.set(kNorm, width);
+        const phases = new Float32Array(batch * width);
+        const scales = fixed.qk(options.owner, qNorm, kNorm);
         for (let row = 0; row < batch; row++) for (let i = 0; i < freq.length; i++) {
             const angle = (end + row) * freq[i], offset = row * width + 2 * i;
             phases[offset] = Math.cos(angle);
@@ -458,20 +461,20 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
         const pass = encoder.beginComputePass();
         const project = (index, from, to) => {
             const plan = plans[index];
-            encodeGemmaProjection(device, pass, plan, from, to, upload(plan.shape, uniform), upload(plan.spans, uniform),
+            encodeGemmaProjection(device, pass, plan, from, to, fixed.uniform(plan.shape), spans(plan),
                 batch, align, 0, plan.tiles, (i) => weights[index][i]);
         };
-        const normParams = upload(Float32Array.of(epsilon, 1, 0, 0), uniform);
+        const normParams = fixed.uniform(Float32Array.of(epsilon, 1, 0, 0));
         const normalize = (pipeline, from, scale, to, params = normParams) =>
-            run(pass, pipeline, [from, upload(scale), to, params], batch);
+            run(pass, pipeline, [from, fixed.vector(scale), to, params], batch);
         const normalized = layer ? scratch("normalized", input.byteLength) : act;
         if (layer) normalize(layer.norm, act, layer.attnScale, normalized);
         project(0, normalized, q);
         project(1, normalized, k);
         if (v !== k) project(2, normalized, v);
         run(pass, writeQkv, { 3: normParams,
-            4: q, 5: k, 6: v, 7: upload(scales), 8: upload(phases), 9: query, 10: kv.buffer,
-            11: upload(Uint32Array.of(width, qHeads, heads, window), uniform),
+            4: q, 5: k, 6: v, 7: scales, 8: upload(phases), 9: query, 10: kv.buffer,
+            11: fixed.uniform(Uint32Array.of(width, qHeads, heads, window)),
             12: upload(Uint32Array.of(end, kv.slot, 0, 0), uniform) }, qHeads + 2 * heads, batch);
         run(pass, attend, [kv.buffer, query, mix, upload(Uint32Array.of(width, qHeads, heads, kv.base), uniform)], qHeads, batch);
         project(attentionOut, mix, projected);
@@ -482,7 +485,7 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
             const gate = scratch("gate", elements * 4);
             const g = plans[attentionOut + 1], u = plans[attentionOut + 2];
             if (layer.packedGateUp && g.tensor.type === Q4_0 && u.tensor.type === Q4_0) {
-                const params = upload(g.shape, uniform), spans = upload(g.spans, uniform);
+                const params = fixed.uniform(g.shape), gateSpans = spans(g);
                 for (let i = 0; i < g.tiles; i++) {
                     pass.setPipeline(layer.packedGateUp);
                     pass.setBindGroup(0, device.createBindGroup({ layout: layer.packedGateUp.getBindGroupLayout(0), entries: [
@@ -490,7 +493,7 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
                         { binding: 1, resource: { buffer: normalized } },
                         { binding: 2, resource: { buffer: gate } },
                         { binding: 3, resource: { buffer: params } },
-                        { binding: 4, resource: { buffer: spans, offset: i * align, size: 16 } },
+                        { binding: 4, resource: { buffer: gateSpans, offset: i * align, size: 16 } },
                         { binding: 5, resource: { buffer: weights[attentionOut + 2][i] } },
                     ] }));
                     pass.dispatchWorkgroups(Math.min(g.tile, g.rows - i * g.tile), Math.ceil(batch / 4));
@@ -503,7 +506,7 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
             }
             project(attentionOut + 3, gate, projected);
             normalize(layer.residual, projected, layer.postFfn, act,
-                upload(Float32Array.of(epsilon, layer.factor, 0, 0), uniform));
+                fixed.uniform(Float32Array.of(epsilon, layer.factor, 0, 0)));
         }
         pass.end();
         kv.read(encoder, readback, kvOffset);
@@ -550,7 +553,8 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
 }
 
 function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
-    let generic, residentShader, fusedAttention, fusedLayer;
+    let generic;
+    const { pipeline } = gemmaShaders(device);
     let fusedUnavailable = false, layerUnavailable = false, groupUnavailable = false;
     const storage = GPUBufferUsage.STORAGE;
     const max = storageLimit(device.limits), groups = device.limits.maxComputeWorkgroupsPerDimension;
@@ -598,8 +602,12 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
             const tiled = packed && batch >= 8 && gemmaPipelines.packedPrefill !== null;
             const pipeline = tiled ? await gemmaPipelines.packedPrefill()
                 : packed ? await gemmaPipelines.packed() : (generic ??= await compile(module, "expert_project"));
-            const tiles = Math.ceil(rows / tile), spans = new Uint32Array(tiles * offsetStride / 4);
-            for (let i = 0; i < tiles; i++) spans.set([0, i * tile, rows, 0xbf800000], i * offsetStride / 4);
+            const tiles = Math.ceil(rows / tile);
+            const spans = () => {
+                const table = new Uint32Array(tiles * offsetStride / 4);
+                for (let i = 0; i < tiles; i++) table.set([0, i * tile, rows, 0xbf800000], i * offsetStride / 4);
+                return table;
+            };
             plans.push({ tensor, rows, packed, tiled, stride, tile, tiles, spans, pipeline, layout: pipeline.getBindGroupLayout(0),
                 shape: Uint32Array.of(columns, stride, type, packed ? batch : 1) });
         }
@@ -613,36 +621,37 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
     }
 
     async function residentOptions(options, fullLayer) {
-        residentShader ??= loadComputeShader(device, new URL("./gemma4-resident.wgsl", import.meta.url));
-        fusedAttention ??= Promise.all([
-            residentShader.then((shader) => compile(shader, "gemma_prefill_qkv")),
-            loadComputeShader(device, new URL("./gemma4-attention.wgsl", import.meta.url)).then((shader) =>
-                compile(shader, "gemma_attend_prefill_resident")),
-        ]);
-        if (fullLayer) fusedLayer ??= Promise.all([
-            residentShader.then((shader) => compile(shader, "gemma_prefill_norm")),
-            residentShader.then((shader) => compile(shader, "gemma_prefill_residual")),
-            gemmaPipelines.gelu(),
-            gemmaPipelines.packedGateUp?.(),
-        ]);
-        const [[writeQkv, attend], [freq, qNorm, kNorm, postAttn, ffnScale, postFfn, [factor]], layer, attnScale] =
-            await Promise.all([fusedAttention, options.parameters, fullLayer ? fusedLayer : null, options.attnScale]);
-        return { writeQkv, attend, freq, qNorm, kNorm, epsilon: options.epsilon, layer: layer && {
+        const [writeQkv, attend, [freq, qNorm, kNorm, postAttn, ffnScale, postFfn, [factor]], layer, attnScale] =
+            await Promise.all([
+                pipeline("resident", "gemma_prefill_qkv"),
+                pipeline("attention", "gemma_attend_prefill_resident"),
+                options.parameters,
+                fullLayer ? Promise.all([
+                    pipeline("resident", "gemma_prefill_norm"),
+                    pipeline("resident", "gemma_prefill_residual"),
+                    gemmaPipelines.gelu(),
+                    gemmaPipelines.packedGateUp?.(),
+                ]) : null,
+                options.attnScale,
+            ]);
+        return { owner: options.owner, writeQkv, attend, freq, qNorm, kNorm, epsilon: options.epsilon, layer: layer && {
             norm: layer[0], residual: layer[1], gelu: layer[2], packedGateUp: layer[3], attnScale, postAttn, ffnScale, postFfn, factor,
         } };
     }
 
     async function runResident(parts, input, batch) {
-        const pool = gemmaPipelines.prefillScratch;
+        const { prefillScratch: pool, prefillKv, parameters } = gemmaPipelines;
+        parameters.checkBudget();
         try {
-            return await runGemmaResidentPrefill(device, signal, cache, parts, input, batch, offsetStride, pool, gemmaPipelines.prefillKv);
+            return await runGemmaResidentPrefill(device, signal, cache, parts, input, batch, offsetStride, pool, prefillKv, parameters);
         } catch (error) {
+            parameters.clear(error);
             if (!pool || !(error instanceof WebGpuMemoryError)) throw error;
             // Release persistent KV too. Retry from host pages and keep retention
             // disabled for the remaining batches of this prompt.
             gemmaPipelines.prefillKv?.release();
             signal?.throwIfAborted();
-            return runGemmaResidentPrefill(device, signal, cache, parts, input, batch, offsetStride, null, gemmaPipelines.prefillKv);
+            return runGemmaResidentPrefill(device, signal, cache, parts, input, batch, offsetStride, null, prefillKv, parameters);
         }
     }
 
@@ -736,7 +745,7 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
                     async function project(plan, from, to, copyOffset) {
                         const { tensor, rows, stride, tile, tiles, spans, shape } = plan;
                         const copyResult = copyOffset !== undefined, resultBytes = batch * rows * 4;
-                        const params = uploadUniform(shape), offsets = uploadUniform(spans);
+                        const params = uploadUniform(shape), offsets = uploadUniform(spans());
                         const command = (first, last, weightAt) => {
                             const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
                             encodeGemmaProjection(device, pass, plan, from, to, params, offsets, batch,
