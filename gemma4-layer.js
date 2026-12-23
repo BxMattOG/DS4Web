@@ -85,11 +85,11 @@ export function gemmaLayerTensors(layer, local) {
         "ffn_gate", "ffn_up", "ffn_down"].map((name) => layer.tensor(name));
 }
 
-export function createGemmaDecoder(kernels, model, targetHistory) {
+export function createGemmaDecoder(kernels, model, targetHistory, half = false) {
     const { shape, head } = model, { embedding, epsilon, widths, sliding } = shape;
     const histories = sliding.map((local) => targetHistory
         ? targetHistory[+local]
-        : createGemmaHistory(widths[+local], shape.kvHeads[+local], local ? shape.window : 0));
+        : createGemmaHistory(widths[+local], shape.kvHeads[+local], local ? shape.window : 0, half));
     const frequencies = [], rotations = createGemmaRotations();
     function layerParameters(layer, local, positions) {
         const schedule = frequencies[+local] ??= gemmaFrequencies(model, local);

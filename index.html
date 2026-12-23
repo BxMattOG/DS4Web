@@ -341,8 +341,11 @@
             </div>
             <label class="inline"><input id="mistral-mtp" type="checkbox"> Mistral 5 speculative decoding (MTP)</label>
             <label>Gemma MTP assistant GGUF (optional) <input id="gemma-assistant" type="file" accept=".gguf"></label>
+            <label class="inline"><input id="gemma-half-kv" type="checkbox"> Use FP16 for Gemma KV memory and checkpoints</label>
+            <p>Halves KV storage. Rounding can change generated text. Leave off for full precision.</p>
             <label class="inline"><input id="gemma-kv" type="checkbox"> Save and reuse a text prompt KV checkpoint on this device</label>
-            <p>Disk KV verifies the entire model file once per selection. Browser storage holds the saved prompt tokens and KV.</p>
+            <label class="inline"><input id="gemma-prefix-kv" type="checkbox" disabled> Save the longest prefix that fits for long prompts</label>
+            <p>Disk KV stores prompt tokens and KV in this browser and verifies the entire model on first use. The 256 MiB limit fits 390 tokens in FP32 or 780 in FP16.</p>
           </div>
         </details>
       </div>

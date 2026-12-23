@@ -55,14 +55,25 @@ fn gemma_prefill_residual(@builtin(workgroup_id) group: vec3<u32>, @builtin(loca
 @group(0) @binding(7) var<storage, read> qk_scale: array<f32>;
 @group(0) @binding(8) var<storage, read> phase: array<vec2<f32>>;
 @group(0) @binding(9) var<storage, read_write> query: array<u32>;
-@group(0) @binding(10) var<storage, read_write> kv: array<f32>;
+@group(0) @binding(10) var<storage, read_write> kv: array<u32>;
 @group(0) @binding(11) var<uniform> attention: vec4<u32>; // width, Q heads, KV heads, window
 @group(0) @binding(12) var<uniform> position: vec4<u32>; // absolute position, global page row
+
+override kv_half: bool = false;
 
 fn component(kind: u32, at: u32) -> f32 {
     if (kind == 0u) { return q[at]; }
     if (kind == 1u) { return k[at]; }
     return v[at];
+}
+
+fn rotate_qk(kind: u32, base: u32, token: u32, inv: f32, i: u32) -> vec2<f32> {
+    let width = attention.x;
+    let half = width / 2u;
+    let a = (component(kind, base + i) * inv) * qk_scale[kind * width + i];
+    let b = (component(kind, base + half + i) * inv) * qk_scale[kind * width + half + i];
+    let rot = phase[token * half + i];
+    return vec2<f32>(a * rot.x - b * rot.y, b * rot.x + a * rot.y);
 }
 
 fn write_qkv(group: vec3<u32>, lane: u32, prefill: bool) {
@@ -85,7 +96,7 @@ fn write_qkv(group: vec3<u32>, lane: u32, prefill: bool) {
     let stride = width * kv_heads * 2u;
     var slot = position.y + token;
     if (attention.w != 0u) {
-        let rows = arrayLength(&kv) / stride;
+        let rows = arrayLength(&kv) * select(1u, 2u, kv_half) / stride;
         if (!prefill) { slot = p % rows; }
         else if (slot >= rows) { slot -= rows; }
     }
@@ -97,22 +108,36 @@ fn write_qkv(group: vec3<u32>, lane: u32, prefill: bool) {
     }
     let inv = inverse_rms(sum, lane, width);
     if (kind == 2u) {
-        for (var i = lane; i < width; i += 64u) { kv[kv_base + width * kv_heads + i] = v[in_base + i] * inv; }
+        let base = kv_base + width * kv_heads;
+        if (kv_half) {
+            for (var i = lane * 2u; i < width; i += 128u) {
+                kv[(base + i) / 2u] = pack2x16float(vec2<f32>(v[in_base + i], v[in_base + i + 1u]) * inv);
+            }
+        } else {
+            for (var i = lane; i < width; i += 64u) { kv[base + i] = bitcast<u32>(v[in_base + i] * inv); }
+        }
         return;
     }
     let half = width / 2u;
+    // One writer owns two adjacent rotations and both packed words.
+    // Compact GPU heads are divisible by four, including the final pair.
+    if (kv_half && kind == 1u) {
+        for (var i = lane * 2u; i < half; i += 128u) {
+            let a = rotate_qk(kind, in_base, token, inv, i);
+            let b = rotate_qk(kind, in_base, token, inv, i + 1u);
+            kv[(kv_base + i) / 2u] = pack2x16float(vec2<f32>(a.x, b.x));
+            kv[(kv_base + half + i) / 2u] = pack2x16float(vec2<f32>(a.y, b.y));
+        }
+        return;
+    }
     for (var i = lane; i < half; i += 64u) {
-        let a = (component(kind, in_base + i) * inv) * qk_scale[kind * width + i];
-        let b = (component(kind, in_base + half + i) * inv) * qk_scale[kind * width + half + i];
-        let rot = phase[token * half + i];
-        let lo = a * rot.x - b * rot.y;
-        let hi = b * rot.x + a * rot.y;
+        let pair = bitcast<vec2<u32>>(rotate_qk(kind, in_base, token, inv, i));
         if (kind == 0u) {
-            query[q_base + head * width + i] = bitcast<u32>(lo);
-            query[q_base + head * width + half + i] = bitcast<u32>(hi);
+            query[q_base + head * width + i] = pair.x;
+            query[q_base + head * width + half + i] = pair.y;
         } else {
-            kv[kv_base + i] = lo;
-            kv[kv_base + half + i] = hi;
+            kv[kv_base + i] = pair.x;
+            kv[kv_base + half + i] = pair.y;
         }
     }
     if (group.x == 0u && lane == 0u) {

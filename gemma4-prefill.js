@@ -1,3 +1,4 @@
+import { gemmaKvRowBytes } from "./gemma4-kv-format.js";
 import { kvPageRows } from "./gemma4-attention.js";
 import { storageLimit } from "./gpu-dispatch.js";
 
@@ -17,9 +18,9 @@ export function gemmaRingRows(position, window, capacity) {
 export function uploadGemmaKv(device, history, start, end, buffer, rows, origin = 0) {
     if (start >= end) return;
     const { stride } = history;
-    for (const [pos, values] of history.range(start, end)) {
+    for (const [pos, values] of history.storageRange(start, end)) {
         const slot = (pos - origin) % rows, tail = Math.min(values.length, (rows - slot) * stride);
-        device.queue.writeBuffer(buffer, slot * stride * 4, values.subarray(0, tail));
+        device.queue.writeBuffer(buffer, slot * gemmaKvRowBytes(history), values.subarray(0, tail));
         if (tail < values.length) device.queue.writeBuffer(buffer, 0, values.subarray(tail));
     }
 }
@@ -45,13 +46,13 @@ export function createGemmaPrefillKv(device, promptRows, batchRows, budget = gem
         // use the slab and upload just those rows from the host.
         return (batch >= gemmaMinFusedRows || handoff) && (window > 0 || end + batch <= rows);
     }
-    function acquire({ history, first, end, window, stride, historyBytes, kvBytes }, usage) {
+    function acquire({ history, first, end, window, historyBytes, kvBytes }, usage) {
         const previous = slabs.get(history);
         if (previous) return previous;
 
         // Every query in the batch must see its own window, including the first
         // query, which can still need window - 1 rows from the previous batch.
-        const rowBytes = stride * 4, next = end + historyBytes / rowBytes;
+        const rowBytes = gemmaKvRowBytes(history), next = end + historyBytes / rowBytes;
         const prefillRows = Math.min(promptRows - first, window ? window - 1 + batchRows : promptRows);
         const decodeRows = !handoff ? 0 : window ? gemmaRingRows(promptRows, window, decodeTotal)
             : Math.min(decodeTotal, Math.ceil(promptRows / gemmaGlobalPageRows) * gemmaGlobalPageRows);
@@ -81,12 +82,12 @@ export function createGemmaPrefillKv(device, promptRows, batchRows, budget = gem
         // Keep the entire planned decode capacity available. Sliding rings may
         // include up to one batch of overlap beyond the ordinary window.
         let spare = gemmaGpuKvBudget - histories.reduce((sum, h) =>
-            sum + 4 * h.stride * Math.min(capacity, h.window || capacity), 0);
+            sum + gemmaKvRowBytes(h) * Math.min(capacity, h.window || capacity), 0);
         for (const history of histories) {
             const slab = slabs.get(history);
             if (!handoff || !slab || history.end !== promptRows || slab.end < 0 ||
                 slab.end > promptRows || promptRows - slab.end >= gemmaMinFusedRows) continue;
-            const { stride, window } = history, rowBytes = stride * 4;
+            const { window } = history, rowBytes = gemmaKvRowBytes(history);
             if (window) {
                 if (slab.rows < Math.min(window, promptRows + 1)) continue;
             } else {
@@ -111,9 +112,9 @@ export function createGemmaPrefillKv(device, promptRows, batchRows, budget = gem
 // Absolute row numbers in [first, end + batch) occupy at most one ring.
 // The shader sees the absolute position corresponding to physical slot zero.
 export function bindGemmaPrefillKv(device, geometry, make, retained) {
-    const { history, first, end, stride, kvBytes, historyBytes } = geometry;
+    const { history, first, end, kvBytes, historyBytes } = geometry;
     const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
-    const rowBytes = stride * 4;
+    const rowBytes = gemmaKvRowBytes(history);
     const slab = retained?.acquire(geometry, usage);
     const buffer = slab?.buffer ?? make(kvBytes, usage);
     const rows = slab?.rows ?? kvBytes / rowBytes;

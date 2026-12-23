@@ -1,5 +1,9 @@
+import { gemmaKvRowBytes, gemmaKvView } from "./gemma4-kv-format.js";
+
+// Keep the original file and FP32 encoding. A different magic prevents
+// either precision from silently restoring a prefix from the other mode.
 const fileName = "gemma4-12b-prefix-v1.bin";
-const magic = 0x314b3447;
+const fp32Magic = 0x314b3447, fp16Magic = 0x324b3447;
 const sizeLimit = 256 * 1024 ** 2;
 const hashChunk = 16 * 1024 ** 2;
 const text = new TextEncoder();
@@ -24,18 +28,29 @@ export async function gemmaFileKey(files, signal, onProgress) {
     return new Uint8Array(await crypto.subtle.digest("SHA-256", await new Blob(hashes).arrayBuffer()));
 }
 
-export function bindGemmaCheckpoint(directory, key, signal) {
-    function layout(model, n) {
-        const segments = model.shape.sliding.map((local) => ({
-            start: local ? Math.max(0, n - model.shape.window) : 0,
-            stride: 2 * model.shape.widths[+local] * model.shape.kvHeads[+local],
-        }));
-        let size = 40 + 4 * (n + model.shape.embedding);
-        for (const segment of segments) {
-            segment.bytes = 4 * (n - segment.start) * segment.stride;
-            size += segment.bytes;
-        }
-        return { size, segments };
+export function gemmaCheckpointLayout({ shape }, n, half = false) {
+    let size = 40 + 4 * (n + shape.embedding);
+    const segments = shape.sliding.map((local) => {
+        const start = local ? Math.max(0, n - shape.window) : 0;
+        const stride = 2 * shape.widths[+local] * shape.kvHeads[+local];
+        const bytes = gemmaKvRowBytes({ stride, half }) * (n - start);
+        size += bytes;
+        return { start, bytes };
+    });
+    return { size, segments };
+}
+
+export function bindGemmaCheckpoint(directory, key, signal, { prefix = false, limit = sizeLimit } = {}) {
+    limit = Math.min(limit, sizeLimit);
+    // Defer the full model scan until a plausible hit or a fitting write.
+    let verified;
+    async function identity() {
+        signal?.throwIfAborted();
+        verified ??= typeof key === "function" ? key() : key;
+        const bytes = await verified;
+        signal?.throwIfAborted();
+        if (!(bytes instanceof Uint8Array) || bytes.length !== 32) throw new Error("Invalid Gemma checkpoint identity.");
+        return bytes;
     }
     async function open() {
         try {
@@ -46,41 +61,58 @@ export function bindGemmaCheckpoint(directory, key, signal) {
         }
     }
     return {
+        saveLength(model, length, half) {
+            if (gemmaCheckpointLayout(model, length, half).size <= limit) return length;
+            if (!prefix) return 0;
+            let low = 0, high = length - 1;
+            while (low < high) {
+                const mid = Math.ceil((low + high) / 2);
+                if (gemmaCheckpointLayout(model, mid, half).size <= limit) low = mid;
+                else high = mid - 1;
+            }
+            return low;
+        },
         async read(model, ids, decoder) {
+            signal?.throwIfAborted();
             const handle = await open();
             if (!handle) return null;
             const file = await handle.getFile();
-            if (file.size < 40 || file.size > sizeLimit) throw new Error("Invalid Gemma KV checkpoint size.");
+            if (file.size < 40 || file.size > limit) throw new Error("Invalid Gemma KV checkpoint size.");
             const header = await file.slice(0, 40).arrayBuffer(), view = new DataView(header);
-            if (view.getUint32(0, true) !== magic) throw new Error("Unknown Gemma KV checkpoint version.");
-            if (new Uint8Array(header, 8).some((byte, i) => byte !== key[i])) return null;
+            const magic = view.getUint32(0, true), half = magic === fp16Magic;
+            if (!half && magic !== fp32Magic) throw new Error("Unknown Gemma KV checkpoint version.");
+            if (half !== Boolean(decoder.histories[0].half)) return null;
             const n = view.getUint32(4, true);
             if (!n || n > ids.length) return null;
-            const { size, segments } = layout(model, n);
+            const { size, segments } = gemmaCheckpointLayout(model, n, half);
             if (size !== file.size) throw new Error("Truncated or incompatible Gemma KV checkpoint.");
             const prefix = new Uint32Array(await file.slice(40, 40 + n * 4).arrayBuffer());
-            if (prefix.some((id, i) => id !== ids[i])) return null;
+            if (prefix.length !== n || prefix.some((id, i) => id !== ids[i])) return null;
+            const expected = await identity();
+            if (new Uint8Array(header, 8).some((byte, i) => byte !== expected[i])) return null;
             let offset = 40 + 4 * n;
-            async function readFloats(bytes) {
+            async function readFloats(bytes, packed = false) {
                 signal?.throwIfAborted();
-                const data = new Float32Array(await file.slice(offset, offset + bytes).arrayBuffer());
-                if (data.byteLength !== bytes || data.some((v) => !Number.isFinite(v))) throw new Error("Invalid Gemma KV checkpoint floats.");
+                const data = await file.slice(offset, offset + bytes).arrayBuffer();
+                signal?.throwIfAborted();
+                if (data.byteLength !== bytes) throw new Error("Truncated Gemma KV checkpoint.");
                 offset += bytes;
-                return data;
+                return gemmaKvView(data, 0, bytes, packed);
             }
             const hidden = await readFloats(model.shape.embedding * 4);
             for (const [i, { start, bytes }] of segments.entries()) {
-                decoder.histories[i].restore(start, await readFloats(bytes), n);
+                decoder.histories[i].restore(start, await readFloats(bytes, half), n);
             }
             return { position: n, hidden };
         },
         async write(model, ids, decoder, hidden) {
-            const n = ids.length, { size, segments } = layout(model, n);
-            if (size > sizeLimit) return false;
+            const half = decoder.histories[0].half;
+            const n = ids.length, { size, segments } = gemmaCheckpointLayout(model, n, half);
+            if (!n || size > limit) return false;
             const header = new Uint8Array(40), view = new DataView(header.buffer);
-            view.setUint32(0, magic, true);
+            view.setUint32(0, half ? fp16Magic : fp32Magic, true);
             view.setUint32(4, n, true);
-            header.set(key, 8);
+            header.set(await identity(), 8);
             const handle = await directory.getFileHandle(fileName, { create: true });
             const writer = await handle.createWritable({ mode: "exclusive" });
             try {
@@ -88,11 +120,12 @@ export function bindGemmaCheckpoint(directory, key, signal) {
                 await writer.write(Uint32Array.from(ids));
                 await writer.write(hidden);
                 for (const [i, { start }] of segments.entries()) {
-                    for (const [, rows] of decoder.histories[i].range(start, n)) {
+                    for (const [, rows] of decoder.histories[i].storageRange(start, n)) {
                         signal?.throwIfAborted();
                         await writer.write(rows);
                     }
                 }
+                signal?.throwIfAborted();
                 await writer.close();
                 return true;
             } catch (error) {
@@ -103,9 +136,9 @@ export function bindGemmaCheckpoint(directory, key, signal) {
     };
 }
 
-export async function openGemmaCheckpoint(key, signal) {
+export async function openGemmaCheckpoint(key, signal, options) {
     if (!navigator.storage?.getDirectory) throw new Error("Browser-local disk storage is unavailable.");
-    return bindGemmaCheckpoint(await navigator.storage.getDirectory(), key, signal);
+    return bindGemmaCheckpoint(await navigator.storage.getDirectory(), key, signal, options);
 }
 
 export async function clearGemmaCheckpoint() {

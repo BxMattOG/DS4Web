@@ -6,7 +6,7 @@ import { generateGemma } from "./gemma4-engine.js";
 import { makeGemmaFixture } from "./gemma4-fixture.js";
 import { createWeightCache } from "./weight-cache.js";
 
-export async function traceGemma({ fullDepth = false, comparePrefill = false, compareHandoff = false, measureRope = false } = {}) {
+export async function traceGemma({ half = false, fullDepth = false, comparePrefill = false, compareHandoff = false, measureRope = false } = {}) {
     if ([comparePrefill, compareHandoff, measureRope].filter(Boolean).length > 1) {
         throw new Error("Choose one Gemma trace comparison at a time.");
     }
@@ -106,7 +106,7 @@ export async function traceGemma({ fullDepth = false, comparePrefill = false, co
                     if (measureRope && name === "prefill") phase.rope = { layers: 0, writes: 0, writeBytes: 0 };
                 }
                 const result = await generateGemma(active, model, {
-                    signal, messages: [{ role: "user", content }], maxTokens: fullDepth ? 3 : 8,
+                    signal, gemmaHalfKv: half, messages: [{ role: "user", content }], maxTokens: fullDepth ? 3 : 8,
                     onPrefillStart: () => begin("prefill"),
                     onPrefillEnd: () => begin("head"),
                     onToken({ id }) {

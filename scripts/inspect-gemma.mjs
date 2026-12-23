@@ -91,7 +91,8 @@ async function inspect(paths) {
     console.log("Resident decode also needs complete GPU cache hits, compatible device limits and space for GPU KV.");
     console.log("\nHost KV estimate for text (prompt + maximum new tokens)");
     for (const tokens of [128, 512, 1024, 2048, 4096, 8192, 16384, gemmaShape.context]) {
-        console.log(`  ${String(tokens).padStart(6)} tokens  ${mib(gemmaKvBytes(gemmaShape, tokens, gemmaPrefillRows))} MiB`);
+        const cost = (half) => mib(gemmaKvBytes(gemmaShape, tokens, gemmaPrefillRows, half));
+        console.log(`  ${String(tokens).padStart(6)} tokens  ${cost(false)} MiB FP32  ${cost(true)} MiB FP16`);
     }
     console.log("Excludes rewind reserves, GPU KV, scratch, model metadata and other runtime allocations.");
 }
