@@ -6,7 +6,7 @@ Start with the [local setup](README.md#run-locally). The app uses browser ES mod
 
 ```sh
 npm test
-node --test gemma4.test.mjs gemma4-prefill.test.mjs gemma4-resident.test.mjs gemma4-rope.test.mjs gemma4-setup.test.mjs gemma4-stream.test.mjs gemma4-timings.test.mjs weight-cache.test.mjs
+node --test gemma4.test.mjs gemma4-ffn.test.mjs gemma4-prefill.test.mjs gemma4-resident.test.mjs gemma4-rope.test.mjs gemma4-setup.test.mjs gemma4-stream.test.mjs gemma4-timings.test.mjs weight-cache.test.mjs
 npm run inspect
 npm start
 ```
@@ -14,6 +14,8 @@ npm start
 - **Node** covers GGUF parsing, tokenizer behavior, sampling, cache accounting, KV history, the API protocol and reduced model logic. It does not execute WGSL.
 - **Browser** runs under **Diagnostics → Synthetic self-tests**. Start with **Run self-test** for Q8_0 and **Run Gemma 4 self-test** for the supported model. Run family-specific tests for changes to shared code. Record the browser, adapter and whether it is a software fallback.
 - **Real weights** are necessary to establish model compatibility and throughput. Keep them outside version control. Follow the [measurement guide](docs/PERFORMANCE.md#measure-on-your-device) for performance changes.
+
+Benchmark every performance change against its base commit. Record the browser, adapter, quantization, shapes, batch sizes and cache state. Report cold and warm runs separately, include medians, ranges and any regressions, and verify outputs. Distinguish kernel timings from generation throughput. For packed projections use the [feed-forward benchmark](docs/PERFORMANCE.md#4-packed-feed-forward-projections).
 
 The checked-in [Flash reference data](flash-reference.json) is sufficient for normal tests. Regenerating it with `node flash-reference.mjs --write` requires a matching native `../ds4.c` outside this checkout and a C99 compiler. Review changes to the reference against the native source.
 
@@ -31,7 +33,7 @@ The checked-in [Flash reference data](flash-reference.json) is sufficient for no
 | Projection scheduling and GPU kernels | [flash-kernels.js](flash-kernels.js), [gemma4-packed.wgsl](gemma4-packed.wgsl), [gemma4-subgroup.wgsl](gemma4-subgroup.wgsl) |
 | Attention and resident decode | [gemma4-attention.js](gemma4-attention.js), [gemma4-attention.wgsl](gemma4-attention.wgsl), [gemma4-resident.js](gemma4-resident.js), [gemma4-resident.wgsl](gemma4-resident.wgsl) |
 | Media ingestion and projection | [gemma4-media-input.js](gemma4-media-input.js), [gemma4-media.js](gemma4-media.js) |
-| Model-free checks | [gemma4-fixture.js](gemma4-fixture.js), [gemma4-probe.js](gemma4-probe.js), [gemma4-trace.js](gemma4-trace.js), [gemma4-stream-trace.js](gemma4-stream-trace.js), [gemma4-setup-trace.js](gemma4-setup-trace.js) |
+| Model-free checks | [gemma4-fixture.js](gemma4-fixture.js), [gemma4-probe.js](gemma4-probe.js), [gemma4-trace.js](gemma4-trace.js), [gemma4-ffn-trace.js](gemma4-ffn-trace.js), [gemma4-stream-trace.js](gemma4-stream-trace.js), [gemma4-setup-trace.js](gemma4-setup-trace.js) |
 
 The loopback server serves only root-level HTML, JS, WGSL and JSON assets with lowercase alphanumeric or hyphenated names. Keep browser modules in that layout unless the server and asset tests change together. Node-only utilities can live under `scripts/`.
 
