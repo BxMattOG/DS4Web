@@ -126,7 +126,7 @@ export function createGemmaDecoder(kernels, model, targetHistory) {
             const layer = model.layers[index], history = histories[index], local = sliding[index];
             if (!positions.every((position, i) => position === history.end + i)) break;
             const tensors = gemmaLayerTensors(layer, local);
-            layers.push({ tensors, history, prepare: () => ({ epsilon, parameters: layerParameters(layer, local),
+            layers.push({ tensors, history, prepare: () => ({ owner: layer, epsilon, parameters: layerParameters(layer, local),
                 attnScale: layer.vector("attn_norm") }) });
         }
         if (layers.length < 2) return null;
@@ -156,7 +156,7 @@ export function createGemmaDecoder(kernels, model, targetHistory) {
         let projected, fullLayer = false;
         if (textPrefill && !targetHistory && rows.length >= gemmaMinFusedRows && (kernels.gemmaPrefillLayer || kernels.gemmaPrefillAttention) &&
             positions.every((position, i) => position === history.end + i)) {
-            const tensors = [...qkv, layer.tensor("attn_output")], options = { history, parameters, epsilon, attnScale };
+            const tensors = [...qkv, layer.tensor("attn_output")], options = { owner: layer, history, parameters, epsilon, attnScale };
             const residentPrefill = async () => {
                 if (kernels.gemmaPrefillLayer) {
                     const ffn = ["ffn_gate", "ffn_up", "ffn_down"].map((name) => layer.tensor(name));

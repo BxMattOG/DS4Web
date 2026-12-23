@@ -285,6 +285,7 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
     if (ramNote) reports.push(ramNote);
     const before = weightCache?.stats();
     kernels ??= await createFlashKernels(device, kernelSignal, weightCache);
+    const setupBefore = gemma ? kernels.gemmaSetupStats() : null;
     if (model.shape.arch === "glm5-next") {
         kernels.createKdaState = await createGlmKda(device, signal);
         if (selfTest === "glm-flash") reports.push(await checkGlmKda(kernels.createKdaState));
@@ -459,6 +460,14 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
         if (monitorUnavailable) reports.push("The local memory probe stopped responding; weight caches stopped growing.");
     }
     const size = (n) => n < 1024 ** 2 ? `${(n / 1024).toFixed(1)} KiB` : weightSize(n);
+    if (setupBefore) {
+        const { bytes, hits, reusedBytes, disabled } = kernels.gemmaSetupStats();
+        if (hits > setupBefore.hits) {
+            reports.push(`GPU parameter cache recorded ${hits - setupBefore.hits} hits and avoided ${size(reusedBytes - setupBefore.reusedBytes)} ` +
+                `of uploads. Retained ${size(bytes)} of immutable parameters.`);
+        }
+        if (disabled) reports.push("GPU parameter caching was disabled after an allocation failure.");
+    }
     if (result.prefillKv) {
         const { uploadedBytes, reusedBytes, peakBytes } = result.prefillKv;
         reports.push(`Fused prefill reused ${size(reusedBytes)} of KV on the GPU and uploaded ${size(uploadedBytes)} ` +

@@ -197,7 +197,7 @@ export async function generateGemma(kernels, model, {
                                 pair = await resident.stepPair(id, position, tokenizer.stop);
                             } catch (error) {
                                 if (!(error instanceof WebGpuMemoryError)) throw error;
-                                pair = { retry: true };
+                                pair = { retry: true, error };
                                 onOptimization?.("Not enough WebGPU memory for greedy pairing; retrying one token at a time.");
                             }
                             signal?.throwIfAborted();
@@ -215,7 +215,7 @@ export async function generateGemma(kernels, model, {
                             if (pair?.retry) {
                                 // A tentative step may have overwritten sliding GPU rows. Start again from host KV.
                                 chainGreedy = false;
-                                resident.destroy();
+                                resident.destroy(pair.error);
                                 resident = await startResident();
                                 onOptimization?.("Greedy pair not committed; using the exact single-token path.");
                             }
@@ -250,6 +250,8 @@ export async function generateGemma(kernels, model, {
                     // The suffix or output head can also run out of memory after the prefix
                     // has appended KV. Discard this single uncommitted row before replay.
                     if (resident?.stepPrefix) decoder.commit(position);
+                    resident?.destroy(error);
+                    resident = null;
                     onOptimization?.("Not enough WebGPU memory for Gemma resident state; using paged decode.");
                 }
                 resident?.destroy();

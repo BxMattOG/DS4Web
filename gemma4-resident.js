@@ -1,6 +1,7 @@
 import { flashRowBytes, Q4_0, Q8_0 } from "./flash-kernels.js";
 import { filterGemmaLogits, gemmaEmbedding, gemmaFrequencies, gemmaGreedyCandidate, gemmaGreedyToken, gemmaLayerTensors } from "./gemma4-layer.js";
-import { loadComputeShader, storageLimit, withGpuErrors } from "./gpu-dispatch.js";
+import { gemmaShaders } from "./gemma4-setup.js";
+import { storageLimit, withGpuErrors } from "./gpu-dispatch.js";
 import { gemmaGlobalPageRows, gemmaGpuKvBudget, gemmaRingRows, uploadGemmaKv } from "./gemma4-prefill.js";
 
 const tileRows = 32, tileThreshold = 128;
@@ -67,6 +68,8 @@ export async function planGemmaResident(model, histories, total, limits, cache, 
 export async function createGemmaResident(device, cache, pipelines, model, allHistories, total, signal, onOptimization) {
     const { shape, head } = model, { embedding, hidden, heads, widths, vocab, epsilon } = shape;
     const plan = await planGemmaResident(model, allHistories, total, device.limits, cache, pipelines.tileRows);
+    const { parameters } = pipelines;
+    parameters.checkBudget();
     if (!plan) {
         onOptimization?.("Using paged decode. The first layer needs cached Q4_0/Q8_0 weights and space for GPU KV.");
         return null;
@@ -98,9 +101,12 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
         device.queue.writeBuffer(buffer, 0, data);
         return buffer;
     };
-    function destroy() {
+    const fixed = parameters.bind(upload);
+    function destroy(error) {
         for (const buffer of buffers) buffer.destroy();
         buffers.clear();
+        if (error) parameters.clear(error);
+        parameters.checkBudget();
     }
     // A global page may bind a byte range of a larger prefill buffer.
     const items = (bindings) => Object.entries(bindings).map(([binding, resource]) => ({
@@ -124,29 +130,21 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
     const subgroup = device.features.has("subgroups");
     try {
         return await withGpuErrors(device, "Gemma resident decoder", async () => {
-            const [packed, gelu, resident, attention] = await Promise.all([
-                subgroup ? loadComputeShader(device, new URL("./gemma4-subgroup.wgsl", import.meta.url)).then((module) =>
-                    device.createComputePipelineAsync({ layout: "auto", compute: {
-                        module, entryPoint: "gemma_subgroup",
-                    } }))
-                    : pipelines.packedDecode(),
-                pipelines.gelu(),
-                loadComputeShader(device, new URL("./gemma4-resident.wgsl", import.meta.url)),
-                loadComputeShader(device, new URL("./gemma4-attention.wgsl", import.meta.url)),
-            ]);
-            const compile = (module, entryPoint, constants) =>
-                device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint, constants } });
+            const { pipeline: compile } = gemmaShaders(device);
             const tileConstants = { attention_tile_rows: tileRows };
-            const [norm, residual, writeQkv, attend, attendPage, mergePages, ringTiles, pageTiles, mergeTiles, embed, greedyPick] = await Promise.all([
-                compile(resident, "gemma_norm"), compile(resident, "gemma_residual"),
-                compile(resident, "gemma_write_qkv"), compile(attention, "gemma_attend_resident"),
-                paged && !tiled ? compile(attention, "gemma_attend") : null,
-                paged && !tiled ? compile(attention, "gemma_merge_pages") : null,
-                tiled ? compile(attention, "gemma_attend_ring_tiles", tileConstants) : null,
-                tiled ? compile(attention, "gemma_attend_page_tiles", tileConstants) : null,
-                tiled ? compile(attention, "gemma_merge_tiles", tileConstants) : null,
-                full && model.tied ? compile(resident, "gemma_embed") : null,
-                compactGreedy ? compile(resident, "gemma_greedy_candidates") : null,
+            const [packed, gelu, norm, residual, writeQkv, attend, attendPage, mergePages, ringTiles, pageTiles,
+                mergeTiles, embed, greedyPick] = await Promise.all([
+                subgroup ? compile("subgroup", "gemma_subgroup") : pipelines.packedDecode(),
+                pipelines.gelu(),
+                compile("resident", "gemma_norm"), compile("resident", "gemma_residual"),
+                compile("resident", "gemma_write_qkv"), compile("attention", "gemma_attend_resident"),
+                paged && !tiled ? compile("attention", "gemma_attend") : null,
+                paged && !tiled ? compile("attention", "gemma_merge_pages") : null,
+                tiled ? compile("attention", "gemma_attend_ring_tiles", tileConstants) : null,
+                tiled ? compile("attention", "gemma_attend_page_tiles", tileConstants) : null,
+                tiled ? compile("attention", "gemma_merge_tiles", tileConstants) : null,
+                full && model.tied ? compile("resident", "gemma_embed") : null,
+                compactGreedy ? compile("resident", "gemma_greedy_candidates") : null,
             ]);
             const [global, local] = await Promise.all([gemmaFrequencies(model, false), gemmaFrequencies(model, true)]);
             const phases = [global, local].map((frequencies) => ({
@@ -171,20 +169,22 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
             const greedyReadback = candidates ? allocate(candidateBytes + historyBytes, GPUBufferUsage.MAP_READ | io) : null;
             let pick;
             if (greedyPick) {
-                const mask = new Uint32Array(Math.ceil(vocab / 32));
-                for (const id of model.suppressed) mask[id >>> 5] |= 1 << (id & 31);
-                pick = work(greedyPick, { 0: output, 15: upload(mask), 16: candidates }, candidateGroups);
+                pick = work(greedyPick, { 0: output, 15: fixed.mask(model), 16: candidates }, candidateGroups);
             }
-            const positionBuffer = allocate(16, uniform | io), normalizedParams = upload(Float32Array.of(epsilon, 1, 0, 0), uniform);
+            const positionBuffer = allocate(16, uniform | io);
+            const normalizedParams = fixed.uniform(Float32Array.of(epsilon, 1, 0, 0));
             const activate = work(gelu, { 0: up, 2: gate }, Math.ceil(hidden / 128));
             const alignment = Math.max(16, device.limits.minUniformBufferOffsetAlignment), layout = packed.getBindGroupLayout(0);
             let planIndex = 0;
             function project(from, to) {
                 const index = planIndex++, { tensor, rows, tile, stride } = plans[index];
-                const tiles = Math.ceil(rows / tile), data = new Uint32Array((tiles + 1) * alignment / 4);
-                data.set([tensor.columns, stride, tensor.type, 1]);
-                for (let i = 0; i < tiles; i++) data.set([0, i * tile, rows, 0], (i + 1) * alignment / 4);
-                const params = upload(data, uniform);
+                const tiles = Math.ceil(rows / tile);
+                const params = fixed.table(`decode:${tensor.type}:${tensor.columns}:${stride}:${rows}:${tile}`, () => {
+                    const data = new Uint32Array((tiles + 1) * alignment / 4);
+                    data.set([tensor.columns, stride, tensor.type, 1]);
+                    for (let i = 0; i < tiles; i++) data.set([0, i * tile, rows, 0], (i + 1) * alignment / 4);
+                    return data;
+                });
                 let groups;
                 return (pass, weights) => {
                     groups ??= weights[index].map((buffer, i) => device.createBindGroup({ layout, entries: [
@@ -201,7 +201,7 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                 };
             }
             function normalize(pipeline, from, to, scale, params = normalizedParams) {
-                return work(pipeline, [from, upload(scale), to, params]);
+                return work(pipeline, [from, fixed.vector(scale), to, params]);
             }
             const blocks = [];
             const inherited = pipelines.prefillKv?.takeForDecode(histories, capacity, pageRows, buffers);
@@ -211,35 +211,38 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                 signal?.throwIfAborted();
                 const history = histories[i], { width, window, heads: kvHeads, stride } = history, bytes = stride * 4;
                 const sliding = shape.sliding[i];
-                const qk = new Float32Array(2 * width);
-                qk.set(await layer.vector("attn_q_norm"));
-                qk.set(await layer.vector("attn_k_norm"), width);
-                const scale = upload(qk);
-                const params = upload(Uint32Array.of(width, heads, kvHeads, window), uniform);
-                const layerParams = upload(Float32Array.of(epsilon, (await layer.vector("layer_output_scale"))[0], 0, 0), uniform);
+                const [qScale, kScale, [factor], attnScale, postAttn, ffnScale, postFfn] = await Promise.all([
+                    layer.vector("attn_q_norm"), layer.vector("attn_k_norm"), layer.vector("layer_output_scale"),
+                    layer.vector("attn_norm"), layer.vector("post_attention_norm"), layer.vector("ffn_norm"), layer.vector("post_ffw_norm"),
+                ]);
+                const scale = fixed.qk(layer, qScale, kScale);
+                const params = fixed.uniform(Uint32Array.of(width, heads, kvHeads, window));
+                const layerParams = fixed.uniform(Float32Array.of(epsilon, factor, 0, 0));
                 const before = [
-                    normalize(norm, x, normalized, await layer.vector("attn_norm")),
+                    normalize(norm, x, normalized, attnScale),
                     project(normalized, q), project(normalized, k), ...(sliding ? [project(normalized, v)] : []),
                 ];
                 const after = [
                     project(mix, projected),
-                    normalize(residual, projected, x, await layer.vector("post_attention_norm")),
-                    normalize(norm, x, normalized, await layer.vector("ffn_norm")),
+                    normalize(residual, projected, x, postAttn),
+                    normalize(norm, x, normalized, ffnScale),
                     project(normalized, gate), project(normalized, up), activate, project(gate, projected),
-                    normalize(residual, projected, x, await layer.vector("post_ffw_norm"), layerParams),
+                    normalize(residual, projected, x, postFfn, layerParams),
                 ];
                 const pages = [], readOffset = offset;
                 const summaryBytes = (width + 2) * heads * 4;
                 const merge = tiled || (!window && paged) ? work(tiled ? mergeTiles : mergePages,
-                    { 1: query, 2: mix, 4: partials, 5: upload(Uint32Array.of(width, heads, window ? tileRows : pageRows,
-                        (window ? summaryBytes : tiled ? tilePageBytes : partialBytes) / 4), uniform) }, heads) : null;
+                    { 1: query, 2: mix, 4: partials, 5: fixed.uniform(Uint32Array.of(width, heads, window ? tileRows : pageRows,
+                        (window ? summaryBytes : tiled ? tilePageBytes : partialBytes) / 4)) }, heads) : null;
                 const slab = inherited?.get(history);
                 let current;
-                function makePage(first, rows, reuse = false) {
+                function makePage(first, rows, reuse, growing) {
                     const kv = reuse ? slab.buffer : allocate(rows * bytes, storage | io | copy);
                     const start = reuse ? first * bytes : 0;
                     const binding = { buffer: kv, offset: start, size: rows * bytes };
-                    const dims = upload(Uint32Array.of(width, heads, kvHeads, first), uniform);
+                    const shape = Uint32Array.of(width, heads, kvHeads, first);
+                    // Keep page growth local so a failed step cannot publish a bad buffer.
+                    const dims = growing ? upload(shape, uniform) : fixed.uniform(shape);
                     const summaryBinding = (offset, size) => ({ binding: 2, resource: { buffer: partials, offset, size } });
                     return { kv, first, rows, start,
                         write: work(writeQkv, { 3: normalizedParams, 4: q, 5: k, 6: sliding ? v : k, 7: scale,
@@ -267,7 +270,7 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                         if (!current || (position >= current.rows && current.rows < window)) {
                             const reuse = !current && Boolean(slab);
                             const rows = reuse ? slab.rows : gemmaRingRows(position, window, capacity);
-                            const next = makePage(0, rows, reuse);
+                            const next = makePage(0, rows, reuse, Boolean(move));
                             // The ring grows only before its first wrap, so its old rows are contiguous.
                             if (current) move(current.kv, next.kv);
                             else seed(next, Math.max(0, position - window), position);
@@ -276,7 +279,7 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                     } else {
                         while (pages.length <= Math.floor(position / pageRows)) {
                             const first = pages.length * pageRows, rows = Math.min(pageRows, capacity - first);
-                            const page = makePage(first, rows, slab && first + rows <= slab.rows);
+                            const page = makePage(first, rows, slab && first + rows <= slab.rows, Boolean(move));
                             seed(page, first, Math.min(position, first + rows));
                             pages.push(page);
                         }
@@ -417,7 +420,7 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
             let chainState;
             async function createChain() {
                 const [select, chainedEmbed] = await Promise.all([
-                    compile(resident, "gemma_greedy_chain"), compile(resident, "gemma_embed_chained"),
+                    compile("resident", "gemma_greedy_chain"), compile("resident", "gemma_embed_chained"),
                 ]);
                 const { tile, stride, rows } = plans.at(-1), tiles = Math.ceil(rows / tile);
                 const choice = allocate(pickBytes, storage | copy);
@@ -500,7 +503,7 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
             };
         });
     } catch (error) {
-        destroy();
+        destroy(error);
         throw error;
     }
 }
