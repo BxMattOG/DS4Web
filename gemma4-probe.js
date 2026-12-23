@@ -1,7 +1,7 @@
 import { createGemmaAttention, createGemmaHistory } from "./gemma4-attention.js";
 import { generateGemma } from "./gemma4-engine.js";
 import { makeGemmaFixture, gemmaScalarProjection } from "./gemma4-fixture.js";
-import { bindGemmaCheckpoint } from "./gemma4-kv.js";
+import { bindGemmaCheckpoint, gemmaCheckpointLayout } from "./gemma4-kv.js";
 import { encodeGemmaAudio, encodeGemmaImage, loadGemmaMedia } from "./gemma4-media.js";
 import { createFlashKernels, flashRowBytes, Q4_0, Q8_0 } from "./flash-kernels.js";
 import { fixtureRandom, packedWeights } from "./flash-fixture.js";
@@ -261,6 +261,47 @@ export async function runGemmaProbe(device, signal) {
         cached.releaseGemmaPrefillScratch();
         handed?.destroy();
     }
+    // Populate both sides from the same rounded prefix. Check packed KV
+    // through fused prefill, a global page crossing and paired readback.
+    const compact = createGemmaDecoder(cached, handoffModel, undefined, true);
+    const compactCpu = createGemmaDecoder(cpu, handoffModel, undefined, true);
+    for (const [i, h] of compact.histories.entries()) {
+        const first = h.window ? prefix - h.window : 0;
+        const values = new Float32Array((prefix - first) * h.stride);
+        for (const [pos, page] of baseDecoder.histories[i].range(first, prefix)) values.set(page, (pos - first) * h.stride);
+        h.restore(first, values, prefix);
+        compactCpu.histories[i].restore(first, values, prefix);
+    }
+    cached.beginGemmaPrefill(last, batch, { decodeTotal: total });
+    let packedState;
+    try {
+        if ((await compact.prefillGroup(rows, 0, positions))?.count !== 2) throw new Error("Missing FP16 KV prefill.");
+        compact.commit(last);
+        for (const pos of positions) await decode(compactCpu, ids[pos % ids.length], pos);
+        cached.releaseGemmaPrefillScratch(true);
+        packedState = await cached.gemmaResident(handoffModel, compact.histories, total);
+        if (!packedState?.decodeKv.reusedBytes || packedState.decodeKv.uploadedBytes) throw new Error("Missing FP16 KV handoff.");
+        const actual = await packedState.step(ids[1], last), expected = await decode(compactCpu, ids[1], last);
+        compact.commit(last + 1);
+        let error = 0;
+        for (const [i, value] of actual.entries()) if (value !== expected[i]) error = Math.max(error, Math.abs(value - expected[i]));
+        const pair = await packedState.stepPair(ids[2], last + 1, () => false);
+        if (pair?.next?.length !== 2) throw new Error("Missing paired FP16 KV readback.");
+        compact.commit(last + 3);
+        for (let i = 0; i < 2; i++) {
+            const scores = await decode(compactCpu, i ? pair.next[0] : ids[2], last + i + 1);
+            if (pair.next[i] !== scores.indexOf(Math.max(...scores))) throw new Error("FP16 KV changed paired token IDs.");
+        }
+        for (const [i, h] of compact.histories.entries()) {
+            const recent = (history) => [...history.range(last, last + 3)].map(([, values]) => values);
+            error = Math.max(error, maxError(recent(h), recent(compactCpu.histories[i])));
+        }
+        if (!(error < 0.01)) throw new Error(`FP16 KV differs from scalar logits or rows: ${error}.`);
+        reports.push(`FP16 GPU KV handoff and paired decode matched the rounded scalar path (max error ${error.toExponential(2)}).`);
+    } finally {
+        cached.releaseGemmaPrefillScratch();
+        packedState?.destroy();
+    }
     let resident = await activateResident();
     let residentError = 0;
     const compare = (actual, expected) => {
@@ -327,18 +368,22 @@ export async function runGemmaProbe(device, signal) {
     reports.push(`Resident KV ring growth, wrap, reload, global pages and eviction fallback (${resident.kernel}) ` +
         `matched scalar logits (max error ${residentError.toExponential(2)}).`);
     reports.push("Two greedy GPU steps matched the scalar path across page growth and stopped without committing the next KV row.");
-    const h = createGemmaHistory(8, 2, 0);
-    for (let i = 0; i < 1313; i++) {
-        h.append(i, Float32Array.from({ length: 16 }, (_, j) => Math.sin(i * Math.E + j)),
-            Float32Array.from({ length: 16 }, (_, j) => Math.cos(i * Math.PI + j)));
+    for (const half of [false, true]) {
+        const h = createGemmaHistory(8, 2, 0, half);
+        for (let i = 0; i < 1313; i++) {
+            h.append(i, Float32Array.from({ length: 16 }, (_, j) => Math.sin(i * Math.E + j)),
+                Float32Array.from({ length: 16 }, (_, j) => Math.cos(i * Math.PI + j)));
+        }
+        const queries = Array.from({ length: 16 }, (_, row) => Float32Array.from({ length: 32 }, (_, i) => Math.cos(i * 0.5 + row)));
+        const spans = [[5, 1160], [127, 139], [1200, 1313], [0, 1], [3, 5], [255, 258], [510, 514], [1280, 1313]];
+        const ranges = [...spans, ...spans], expected = scalarAttention(queries, h, ranges);
+        const error = Math.max(
+            maxError(await gpu.gemmaAttention(queries.slice(0, 1), h, spans.slice(0, 1)), expected.slice(0, 1)),
+            maxError(await gpu.gemmaAttention(queries.slice(0, 8), h, spans), expected.slice(0, 8)),
+            maxError(await gpu.gemmaAttention(queries, h, ranges), expected));
+        if (!(error < 2e-6)) throw new Error(`Gemma paged GQA differs from a full scalar softmax: ${error}.`);
+        reports.push(`FP${half ? 16 : 32} paged attention matched scalar softmax across partial, masked and multi-batch pages (max error ${error.toExponential(2)}).`);
     }
-    const queries = Array.from({ length: 16 }, (_, row) => Float32Array.from({ length: 32 }, (_, i) => Math.cos(i * 0.5 + row)));
-    const spans = [[5, 1160], [127, 139], [1200, 1313], [0, 1], [3, 5], [255, 258], [510, 514], [1280, 1313]];
-    const ranges = [...spans, ...spans], expected = scalarAttention(queries, h, ranges);
-    const error = Math.max(maxError(await gpu.gemmaAttention(queries.slice(0, 8), h, spans), expected.slice(0, 8)),
-        maxError(await gpu.gemmaAttention(queries, h, ranges), expected));
-    if (!(error < 2e-6)) throw new Error(`Gemma paged GQA differs from a full scalar softmax: ${error}.`);
-    reports.push(`Parallel paged prefill matched scalar softmax across partial, masked and multi-batch pages (max error ${error.toExponential(2)}).`);
 
     const projector = await loadGemmaMedia(fixture.mediaFile, true, true, fixture.mediaShape);
     const mediaWith = async (kernels) => [
@@ -446,6 +491,14 @@ export async function runGemmaProbe(device, signal) {
             throw new Error("Gemma disk KV round trip changed generation or did not restore.");
         }
         reports.push(restored.reports[0]);
+        const limit = gemmaCheckpointLayout(model, 17, true).size;
+        const compactCheckpoint = bindGemmaCheckpoint(directory, new Uint8Array(32).fill(42), signal, { prefix: true, limit });
+        const options = { checkpoint: compactCheckpoint, gemmaHalfKv: true };
+        const before = await run(gpu, options);
+        let resumed;
+        const after = await run(gpu, { ...options, onPrefillStart: (n) => resumed = n });
+        if (resumed !== 17 || before.tokenIds !== after.tokenIds) throw new Error("FP16 checkpoint prefix restore failed.");
+        reports.push("FP16 disk KV restored a 17-token prefix and preserved greedy output.");
     } finally {
         await root.removeEntry(name, { recursive: true });
     }

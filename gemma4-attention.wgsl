@@ -1,4 +1,4 @@
-@group(0) @binding(0) var<storage, read> kv: array<f32>;
+@group(0) @binding(0) var<storage, read> kv: array<u32>;
 @group(0) @binding(1) var<storage, read> query: array<u32>;
 @group(0) @binding(2) var<storage, read_write> result: array<f32>;
 @group(0) @binding(3) var<uniform> shape: vec4<u32>; // head width, query heads, KV heads, page start
@@ -11,6 +11,13 @@ var<workgroup> peak: f32;
 var<workgroup> mass: f32;
 
 override attention_tile_rows: u32 = 32u;
+override kv_half: bool = false;
+
+// Keep the addressing and all attention arithmetic in logical FP32 components.
+fn kv_value(index: u32) -> f32 {
+    if (kv_half) { return unpack2x16float(kv[index / 2u])[index % 2u]; }
+    return bitcast<f32>(kv[index]);
+}
 
 fn page_span(group: vec3<u32>, q_row: u32, rows: u32, ring: bool, tiled: bool, page_rows: u32) -> vec2<u32> {
     var first = query[q_row + shape.x * shape.y];
@@ -47,7 +54,7 @@ fn softmax_step(score: f32, first: bool) -> vec2<f32> {
 fn attend_page(group: vec3<u32>, lane: u32, normalized: bool, ring: bool, tiled: bool, query_rows: u32, page_rows: u32) {
     let width = shape.x;
     let stride = width * shape.z * 2u;
-    let rows = arrayLength(&kv) / stride;
+    let rows = arrayLength(&kv) * select(1u, 2u, kv_half) / stride;
     let q_row = select(group.y, 0u, tiled) * (width * shape.y + 2u);
     let q_head = q_row + group.x * width;
     let kv_head = group.x / (shape.y / shape.z) * width;
@@ -63,7 +70,7 @@ fn attend_page(group: vec3<u32>, lane: u32, normalized: bool, ring: bool, tiled:
         let key = row * stride + kv_head;
         var dot = 0.0;
         for (var i = lane; i < width; i += 32u) {
-            dot += bitcast<f32>(query[q_head + i]) * kv[key + i];
+            dot += bitcast<f32>(query[q_head + i]) * kv_value(key + i);
         }
         partial[lane] = dot;
         workgroupBarrier();
@@ -78,7 +85,7 @@ fn attend_page(group: vec3<u32>, lane: u32, normalized: bool, ring: bool, tiled:
         if (ring && row == rows) { row = 0u; }
         let value = key + width * shape.z;
         for (var i = lane; i < width; i += 32u) {
-            weighted[i] = weighted[i] * factors.x + factors.y * kv[value + i];
+            weighted[i] = weighted[i] * factors.x + factors.y * kv_value(value + i);
         }
         workgroupBarrier();
     }
@@ -115,7 +122,7 @@ fn attend_prefill(group: vec3<u32>, lane: u32, query_rows: u32, page_rows: u32, 
     let kv_head = group.x / (shape.y / shape.z) * width;
     // Fused prefill supplies the exact causal span. Its sliding KV can wrap
     // once inside the batch, including inside a group of four adjacent keys.
-    let rows = arrayLength(&kv) / stride;
+    let rows = arrayLength(&kv) * select(1u, 2u, kv_half) / stride;
     if (lane == 0u) { span = page_span(group, q_row, rows, normalized, false, page_rows); }
     let visible = workgroupUniformLoad(&span);
     if (visible.x >= visible.y) { return; }
@@ -132,7 +139,7 @@ fn attend_prefill(group: vec3<u32>, lane: u32, query_rows: u32, page_rows: u32, 
         var dot = 0.0;
         if (row < count) {
             for (var i = part; i < width; i += 32u) {
-                dot += bitcast<f32>(query[q_head + i]) * kv[key + i];
+                dot += bitcast<f32>(query[q_head + i]) * kv_value(key + i);
             }
         }
         row_dots[lane] = dot;
@@ -154,7 +161,7 @@ fn attend_prefill(group: vec3<u32>, lane: u32, query_rows: u32, page_rows: u32, 
             for (var r = 0u; r < count; r++) {
                 let scales = row_scales[r];
                 if (normalized && value >= rows * stride) { value -= rows * stride; }
-                sum = sum * scales.x + scales.y * kv[value];
+                sum = sum * scales.x + scales.y * kv_value(value);
                 value += stride;
             }
             weighted[i] = sum;

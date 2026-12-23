@@ -1,3 +1,4 @@
+import { gemmaKvRowBytes, gemmaKvView } from "./gemma4-kv-format.js";
 import { createGemmaRotationBuffers } from "./gemma4-rope.js";
 import { createGemmaParameters, gemmaShaders } from "./gemma4-setup.js";
 import { createGemmaWeightStream } from "./gemma4-stream.js";
@@ -536,12 +537,12 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
             if (!found) return null;
             await readback.mapAsync(GPUMapMode.READ);
             let values;
-            try { values = new Float32Array(readback.getMappedRange()).slice(); }
+            try { values = new Float32Array(readback.getMappedRange().slice(0)); }
             finally { readback.unmap(); }
             signal?.throwIfAborted();
-            if (values.some((value) => !Number.isFinite(value))) throw new Error("Nonfinite Gemma resident prefill output.");
+            if (values.subarray(0, outBytes / 4).some((value) => !Number.isFinite(value))) throw new Error("Nonfinite Gemma resident prefill output.");
             return { output: Array.from({ length: batch }, (_, i) => values.subarray(i * outWidth, (i + 1) * outWidth)),
-                kv: parts.map(({ geometry }, i) => values.subarray(kvOffsets[i] / 4, (kvOffsets[i] + geometry.historyBytes) / 4)) };
+                kv: parts.map(({ geometry }, i) => gemmaKvView(values.buffer, kvOffsets[i], geometry.historyBytes, geometry.history.half)) };
         });
         if (result) for (const binding of bindings) binding.commit();
         reusable = Boolean(result);
@@ -570,11 +571,11 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
         const out = window ? 3 : 2, output = tensors[out], columns = tensors[0].columns;
         const qHeads = tensors[0].rows / width;
         const first = Math.max(0, window ? end + 1 - window : 0);
-        const kvBytes = (end + batch - first) * stride * 4;
-        const qBytes = batch * (tensors[0].rows + 2) * 4, historyBytes = batch * stride * 4;
+        const rowBytes = gemmaKvRowBytes(history), kvBytes = (end + batch - first) * rowBytes;
+        const qBytes = batch * (tensors[0].rows + 2) * 4, historyBytes = batch * rowBytes;
         if (fusedUnavailable || (fullLayer && layerUnavailable) || batch < gemmaMinFusedRows || batch > groups ||
             device.limits.maxComputeInvocationsPerWorkgroup < 128 || device.limits.maxComputeWorkgroupSizeX < 128 ||
-            width > 512 || width % 2 || !Number.isInteger(qHeads) || qHeads % heads || qHeads + 2 * heads > groups ||
+            width > 512 || width % (history.half ? 4 : 2) || !Number.isInteger(qHeads) || qHeads % heads || qHeads + 2 * heads > groups ||
             kvBytes > Math.min(max, gemmaPrefillSlabLimit) ||
             Math.max(qBytes, batch * output.rows * 4 + historyBytes, columns * batch * 4) > max ||
             tensors.some(({ type }) => !isPacked(type)) || output.columns !== tensors[0].rows ||
@@ -630,11 +631,12 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
         return a;
     }
 
-    async function residentOptions(options, fullLayer) {
+    async function residentOptions(options, fullLayer, history) {
+        const constants = { kv_half: +history.half };
         const [writeQkv, attend, [rotation, qNorm, kNorm, postAttn, ffnScale, postFfn, [factor]], layer, attnScale] =
             await Promise.all([
-                pipeline("resident", "gemma_prefill_qkv"),
-                pipeline("attention", "gemma_attend_prefill_resident"),
+                pipeline("resident", "gemma_prefill_qkv", constants),
+                pipeline("attention", "gemma_attend_prefill_resident", constants),
                 options.parameters,
                 fullLayer ? Promise.all([
                     pipeline("resident", "gemma_prefill_norm"),
@@ -684,7 +686,7 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
         if (candidates.length < 2 || !await cache.useResidentBatch(candidates.flatMap(({ tiles }) => tiles))) return null;
         try {
             const parts = await Promise.all(candidates.map(async ({ layer, geometry, tiles }) => {
-                const [plans, options] = await Promise.all([projectionPlans(tiles, batch, true), residentOptions(layer.prepare(), true)]);
+                const [plans, options] = await Promise.all([projectionPlans(tiles, batch, true), residentOptions(layer.prepare(), true, layer.history)]);
                 return { plans, geometry, options };
             }));
             return await runResident(parts, packInput(inputs, columns), batch);
@@ -719,7 +721,7 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
 
         if (attention) {
             try {
-                const part = { plans, geometry, options: await residentOptions(options, fullLayer) };
+                const part = { plans, geometry, options: await residentOptions(options, fullLayer, options.history) };
                 const result = await runResident([part], a, batch);
                 return result && { output: result.output, kv: result.kv[0] };
             } catch (error) {

@@ -64,7 +64,7 @@ At a 2 GiB GPU cache ceiling, at least **4.24 GiB** of a uniform Q4_0 scan must 
 
 ### Key/value history
 
-The F32 KV payload per new token is `2 × head width × KV heads × 4 bytes` per layer. The 40 sliding layers together add 640 KiB per token up to a 1,024-row window. The eight global layers add 32 KiB per token throughout. A new row across all layers is **672 KiB**.
+The default FP32 KV payload per new token is `2 × head width × KV heads × 4 bytes` per layer. The 40 sliding layers together add 640 KiB per token up to a 1,024-row window. The eight global layers add 32 KiB per token throughout. A new row across all layers is **672 KiB**.
 
 | Total tokens | Live KV payload | Host budget estimate for text |
 | ---: | ---: | ---: |
@@ -78,9 +78,117 @@ The F32 KV payload per new token is `2 × head width × KV heads × 4 bytes` per
 
 [Host history](../gemma4-attention.js) rounds to 128-row pages and allows sliding overlap during a batch. For 32- and 96-row text batches the sliding allowance rounds to the same 1,280 rows at long contexts. The [engine](../gemma4-engine.js) checks prompt plus maximum generation length. Protected rewind pages can take up to 512 MiB of remaining budget.
 
-- The [worker](../probe-worker.js) budgets up to a quarter of reported free RAM for host KV, capped at 4 GiB. Without the probe the engine defaults to 1 GiB. These budgets admit up to 105,472 and 7,168 text tokens respectively under the current formula. Actual available memory can be lower.
+- In FP32, the [worker](../probe-worker.js) budgets up to a quarter of reported free RAM for host KV, capped at 4 GiB. Without the probe the engine defaults to 1 GiB. These budgets admit up to 105,472 and 7,168 text tokens respectively under the current formula. Actual available memory can be lower.
 - [Resident GPU KV](../gemma4-resident.js) has a separate 1 GiB limit. With 128 MiB storage bindings, 256 MiB buffers and 256-byte alignment the planner returns 12,288 tokens and 512-row global pages for all 48 layers. A shorter resident prefix can support more positions within the same budget. At capacity, generation can continue on the paged path. This limit excludes weight buffers and scratch.
-- The [disk checkpoint](../gemma4-kv.js) stores `40 + 4 × (tokens + 3840) + live KV bytes`. A 390-token prompt fits in 256 MiB, a 391-token prompt does not. This makes checkpointing a short-prefix optimization in the current layout.
+
+### KV precision and disk checkpoints
+
+**FP32 is the default.** Choose **Settings → Model-specific options → Use FP16 for Gemma KV memory and checkpoints** to trade precision for space. The same setting applies to host pages, GPU attention, new KV readbacks and the optional disk checkpoint. Query vectors, attention sums, logits and the checkpoint’s final hidden row stay in FP32. Weights are unchanged. Rounding can affect logits and token choices. Switching formats starts fresh and prevents cross-precision reuse.
+
+| Gemma 4 12B storage or limit | FP32 | FP16 |
+| --- | ---: | ---: |
+| New KV per token across 48 layers | 672 KiB | 336 KiB |
+| Live KV at 4,096 tokens | 768 MiB | 384 MiB |
+| Host KV budget estimate at 4,096 tokens | 928 MiB | 464 MiB |
+| Host capacity with 1 GiB, including page overlap | 7,168 tokens | 39,936 tokens |
+| All-layer GPU KV capacity with 1 GiB | 12,288 tokens | 45,056 tokens |
+| Longest checkpoint within 256 MiB | 390 tokens | 780 tokens |
+
+These are shape and budget calculations. The two capacity limits are independent. GPU estimates use the device limits above and require resident weights. The 40 sliding layers stop growing at their window, leaving more room for the eight global layers when storage shrinks. The [inspector](../scripts/inspect-gemma.mjs) reports both host estimates.
+
+The [host](../gemma4-attention.js) stores compact pages as binary16 words. [Portable WGSL](../gemma4-resident.wgsl) packs adjacent components together and [attention](../gemma4-attention.wgsl) unpacks them for FP32 arithmetic. This works without `shader-f16`. Browsers without `Float16Array` use the scalar conversion routines. The GPU and host share the same packed layout through ring wraps, global pages, prefill handoff, eviction and rewind.
+
+**Disk KV is optional.** One local file stores the precision marker, length, model identity, prompt IDs, hidden row and live layer histories. FP32 remains compatible with existing files. Both formats use `40 + 4 × (tokens + 3840) + live KV bytes`. A successful new save replaces the previous checkpoint. The file can reveal the prompt and survives a reload. Clear it in Diagnostics.
+
+- The [reader](../gemma4-kv.js) checks file shape, precision and the candidate prefix IDs first. A plausible restore or fitting write still requires verification of all selected model files, cached for the same file selection. An oversized prompt can restore a matching shorter prefix even with partial saving off.
+- Enable **Save the longest prefix that fits** to checkpoint the first 390 or 780 tokens of a longer text prompt. The [engine](../gemma4-engine.js) takes the hidden row at the cutoff inside its existing batch. It writes the prefix before sliding pages can be evicted. A reused prefix at or beyond the cutoff is left alone. With partial saving disabled, oversized writes are skipped.
+- Saving a full prompt runs after prefill and before initial scoring. Saving a partial prefix runs during prefill. Both can add first-token latency. Media turns bypass disk reuse. Interrupted writes abort, and an incompatible or damaged checkpoint falls back to prompt evaluation.
+
+#### Checkpoint measurements
+
+Compared with [340ac02](https://github.com/BxMattOG/DS4Web/tree/340ac02) in Chromium 156 on Linux. The [storage benchmark](../gemma4-kv-trace.js) used origin-private file storage and 128 synthetic tokens at the real widths of all 48 layers. It alternated the order of the three configurations, with one warm-up and six measured calls per format. The model key was already available. Medians and ranges include writing and closing the file or restoring the histories, respectively. All stored KV components and hidden values round-tripped exactly within each precision.
+
+| Format | File bytes | Write median (range), ms | Restore median (range), ms |
+| --- | ---: | ---: | ---: |
+| Base FP32 | 88,096,296 | 805 (520–1,128) | 896 (612–1,066) |
+| Updated FP32 | 88,096,296 | 668 (432–1,091) | 518 (347–779) |
+| Updated FP16 | 44,056,104 | 366 (291–478) | 311 (229–370) |
+
+Restoring now checks finite values in a loop and copies already packed KV directly into pages. Write times varied considerably. The small header, IDs and hidden row explain why the file size is slightly above half.
+
+A separate miss test used a 512-token FP32 prompt, an empty directory, no cached identity, a synthetic 256 MiB in-memory model file and partial saving disabled. Across six alternating pairs the median checkpoint check fell from **789.6 ms to 0.5 ms**. Model verification read 256 MiB per attempt before and zero bytes after. This test excludes actual generation and physical SSD latency.
+
+**Reusing a partial checkpoint.** On the two-layer fixture below, a test limit allowed exactly 48 of 73 prompt tokens to fit. With one layer resident, warm weights, verified model identity and an empty in-memory prompt cache, restoring the prefix left 25 tokens to evaluate. Across six alternating pairs per format, median time from generation start to first ID fell from 655.65 to 324.60 ms in FP32 and from 716.55 to 311.15 ms in FP16. All four greedy output IDs matched the no-disk control within each mode. These timings exclude the initial save and model loading.
+
+#### Generation measurements
+
+The two-layer synthetic workload used a 73-token prompt, eight greedy outputs, a fresh prompt cache per reply and no disk checkpoint. The table compares FP16 against the base FP32 implementation. Each row uses six warm pairs in alternating order after one warm-up pair. Decode includes resident setup and the seven steps after the first token.
+
+| GPU weight cache | Prefill median, ms | Decode median, ms | Peak retained prefill KV, bytes |
+| --- | ---: | ---: | ---: |
+| Disabled | 687.40 → 649.85 | 528.20 → 510.30 | 0 → 0 |
+| 6 KiB, one resident layer | 751.20 → 698.70 | 337.75 → 303.95 | 4,992 → 2,496 |
+| 4 MiB, fully resident | 1,001.15 → 895.55 | 233.00 → 241.95 | 15,360 → 7,680 |
+
+The most consistent benefit on **SwiftShader** was lower memory use. Median prefill time fell 5.5–10.5% in this run. Decode took 10.0% less time with one resident layer and 3.8% longer with both layers and the head resident. Earlier runs with a temporary shader buffer showed slower prefill. The final shader packs adjacent rotations directly. Software timings varied across sessions and cannot establish a hardware speedup.
+
+All 21 FP16 pairs including warm-ups preserved greedy IDs. Maximum absolute differences were 0.00310 in live KV and 0.00434 in the last prompt hidden row. A separate FP32 comparison matched the original IDs, hidden row and KV bytes in all 21 pairs. The table shows both revisions at default precision, with the same warm-up and six measured pairs per budget.
+
+| GPU weight cache | FP32 prefill median, ms | FP32 decode median, ms |
+| --- | ---: | ---: |
+| Disabled | 652.90 → 667.05 | 494.60 → 428.20 |
+| 6 KiB, one resident layer | 661.55 → 667.75 | 329.95 → 372.35 |
+| 4 MiB, fully resident | 803.20 → 779.65 | 207.65 → 209.55 |
+
+**Initial FP32 results with one resident layer.** See the [follow-up investigation](#investigating-fp32-partial-residency) for repeat runs and uncertainty estimates. The first six warm pairs showed 12.9% longer decode time. Another 14 pairs in a fresh session showed 369.30 → 423.90 ms. In a third session we reversed which version initialized and ran first. Across those 20 pairs decode took 350.50 → 347.85 ms. Each session alternated execution order after one warm-up pair.
+
+Across all 40 warm pairs, median prefill rose from 732.95 to 804.45 ms (+9.8%) and decode from 357.30 to 377.05 ms (+5.5%). The median percentage changes within individual pairs were +3.4% and +2.6%, respectively. All FP32 token IDs, hidden rows and KV bytes matched. For comparison, running the base version on both sides for 14 warm pairs with separate weight caches gave a 0.8% difference in prefill medians and 7.7% in decode. Recheck partial residency on the target device before drawing throughput conclusions. Real-model quality and physical GPU throughput remain unverified.
+
+To reproduce the storage comparison, serve two snapshots as in the [feed-forward experiment](#reproduce-the-comparison), using `340ac02` for the baseline. From the idle candidate page run the following. The trace creates and deletes a unique test directory and never opens a chat checkpoint. The handoff trace uses a small model and checks uploaded bytes against a host-copy control.
+
+```js
+const { bindGemmaCheckpoint: control } = await import("../baseline/gemma4-kv.js")
+const { traceGemmaCheckpoints } = await import("./gemma4-kv-trace.js")
+console.table(await traceGemmaCheckpoints({ control }))
+const { traceGemma } = await import("./gemma4-trace.js")
+console.log(await traceGemma({ half: true, compareHandoff: true }))
+```
+
+#### Investigating FP32 partial residency
+
+**The original slowdown did not repeat consistently.** We compared [the original FP32 code](https://github.com/BxMattOG/DS4Web/tree/340ac02) with [the KV changes](https://github.com/BxMattOG/DS4Web/tree/4a286dd) using the same two-layer workload above. Across 148 warm pairs, **prefill took 1.9% longer and decode took 0.2% less time**. Both intervals include zero. A small regression is still possible, so the next check is a run on a physical GPU.
+
+| Chromium 156 on SwiftShader, one resident layer | Warm pairs | Prefill time change (95% interval) | Decode time change (95% interval) |
+| --- | ---: | ---: | ---: |
+| Initial alternating runs | 40 | +7.6% (+1.6% to +13.8%) | −0.1% (−7.3% to +6.7%) |
+| Randomized order | 40 | −3.1% (−7.5% to +1.4%) | +3.6% (−2.0% to +9.8%) |
+| Alternating, two logical CPUs | 14 | −0.2% (−6.0% to +5.5%) | −0.3% (−10.5% to +8.3%) |
+| Alternating, one logical CPU | 14 | +1.7% (−6.5% to +9.8%) | +4.2% (−8.8% to +18.8%) |
+| Randomized, two logical CPUs | 40 | +2.3% (−0.9% to +5.6%) | −5.4% (−12.3% to +1.6%) |
+| **All comparisons** | 148 | +1.9% (−0.5% to +4.3%) | −0.2% (−3.7% to +3.4%) |
+| Two copies of the baseline, two logical CPUs | 20 | −3.2% (−10.3% to +6.1%) | −1.4% (−14.7% to +11.0%) |
+
+Positive values mean the candidate took longer. The initial 9.8% and 5.5% estimates compared separate medians. Using that same calculation on all 148 pairs gives +0.45% for prefill and +1.90% for decode. To account for changing machine load, the table above uses the geometric mean of the candidate-to-baseline time ratios for consecutive runs on the same device. The baseline-only control and profiling runs are excluded from the 148 pairs. The intervals use 10,000 bootstrap samples of two-pair blocks within each browser session. They describe run-to-run variation on this machine. They do not predict variation across devices.
+
+For the randomized tests, each block ran both orders, starting with a seeded choice. A second browser session reversed which build initialized first. The first pair in each session warmed the caches and was excluded. The initial 40-pair comparison used alternating order.
+
+SwiftShader runs on the CPU. The environment exposed three logical CPUs with a quota equivalent to two. During the randomized sessions the Linux control group reported throttling in 812 of 1,148 scheduling periods. Limiting the benchmark to two CPUs reduced that to 21 of 1,062 periods. The counters cover the whole group, so they cannot assign a delay to either version.
+
+**Where the time went**
+
+- Both builds produced identical IDs, final prompt hidden states and live KV bytes at the same cache state. A cold first batch can run before a full layer is cached. In a separate check, warming the weights changed hidden values by at most 9.54e-7 and KV values by at most 1.19e-6 in both versions. Greedy IDs stayed the same.
+- Twelve additional warm pairs with WebGPU timestamps showed identical dispatches, submissions, mappings and bytes per phase. Prefill used 60 dispatches, 24 submissions and 15 mappings. Seven decode steps used 147 dispatches, 63 submissions and 42 mappings. Median total compute-pass time during decode was 186.1 ms on the baseline and 185.6 ms on the candidate. The single-page attention pipeline moved from setup to first use. Neither version compiled a pipeline during a warm reply.
+- Isolated WGSL tests used 16 query heads, 80 KV rows and the 12B widths of 256 and 512. All 12 cases returned byte-identical results. Global QKV prefill varied from 11.4% faster in 16 pairs to 10.2% slower in 64 pairs and 2.2% slower in 64 more with reversed order. The last 95% interval, resampling individual shader pairs, spanned −3.0% to +7.5%.
+- Copying and validating an already mapped FP32 buffer took 11.10 → 3.95 ms for four sliding layers of 32 prefill rows and 0.97 → 0.24 ms for one decode step over the first 16 layers. These medians cover 20 paired measurements of the host operations alone. The fixture’s corresponding operations were below 0.06 ms per call.
+
+**Reproduce on another adapter.** Serve the [two snapshots](#reproduce-the-comparison) using `340ac02` for the baseline and the current branch for the candidate. Run the [FP32 trace](../gemma4-fp32-trace.js) from the idle candidate page. It uses synthetic weights, checks the partial decode path and compares outputs after timing. Repeat in a fresh browser session with `{ seed: 1099, reverse: true }`. Record the adapter and browser alongside both results.
+
+```js
+const { traceGemmaFp32 } = await import("./gemma4-fp32-trace.js")
+const { summary, pairs } = await traceGemmaFp32({ seed: 904 })
+console.table(summary)
+console.table(pairs)
+```
 
 ## Prefill
 
@@ -90,7 +198,7 @@ The F32 KV payload per new token is `2 × head width × KV heads × 4 bytes` per
 
 During a multi-batch text prompt, [fused prefill](../flash-kernels.js) can now keep prior keys and values on the GPU. Each layer has its own [buffer keyed by host history](../gemma4-prefill.js). Grouped layers, individual layers and attention-only fusion can use the same buffer for a given history.
 
-- **Global attention** appends rows in order. A layer needs the entire visible history in one storage binding. The limit is the smaller of 32 MiB and the device limit, or up to 8,192 rows for a 12B global layer. Once the next batch would exceed it, that layer releases its buffer and can continue through paged attention.
+- **Global attention** appends rows in order. A layer needs the entire visible history in one storage binding. The limit is the smaller of 32 MiB and the device limit, or up to 8,192 rows in FP32 and 16,384 in FP16 for a 12B global layer. Once the next batch would exceed it, that layer releases its buffer and can continue through paged attention.
 - **Sliding attention** reserves up to `window − 1 + batch size` rows in a ring. For a 1,024-row window and a 32-row batch, 1,055 slots preserve the oldest row the first query can see while all 32 new rows are written. The [attention shader](../gemma4-attention.wgsl) reads across wraps in chronological order. A wrapped readback uses two copies into the same mapped buffer.
 - **Fallback and lifetime** depend on the host copy. Only a successful, validated batch advances the GPU position. First use after a restored prefix or a gap seeds the buffer from host pages. If the weight budget shrinks or a fused allocation fails, the engine releases retained KV and can reload the visible rows from the host. A failed allocation gets a retry without retained scratch. Cancellation frees retained buffers. Successful prefill releases scratch space and can keep KV through first-token scoring.
 - **Memory** is capped at 1 GiB of retained GPU KV for the prompt, separate from weights, host history and temporary scratch. The group planner still limits the active KV span to 64 MiB. The engine still reads new KV rows back for recovery. When a reply can use the GPU handoff, prefill reserves room for the first decode step in sliding rings and rounds global storage up to a page boundary or the requested context length, whichever comes first.
@@ -380,7 +488,7 @@ To isolate this change, compare with [the previous version](https://github.com/B
 Full residency in [`createGemmaResident`](../gemma4-resident.js) requires Q4_0 or Q8_0 for every projection and the output head, a complete set of GPU weight tiles, compatible device limits and space for the next KV row. Media and assistant turns bypass both resident decode modes. A tied head permits on-device embedding. The [worker](../probe-worker.js) requests subgroups only for a fixed 32-lane adapter with the required feature and WGSL support.
 
 - **Resident initialization** follows the first emitted token. Even with [warm pipelines and parameters](#reusing-gpu-setup-across-replies), the engine still checks residency, allocates mutable state, creates bind groups and reuses or seeds KV. Profile this work separately from the first decode step. Any reuse of bind groups must account for eviction and changes to KV, scratch and weight buffers.
-- To maintain the **host KV mirror**, each step submits six eight-layer groups, copies the new KV for all 48 layers and maps a combined result. Compact greedy selection reduces a 1 MiB logits row to 4 KiB of candidates, but still returns 672 KiB of KV. Greedy pairing can reduce the score component to 16 bytes per step and share a mapping across two steps. The KV copy remains. Test asynchronous double-buffered host snapshots with bounded lag. Never release the only valid copy of a dirty page. Require eviction, wrap, cancellation and rejected-pair tests before delaying a commit.
+- To maintain the **host KV mirror**, each step submits six eight-layer groups, copies the new KV for all 48 layers and maps a combined result. Compact greedy selection reduces a 1 MiB logits row to 4 KiB of candidates, but still returns 672 KiB of FP32 KV or 336 KiB of FP16 KV. Greedy pairing can reduce the score component to 16 bytes per step and share a mapping across two steps. The KV copy remains. Test asynchronous double-buffered host snapshots with bounded lag. Never release the only valid copy of a dirty page. Require eviction, wrap, cancellation and rejected-pair tests before delaying a commit.
 - **Submission overhead** includes scanning the resident tile map and encoding the layer passes again at each step. Test fewer submits per token and a cache generation counter to avoid rebuilding tile lists when unchanged. Preserve synchronous validation before submission, cooperative cancellation and watchdog headroom on slower devices.
 - The **resident attention** path already splits longer histories into 32-row tiles and merges the summaries on device. Benchmark tile width and the current 128-row threshold across short and long histories. The portable [attention shader](../gemma4-attention.wgsl) performs a barrier-based reduction for each key. A subgroup variant should retain the portable fallback and compare logits around ring wrap and global page transitions.
 - For **sampling** at positive temperatures, full logits return to the CPU for softcapping, probability mass and sorting in [`sampleFlashToken`](../flash-engine.js). The initial output head also returns full logits at temperature zero. First reuse compact greedy selection for that head. Then profile sampled output. A GPU shortlist needs exact mass accounting and a full-row fallback whenever top-p, min-p, suppression or rounded ties could change the winner. Compare seeded samples and random draw counts.
@@ -393,7 +501,7 @@ The optional assistant shares target histories and proposes one token. The targe
 
 - On **first load**, [`createFlashKernels`](../flash-kernels.js) eagerly compiles three general pipelines before the Gemma-specific path. Lazy-load unrelated kernels and measure the extra compile time of the first packed projection. Keep diagnostics and alternate backends out of the critical import path where possible.
 - For **conversation reuse**, the worker retains the text model, tokenizer, weights and a rewindable prompt prefix. Only the evaluated prompt IDs and final hidden row are saved for matching. New turns can reprocess the prior answer. Track committed generated IDs and a matching hidden row, then reuse only through an exact token match after the [chat template](../gemma4-tokenizer.js) has trimmed text and removed thought channels. Never reuse an unprocessed final token or a rejected draft.
-- The first use of **disk KV** reads the entire selected model in 16 MiB chunks to verify identity. Saving runs before the first head. Move the existing serialized size check earlier to avoid first-use hashing when no saved prefix exists and the new prefix cannot fit. A longer prompt can still restore a shorter valid checkpoint. Preserve full model identity checks before any restore. Snapshot immutable pages before deferring writes.
+- For [disk KV](#kv-precision-and-disk-checkpoints), measure first-token latency with and without a save. Consider deferring writes using immutable page references and a bounded snapshot budget. Include the cost of retaining sliding pages until the save finishes.
 - [The UI](../chat-ui.js) keeps workers warm only for text chat. **API jobs** start a fresh worker, and the [bridge](../gemma4-api-client.js) polls every 600 ms. Measure client time to first content separately from worker time. Consider a warm API-specific worker with explicit release and per-request prefix isolation, plus long polling or streaming for lower delivery latency. Retain the single-job lease, token checks and disconnect cancellation.
 - **Media attachments** bypass grouped text prefill, resident decode and warm chat reuse for the whole turn. Try enabling ordinary text batches outside marked media spans. Keep image spans intact for local bidirectional attention. Profile image resizing, CPU patch normalization and sequential frame projection separately.
 - For **portability**, select fast paths by a tested combination of feature support, limits and performance. A failure to compile an optional pipeline should retry the portable variant when safe. Add browser coverage for absent WebGPU, denied storage, fallback adapters, cancellation, device loss and memory pressure. Check desktop Chromium, Safari and Firefox and representative mobile devices before widening compatibility claims.
@@ -408,7 +516,7 @@ The optional assistant shares target histories and proposes one token. The targe
 
 | Reading | Interpretation |
 | --- | --- |
-| Prefill | Newly evaluated rows divided by time from the end of prefix restoration through final prompt features and scratch release. Includes embedding reads, compilation during this phase and transfers. Excludes tokenizer setup, checkpoint writes and the output head. A complete prefix hit skips the rate. |
+| Prefill | Newly evaluated rows divided by time from the end of prefix restoration through final prompt features and scratch release. Includes embedding reads, compilation during this phase and transfers. Includes a partial checkpoint write inside a batch when enabled. Excludes tokenizer setup, full-prompt checkpoint writes and the output head. A complete prefix hit skips the rate. |
 | Fused prefill KV | Bytes of prior KV reused on the GPU or uploaded from host history for fused batches. Peak retained KV counts live persistent prefill buffers. Paged attention, new rows and the decode phase are excluded. |
 | GPU parameter cache | Hits during the reply and the corresponding buffer sizes summed over those hits. The same buffer can count more than once. Retained bytes describe the parameter cache at the end of the reply. |
 | Decode startup KV | Live prompt KV bytes reused directly from the GPU and bytes uploaded from host history when initializing resident layers. Counts include successful reinitializations. Subsequent token writes and host readbacks are separate. |

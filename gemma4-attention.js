@@ -1,3 +1,4 @@
+import { expandHalf, gemmaKvRowBytes, storeHalf } from "./gemma4-kv-format.js";
 import { gemmaShaders } from "./gemma4-setup.js";
 import { createVectorDispatch, storageLimit, WebGpuMemoryError } from "./gpu-dispatch.js";
 
@@ -10,7 +11,7 @@ export function gemmaAttentionBounds(position, window, visionEnd = position + 1)
         : [0, position + 1];
 }
 
-export function createGemmaHistory(width, heads, window) {
+export function createGemmaHistory(width, heads, window, half = false) {
     const stride = width * heads * 2, pages = new Map();
     let start = 0, end = 0, protectedPrefix;
     const neededStart = (position) => Math.max(0, window ? position - window : 0);
@@ -39,15 +40,20 @@ export function createGemmaHistory(width, heads, window) {
         return true;
     }
     return {
-        width, heads, window, stride,
+        width, heads, window, stride, half,
         get end() { return end; },
         append(position, key, value) {
             if (position !== end || key.length !== stride / 2 || value.length !== key.length) throw new Error("Invalid Gemma KV append.");
             const first = Math.floor(position / kvPageRows) * kvPageRows;
-            if (!pages.has(first)) pages.set(first, new Float32Array(kvPageRows * stride));
+            if (!pages.has(first)) pages.set(first, half ? new Uint16Array(kvPageRows * stride) : new Float32Array(kvPageRows * stride));
             const page = pages.get(first), offset = (position - first) * stride;
-            page.set(key, offset);
-            page.set(value, offset + key.length);
+            if (half) {
+                storeHalf(page, offset, key);
+                storeHalf(page, offset + key.length, value);
+            } else {
+                page.set(key, offset);
+                page.set(value, offset + key.length);
+            }
             end++;
         },
         commit(position) {
@@ -60,7 +66,7 @@ export function createGemmaHistory(width, heads, window) {
             const from = neededStart(position);
             if (from < start) return Infinity;
             const end = Math.min(Math.ceil(promptEnd / kvPageRows) * kvPageRows, pageStart(maxEnd - window));
-            return Math.max(0, end - pageStart(from)) * stride * 4;
+            return Math.max(0, end - pageStart(from)) * gemmaKvRowBytes(this);
         },
         protectRewind(position, promptEnd) {
             if (window) protectedPrefix = { start: neededStart(position), end: promptEnd, pages: new Map() };
@@ -79,6 +85,11 @@ export function createGemmaHistory(width, heads, window) {
             truncate(position);
         },
         *range(from, to) {
+            for (const [pos, values] of this.storageRange(from, to)) {
+                yield [pos, half ? expandHalf(values) : values];
+            }
+        },
+        *storageRange(from, to) {
             if (from < 0 || from >= to || to > end) throw new Error("Invalid Gemma KV range.");
             if (from < start) throw new Error("Missing Gemma KV page.");
             for (let first = Math.floor(from / kvPageRows) * kvPageRows; first < to; first += kvPageRows) {
@@ -100,19 +111,29 @@ export function createGemmaHistory(width, heads, window) {
     };
 }
 
-export function gemmaKvBytes(shape, tokens, batch) {
+export function gemmaKvBytes(shape, tokens, batch, half = false) {
     return shape.sliding.reduce((total, local) => {
         const rows = local ? Math.min(tokens, shape.window + batch + kvPageRows - 1) : tokens;
-        return total + Math.ceil(rows / kvPageRows) * kvPageRows * shape.widths[+local] * shape.kvHeads[+local] * 8;
+        return total + Math.ceil(rows / kvPageRows) * kvPageRows * shape.widths[+local] * shape.kvHeads[+local] * (half ? 4 : 8);
     }, 0);
 }
 
 export async function createGemmaAttention(device, signal) {
     const module = await gemmaShaders(device).module("attention");
-    const dispatch = await createVectorDispatch(device, module, "gemma_attend");
+    const formats = [];
+    return async (queries, history, ranges) => {
+        const half = Boolean(history.half);
+        const run = formats[+half] ??= pagedAttention(device, module, signal, half);
+        return run(queries, history, ranges);
+    };
+}
+
+function pagedAttention(device, module, signal, half) {
+    const constants = { kv_half: +half };
+    let dispatch;
     const bindingLimit = storageLimit(device.limits);
     const parallelPrefill = device.limits.maxComputeInvocationsPerWorkgroup >= 128 && device.limits.maxComputeWorkgroupSizeX >= 128;
-    const pageRows = { attention_page_rows: kvPageRows };
+    const pageRows = { ...constants, attention_page_rows: kvPageRows };
     let dispatchPrefill, dispatchWindow, dispatchBatch, batchLimit = Math.min(8, device.limits.maxComputeWorkgroupsPerDimension);
     return async function attention(queries, history, ranges) {
         const { width, heads } = history, queryWidth = queries[0].length, qHeads = queryWidth / width;
@@ -131,7 +152,7 @@ export async function createGemmaAttention(device, signal) {
         const wholeWindow = prefill && queries.length >= 16 && bindingLimit >= pageBatchBytes;
         const runPrefill = () => dispatchPrefill ??= createVectorDispatch(device, module, "gemma_attend_prefill", pageRows);
         const merged = new Float32Array(slices * stride);
-        const pageBytes = kvPageRows * history.stride * 4;
+        const pageBytes = kvPageRows * gemmaKvRowBytes(history);
         const batchSize = () => wholeWindow
             ? Math.max(1, Math.min(batchLimit, Math.floor((pageBatchBytes - input.byteLength - 2 * merged.byteLength) / pageBytes)))
             : Math.max(1, Math.min(batchLimit, Math.floor(bindingLimit / Math.max(pageBytes, merged.byteLength)),
@@ -155,7 +176,8 @@ export async function createGemmaAttention(device, signal) {
         async function attend(pages) {
             signal?.throwIfAborted();
             if (pages.length > 1 && batchLimit > 1) {
-                const slab = new Float32Array(pages.reduce((sum, [, kv]) => sum + kv.length, 0));
+                const length = pages.reduce((sum, [, kv]) => sum + kv.length, 0);
+                const slab = half ? new Uint16Array(length) : new Float32Array(length);
                 let offset = 0;
                 for (const [, kv] of pages) {
                     slab.set(kv, offset);
@@ -164,7 +186,7 @@ export async function createGemmaAttention(device, signal) {
                 let partials;
                 try {
                     const run = await (wholeWindow
-                        ? dispatchWindow ??= createVectorDispatch(device, module, "gemma_attend_prefill", { attention_page_rows: 0 })
+                        ? dispatchWindow ??= createVectorDispatch(device, module, "gemma_attend_prefill", { ...constants, attention_page_rows: 0 })
                         : prefill ? runPrefill() : dispatchBatch ??= createVectorDispatch(device, module, "gemma_attend_batch", pageRows));
                     const start = pages[0][0];
                     signal?.throwIfAborted();
@@ -184,12 +206,12 @@ export async function createGemmaAttention(device, signal) {
             }
             for (const [start, kv] of pages) {
                 signal?.throwIfAborted();
-                const run = prefill ? await runPrefill() : dispatch;
+                const run = await (prefill ? runPrefill() : dispatch ??= createVectorDispatch(device, module, "gemma_attend", constants));
                 merge(await run(kv, input, Uint32Array.of(width, qHeads, heads, start), [qHeads, queries.length], merged.length));
             }
         }
         let pages = [];
-        for (const page of history.range(first, end)) {
+        for (const page of history.storageRange(first, end)) {
             pages.push(page);
             if (pages.length === batchSize()) {
                 await attend(pages);

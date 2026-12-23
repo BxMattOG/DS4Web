@@ -17,7 +17,7 @@ export function gemmaBatchEnd(start, total, visionEnds, batch = gemmaPrefillRows
 export async function generateGemma(kernels, model, {
     messages, thinking = false, maxTokens, temperature = 0, topP = 1, minP = 0.05, random = Math.random,
     gemmaMedia = [], assistant, checkpoint, promptCache, kvLimit = 1024 ** 3, signal, onProgress, onToken, onCheckpoint, onOptimization,
-    onPrefillStart, onPrefillEnd,
+    onPrefillStart, onPrefillEnd, gemmaHalfKv = false,
 }) {
     if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) throw new Error("Set a positive generation length.");
     if (!(Number.isFinite(temperature) && temperature >= 0 && topP > 0 && topP <= 1 && minP >= 0 && minP <= 1)) {
@@ -26,6 +26,8 @@ export async function generateGemma(kernels, model, {
     const tokenizer = promptCache ? (promptCache.tokenizer ??= createGemmaTokenizer(model)) : createGemmaTokenizer(model);
     const { ids, embeddings, visionEnds, replyStart } = tokenizer.chat(messages, thinking, gemmaMedia);
     const total = ids.length + maxTokens;
+    const half = Boolean(gemmaHalfKv);
+    const newDecoder = () => createGemmaDecoder(kernels, model, undefined, half);
     if (total > model.context) throw new Error(`Prompt and generation exceed Gemma's ${model.context}-token context.`);
     let maxBatch = gemmaPrefillRows;
     const vision = new Map();
@@ -33,18 +35,18 @@ export async function generateGemma(kernels, model, {
         for (let i = start; i < end; i++) vision.set(i, end);
         maxBatch = Math.max(maxBatch, end - start);
     }
-    if (gemmaKvBytes(model.shape, total, maxBatch) > kvLimit) {
+    if (gemmaKvBytes(model.shape, total, maxBatch, half) > kvLimit) {
         throw new Error("Gemma KV memory budget exceeded. Shorten the prompt, media, or generation limit.");
     }
     let textBatch = gemmaPrefillRows;
     if (!gemmaMedia.length && kernels.gemmaPrefillRows > textBatch &&
-        gemmaKvBytes(model.shape, total, kernels.gemmaPrefillRows) <= kvLimit) {
+        gemmaKvBytes(model.shape, total, kernels.gemmaPrefillRows, half) <= kvLimit) {
         textBatch = kernels.gemmaPrefillRows;
     }
     let previous = promptCache?.prefix;
     if (promptCache) promptCache.prefix = null;
     let decoder, position = 0, hidden;
-    if (previous && !gemmaMedia.length) {
+    if (previous && !gemmaMedia.length && previous.decoder.histories[0].half === half) {
         const length = Math.min(ids.length, previous.ids.length);
         let match = 0;
         while (match < length && ids[match] === previous.ids[match]) match++;
@@ -63,7 +65,7 @@ export async function generateGemma(kernels, model, {
     if (previous && !decoder) for (const history of previous.decoder.histories) history.releaseRewind();
     previous = null;
     const reusedPromptTokens = position;
-    decoder ??= createGemmaDecoder(kernels, model);
+    decoder ??= newDecoder();
     if (checkpoint && !position && !gemmaMedia.length) {
         try {
             const saved = await checkpoint.read(model, ids, decoder);
@@ -74,11 +76,11 @@ export async function generateGemma(kernels, model, {
         } catch (error) {
             signal?.throwIfAborted();
             onCheckpoint?.(`Disk KV checkpoint skipped: ${error.message}`);
-            decoder = createGemmaDecoder(kernels, model);
+            decoder = newDecoder();
         }
     }
     if (promptCache && !gemmaMedia.length) {
-        const headroom = kvLimit - gemmaKvBytes(model.shape, total, Math.max(maxBatch, textBatch));
+        const headroom = kvLimit - gemmaKvBytes(model.shape, total, Math.max(maxBatch, textBatch), half);
         const reserve = decoder.histories.reduce((bytes, history) => bytes + history.rewindReserveBytes(replyStart, ids.length, total), 0);
         if (reserve > 0 && reserve <= Math.min(headroom, maxRewindReserveBytes)) {
             // Hold evicted pages by reference, and only through the evaluated prompt.
@@ -86,6 +88,18 @@ export async function generateGemma(kernels, model, {
         }
     }
     const resumed = position;
+    const saveEnd = checkpoint && !gemmaMedia.length
+        ? checkpoint.saveLength?.(model, ids.length, half) ?? ids.length : 0;
+    async function saveCheckpoint(row) {
+        try {
+            const saved = await checkpoint.write(model, ids.slice(0, saveEnd), decoder, row);
+            if (saved) onCheckpoint?.(saveEnd === ids.length ? `Saved a local KV checkpoint for ${saveEnd} prompt tokens.`
+                : `Saved a local KV checkpoint for the first ${saveEnd} of ${ids.length} prompt tokens.`);
+        } catch (error) {
+            signal?.throwIfAborted();
+            onCheckpoint?.(`Could not save the disk KV checkpoint: ${error.message}`);
+        }
+    }
     const shared = [false, true].map((local) => decoder.histories[model.shape.sliding.lastIndexOf(local)]);
     const draft = assistant ? createGemmaDecoder(kernels, assistant, shared) : null;
     const stats = draft ? { proposed: 0, accepted: 0, rollbacks: 0 } : null;
@@ -131,6 +145,12 @@ export async function generateGemma(kernels, model, {
         while (position < ids.length) {
             const end = gemmaBatchEnd(position, ids.length, visionEnds, textBatch);
             const rows = await evaluate(ids.slice(position, end), position, "prefill", end, ids.length);
+            // The cutoff may fall inside a batch. Use its own hidden row and
+            // write the visible history before commit can evict sliding pages.
+            if (position < saveEnd && saveEnd <= end && saveEnd < ids.length) {
+                const [row] = await decoder.features([rows[saveEnd - position - 1]]);
+                await saveCheckpoint(row);
+            }
             position = end;
             decoder.commit(position);
             if (end === ids.length) [hidden] = await decoder.features([rows.at(-1)]);
@@ -160,14 +180,8 @@ export async function generateGemma(kernels, model, {
     try {
         onPrefillEnd?.();
         if (checkpoint && !gemmaMedia.length && resumed !== position) {
-            try {
-                const saved = await checkpoint.write(model, ids, decoder, hidden);
-                onCheckpoint?.(saved ? `Saved a local KV checkpoint for ${position} prompt tokens.` :
-                    "Disk KV checkpoint skipped: this prefix exceeds the 256 MiB disk limit.");
-            } catch (error) {
-                signal?.throwIfAborted();
-                onCheckpoint?.(`Could not save the disk KV checkpoint: ${error.message}`);
-            }
+            if (saveEnd === position) await saveCheckpoint(hidden);
+            else if (!saveEnd) onCheckpoint?.("Disk KV checkpoint skipped: this prefix exceeds the 256 MiB disk limit.");
         }
         [logits] = await output([hidden], "prefill", ids.length, ids.length);
         while (generated < maxTokens) {

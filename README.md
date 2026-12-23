@@ -54,7 +54,8 @@ With no files the inspector estimates uniform weight formats. With files it vali
 - Prompt tokens and the maximum reply length consume a separate host KV budget. The engine retains up to 1 GiB of GPU KV as it moves from prefill into decoding. Weights and scratch buffers use additional memory. If weights are evicted or GPU KV fills during decoding, generation continues on the paged path. The model's declared 262,144-token context exceeds the current browser memory budgets. Shorten the conversation or lower **Max new tokens** if the KV check fails.
 - **[Warm replies](docs/PERFORMANCE.md#reusing-gpu-setup-across-replies)** reuse compiled Gemma pipelines on the same GPU device. With GPU weight caching enabled, DS4Web can also retain up to **4 MiB** of immutable parameters outside the weight budget. Diagnostics reports cache hits, uploads avoided and bytes retained.
 - **New chat** clears the transcript and in-memory prefix while retaining warm text weights. Reloading releases the session. Changing weights releases the warm worker, so start a new chat too if you want to discard earlier messages.
-- **Save and reuse a text prompt KV checkpoint** is off by default. It verifies the whole language model on first use and can persist prompt token IDs, hidden state and KV in this origin's private storage. Treat the checkpoint as sensitive. It survives reload and **New chat**. Use **Diagnostics → Delete Gemma disk checkpoint** to remove it.
+- **[FP16 for Gemma KV](docs/PERFORMANCE.md#kv-precision-and-disk-checkpoints)** in **Settings → Model-specific options** halves the space used by KV on the host, GPU and disk. FP32 remains the default. FP16 rounds keys and values and may change generated text. Switching precision starts a fresh worker and prevents reuse of a checkpoint from the other mode.
+- **Save and reuse a text prompt KV checkpoint** is off by default. The first potential restore or write verifies the entire selected model. The browser can persist prompt token IDs, hidden state and KV in this origin’s private storage. Treat the checkpoint as sensitive. It survives reload and **New chat**. Use **Diagnostics → Delete Gemma disk checkpoint** to remove it.
 - Ordinary chat reads the selected files locally. The [optional API](docs/API.md) sends text prompts and responses through a loopback server and requires a connected browser tab.
 
 ## Media
@@ -69,7 +70,7 @@ Use **Attach** to select the matching projector and media. Attachments apply to 
 | Unexpected GGUF metadata, tensor type or shape | Run the inspector. Check the exact model variant, quantization and shard set. A projector or assistant cannot replace the language model. |
 | Slow first reply | Compare a fresh load with a second run using **New chat**. Check file traffic, shader setup and optional disk verification. See the [measurement guide](docs/PERFORMANCE.md#measure-on-your-device). |
 | GPU cache released or device lost | Reduce the GPU cache, close other GPU-heavy tabs and retry with a shorter context. Keep room for KV and scratch buffers. |
-| Disk checkpoint skipped | Check browser storage permissions and the 256 MiB checkpoint limit. With the current F32 layout only prompts of up to 390 tokens fit. |
+| Disk checkpoint skipped | Check browser storage permissions and the 256 MiB checkpoint limit. The limit fits 390 FP32 or 780 FP16 tokens. Enable **Save the longest prefix that fits** to reuse the beginning of a longer prompt. |
 
 ## Development
 

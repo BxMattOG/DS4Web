@@ -1,3 +1,4 @@
+import { gemmaKvRowBytes, gemmaKvView } from "./gemma4-kv-format.js";
 import { flashRowBytes, Q4_0, Q8_0 } from "./flash-kernels.js";
 import { filterGemmaLogits, gemmaEmbedding, gemmaFrequencies, gemmaGreedyCandidate, gemmaGreedyToken, gemmaLayerTensors } from "./gemma4-layer.js";
 import { gemmaShaders } from "./gemma4-setup.js";
@@ -9,20 +10,21 @@ const tileRows = 32, tileThreshold = 128;
 export function gemmaResidentKvPlan(histories, heads, limits, total) {
     const max = storageLimit(limits);
     const global = histories.filter(({ window }) => !window);
-    const pageRows = Math.min(gemmaGlobalPageRows, Math.floor(max / Math.max(4, ...global.map(({ stride }) => 4 * stride))));
+    const pageRows = Math.min(gemmaGlobalPageRows, Math.floor(max / Math.max(4, ...global.map(gemmaKvRowBytes))));
     if (!pageRows) return { capacity: 0 };
     const summary = Math.max(0, ...global.map(({ width }) => (width + 2) * heads * 4));
     const alignment = limits.minStorageBufferOffsetAlignment;
     const partialBytes = Math.ceil(summary / alignment) * alignment;
     let capacity = partialBytes ? Math.min(total, pageRows * Math.max(1, Math.floor(max / partialBytes))) : total;
-    for (const { stride, window } of histories) {
-        if (window && 4 * stride * window > max) capacity = Math.min(capacity, Math.floor(max / (4 * stride)));
+    for (const history of histories) {
+        const bytes = gemmaKvRowBytes(history);
+        if (history.window * bytes > max) capacity = Math.min(capacity, Math.floor(max / bytes));
     }
     // The last GPU page can be short. Charge ring rows only up to each layer's window.
     let low = 0, high = capacity;
     while (low < high) {
         const rows = Math.ceil((low + high) / 2);
-        const bytes = histories.reduce((sum, { stride, window }) => sum + 4 * stride * Math.min(rows, window || rows), 0);
+        const bytes = histories.reduce((sum, h) => sum + gemmaKvRowBytes(h) * Math.min(rows, h.window || rows), 0);
         if (bytes <= gemmaGpuKvBudget) low = rows;
         else high = rows - 1;
     }
@@ -51,7 +53,8 @@ export async function planGemmaResident(model, histories, total, limits, cache, 
     }
 
     for (const [i, layer] of model.layers.entries()) {
-        const bytes = historyBytes + 4 * histories[i].stride;
+        if (histories[i].half && histories[i].width % 4) break;
+        const bytes = historyBytes + gemmaKvRowBytes(histories[i]);
         if (bytes + 4 * shape.embedding > max) break;
         const next = gemmaResidentKvPlan(histories.slice(0, i + 1), shape.heads, limits, total);
         if (histories[i].end >= next.capacity || !await admit(gemmaLayerTensors(layer, shape.sliding[i]))) break;
@@ -131,17 +134,18 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
     try {
         return await withGpuErrors(device, "Gemma resident decoder", async () => {
             const { pipeline: compile } = gemmaShaders(device);
-            const tileConstants = { attention_tile_rows: tileRows };
+            const half = histories[0].half;
+            const kvConstants = { kv_half: +half }, tileConstants = { attention_tile_rows: tileRows };
             const [packed, gelu, norm, residual, writeQkv, attend, attendPage, mergePages, ringTiles, pageTiles,
                 mergeTiles, embed, greedyPick] = await Promise.all([
                 subgroup ? compile("subgroup", "gemma_subgroup") : pipelines.packedDecode(),
                 subgroup ? pipelines.gelu() : null,
                 compile("resident", "gemma_norm"), compile("resident", "gemma_residual"),
-                compile("resident", "gemma_write_qkv"), compile("attention", "gemma_attend_resident"),
-                paged && !tiled ? compile("attention", "gemma_attend") : null,
+                compile("resident", "gemma_write_qkv", kvConstants), compile("attention", "gemma_attend_resident", kvConstants),
+                paged && !tiled ? compile("attention", "gemma_attend", kvConstants) : null,
                 paged && !tiled ? compile("attention", "gemma_merge_pages") : null,
-                tiled ? compile("attention", "gemma_attend_ring_tiles", tileConstants) : null,
-                tiled ? compile("attention", "gemma_attend_page_tiles", tileConstants) : null,
+                tiled ? compile("attention", "gemma_attend_ring_tiles", { ...tileConstants, ...kvConstants }) : null,
+                tiled ? compile("attention", "gemma_attend_page_tiles", { ...tileConstants, ...kvConstants }) : null,
                 tiled ? compile("attention", "gemma_merge_tiles", tileConstants) : null,
                 full && model.tied ? compile("resident", "gemma_embed") : null,
                 compactGreedy ? compile("resident", "gemma_greedy_candidates") : null,
@@ -210,7 +214,7 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
             let offset = 0;
             for (const [i, layer] of model.layers.slice(0, layers).entries()) {
                 signal?.throwIfAborted();
-                const history = histories[i], { width, window, heads: kvHeads, stride } = history, bytes = stride * 4;
+                const history = histories[i], { width, window, heads: kvHeads } = history, bytes = gemmaKvRowBytes(history);
                 const sliding = shape.sliding[i];
                 const [qScale, kScale, [factor], attnScale, postAttn, ffnScale, postFfn] = await Promise.all([
                     layer.vector("attn_q_norm"), layer.vector("attn_k_norm"), layer.vector("layer_output_scale"),
@@ -319,7 +323,7 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
             ] : [];
             async function mapFloats(target) {
                 await target.mapAsync(GPUMapMode.READ);
-                try { return new Float32Array(target.getMappedRange()).slice(); }
+                try { return new Float32Array(target.getMappedRange().slice(0)); }
                 finally { target.unmap(); }
             }
             function validateStep(id, position, steps = 1) {
@@ -379,10 +383,15 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                     device.queue.submit([encoder.finish()]);
                 }
             }
-            function appendKv(position, values, start) {
-                for (const [i, { bytes, offset }] of blocks.entries()) {
-                    const at = start + offset / 4, half = bytes / 8;
-                    histories[i].append(position, values.subarray(at, at + half), values.subarray(at + half, at + 2 * half));
+            function readKv(values, start) {
+                // A pair of valid binary16 values can look like a nonfinite
+                // float32. Validate the entire step in its storage format.
+                return gemmaKvView(values.buffer, start * 4, historyBytes, half);
+            }
+            function appendKv(position, rows) {
+                for (const [i, { offset }] of blocks.entries()) {
+                    const at = offset / rows.BYTES_PER_ELEMENT, n = histories[i].stride / 2;
+                    histories[i].append(position, rows.subarray(at, at + n), rows.subarray(at + n, at + 2 * n));
                 }
             }
             async function runSingle(id, position, compact) {
@@ -410,8 +419,8 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                         const values = await runSingle(id, position, false);
                         if (!values) return null;
                         signal?.throwIfAborted();
-                        if (values.some((value) => !Number.isFinite(value))) throw new Error("Nonfinite Gemma resident prefix.");
-                        appendKv(position, values, embedding);
+                        if (values.subarray(0, embedding).some((value) => !Number.isFinite(value))) throw new Error("Nonfinite Gemma resident prefix.");
+                        appendKv(position, readKv(values, embedding));
                         return values.subarray(0, embedding);
                     },
                 };
@@ -462,19 +471,17 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                     });
                     if (!values) return null;
                     signal?.throwIfAborted();
-                    const next = [];
+                    const next = [], rows = [];
                     for (let i = 0; i < 2; i++) {
                         const from = i * pairStride / 4, scores = values.subarray(from, from + 4);
                         const token = gemmaGreedyCandidate(scores, model.shape.softcap);
                         // The GPU picked the raw maximum; verify capped ties before publishing either step.
                         if (token === null) return { retry: true };
-                        if (values.subarray(from + 4, from + pairStride / 4).some((value) => !Number.isFinite(value))) {
-                            throw new Error("Nonfinite Gemma chained decode result.");
-                        }
+                        rows.push(readKv(values, from + 4));
                         next.push(token);
                         if (stop(token)) break;
                     }
-                    for (let i = 0; i < next.length; i++) appendKv(position + i, values, i * pairStride / 4 + 4);
+                    for (let i = 0; i < next.length; i++) appendKv(position + i, rows[i]);
                     return { next };
                 } : null,
                 async step(id, position, greedy = false) {
@@ -482,7 +489,7 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                     const values = await runSingle(id, position, compact);
                     if (!values) return null;
                     const scoreLength = compact ? candidateBytes / 4 : vocab;
-                    if (values.subarray(greedy ? scoreLength : 0).some((value) => !Number.isFinite(value))) {
+                    if (!greedy && values.subarray(0, scoreLength).some((value) => !Number.isFinite(value))) {
                         throw new Error("Nonfinite Gemma resident decode result.");
                     }
                     let next;
@@ -499,7 +506,7 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                             next = gemmaGreedyToken(rawScores.subarray(0, vocab), model);
                         }
                     } else next = greedy ? gemmaGreedyToken(scores, model) : filterGemmaLogits(scores, model);
-                    appendKv(position, values, scoreLength);
+                    appendKv(position, readKv(values, scoreLength));
                     return next;
                 },
             };

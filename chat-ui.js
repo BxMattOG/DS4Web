@@ -176,7 +176,7 @@ function run(request, hooks) {
             }
             signal.throwIfAborted();
             const key = keepWarm ? [...request.files, options.weightCache.gpuGiB, options.weightCache.ramGiB,
-                options.mistralMtp, options.gemmaAssistantFile] : [];
+                options.mistralMtp, options.gemmaAssistantFile, options.gemmaHalfKv] : [];
             const reuse = keepWarm && key.length === warmChat?.key.length && key.every((entry, i) => entry === warmChat.key[i]);
             if (!reuse) releaseWarmChat();
             const worker = reuse ? warmChat.worker : new Worker("./probe-worker.js", { type: "module" });
@@ -223,7 +223,9 @@ function gemmaOptions() {
     const limit = (id) => byId(id).value === "" ? null : byId(id).valueAsNumber;
     return {
         gemmaAssistantFile: byId("gemma-assistant").files[0],
+        gemmaHalfKv: byId("gemma-half-kv").checked,
         gemmaDiskKv: byId("gemma-kv").checked,
+        gemmaPrefixKv: byId("gemma-prefix-kv").checked,
         weightCache: { gpuGiB: limit("gpu-weight-cache"), ramGiB: limit("ram-weight-cache") },
     };
 }
@@ -247,9 +249,14 @@ fileInput.addEventListener("change", () => {
     verifiedFiles = gemmaKvKey = null;
     refreshModel();
 });
-for (const id of ["gpu-weight-cache", "ram-weight-cache", "mistral-mtp", "gemma-assistant"]) {
+for (const id of ["gpu-weight-cache", "ram-weight-cache", "mistral-mtp", "gemma-assistant", "gemma-half-kv"]) {
     byId(id).addEventListener("change", releaseWarmChat);
 }
+function updateCheckpointOptions() {
+    byId("gemma-prefix-kv").disabled = !byId("gemma-kv").checked;
+}
+byId("gemma-kv").addEventListener("change", updateCheckpointOptions);
+updateCheckpointOptions();
 prompt.addEventListener("input", refreshControls);
 prompt.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;

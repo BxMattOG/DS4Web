@@ -318,15 +318,19 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
         if (reusable && !cached && session.gpu?.device === device) {
             session.runtime = { model, kernels, weightCache, kvLimit, ramNote, assistant, promptCache: {} };
         }
+        if (options.gemmaHalfKv) reports.push("Gemma FP16 KV enabled for host and GPU pages and any disk checkpoint.");
         let checkpoint;
         if (options.gemmaDiskKv) {
             if (gemmaMedia.length) reports.push("Disk KV checkpoints are text-only; no media prompt was saved.");
             else {
                 try {
-                    const key = options.gemmaKvKey ?? await gemmaFileKey(Array.isArray(source) ? source : [source], signal,
-                        (done, total) => self.postMessage({ progress: `Verifying disk KV checkpoint identity: ${weightSize(done)} / ${weightSize(total)}...` }));
-                    checkpoint = await openGemmaCheckpoint(key, signal);
-                    if (!options.gemmaKvKey) self.postMessage({ gemmaKvKey: key });
+                    const verify = async () => {
+                        const key = await gemmaFileKey(Array.isArray(source) ? source : [source], signal,
+                            (done, total) => self.postMessage({ progress: `Verifying disk KV checkpoint identity: ${weightSize(done)} / ${weightSize(total)}...` }));
+                        self.postMessage({ gemmaKvKey: key });
+                        return key;
+                    };
+                    checkpoint = await openGemmaCheckpoint(options.gemmaKvKey ?? verify, signal, { prefix: options.gemmaPrefixKv });
                 }
                 catch (error) {
                     signal.throwIfAborted();
