@@ -192,7 +192,7 @@ console.table(pairs)
 
 ## Prefill
 
-[Generation](../gemma4-engine.js) tokenizes the full conversation, finds a reusable prefix, embeds new tokens, then processes text in batches of 32 or up to 96 on the tiled path. [Layer execution](../gemma4-layer.js) tries a group of up to four layers, a single complete layer, attention-only fusion, then the host-coordinated path. The fused paths require at least eight rows, compatible packed weights and GPU cache hits. Cold tiles become eligible only after they have been loaded.
+[Generation](../gemma4-engine.js) tokenizes the full conversation, finds a reusable prefix, [embeds new tokens](#5-batch-embedding-reads), then processes text in batches of 32 or up to 96 on the tiled path. [Layer execution](../gemma4-layer.js) tries a group of up to four layers, a single complete layer, attention-only fusion, then the host-coordinated path. The fused paths require at least eight rows, compatible packed weights and GPU cache hits. Cold tiles become eligible only after they have been loaded.
 
 ### 1. Reuse KV across text batches
 
@@ -385,9 +385,55 @@ for (const q8 of [false, true]) {
 console.table(await traceGemmaFfn({ control, fullSize: true, streamed: true, runs: 4 }))
 ```
 
-### 5. Further prefill work
+### 5. Batch embedding reads
 
-- For **embeddings**, `evaluate` awaits `decoder.begin` for each ID in order. [`bindWeights.vector`](../weight-layout.js) caches small F32 tables, so ordinary embedding rows still use individual file slices. Deduplicate IDs per batch and use bounded parallel reads or gather from a resident tied head. Preserve original row order, scaling and media overrides.
+[Gemma prefill](../gemma4-engine.js) groups text positions by token ID within each batch. Up to four readers take the next distinct ID as soon as one finishes. Each row goes through the usual [GGUF read and dequantization](../weight-layout.js) and [embedding scale](../gemma4-layer.js) once. All positions for that ID share the resulting read-only vector. The first layer still receives the full sequence in prompt order. Image, video and audio rows keep their position-specific values, even when their placeholder IDs match.
+
+The index lasts for one batch. A repeated ID in another batch needs another read. A reused KV prefix skips the corresponding prompt work entirely. Cancellation or a failed read stops scheduling new slices. Already issued file reads can finish. Decode and assistant verification use their existing paths.
+
+#### Embedding measurements
+
+We used Chromium 156 on Linux, synthetic GGUF files in the browser’s origin-private file system and two logical CPUs. The [embedding benchmark](../gemma4-embedding-trace.js) reads a 1,024-row table at the 12B embedding width of 3,840. A preliminary sweep on 96 unique rows tested 1, 2, 4, 8, 16 and 32 concurrent reads. Four gave the lowest Q4_0 median (79.7 ms) and a Q8_0 median of 65.4 ms, close to the lowest at 32 readers (63.3 ms).
+
+The table shows median milliseconds across 12 warm runs per mode, with ranges in parentheses. Run zero warmed all three modes. Each subsequent run rotated their order. The serial control reads every position, the middle column reads each distinct ID once in sequence, and the final column also overlaps file reads. The benchmark checks every embedding value, read count and concurrency limit. Timings exclude file creation, tokenization and transformer layers.
+
+| Type | Prompt | Batch limit | Reads | Serial, ms | Deduplicated, ms | Four readers, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Q4_0 | 73, repeated | 32 | 73 → 27 | 60.9 (49.3–82.8) | 21.6 (18.0–30.2) | 16.1 (13.8–23.6) |
+| Q4_0 | 73, repeated | 96 | 73 → 19 | 73.7 (55.1–139.7) | 16.4 (12.9–20.5) | 15.1 (10.2–18.4) |
+| Q4_0 | 32, unique | 32 | 32 → 32 | 35.2 (25.1–41.6) | 33.4 (27.5–43.4) | 30.7 (18.1–37.0) |
+| Q4_0 | 96, unique | 96 | 96 → 96 | 105.0 (90.3–123.4) | 101.9 (79.7–121.2) | 76.6 (60.3–92.9) |
+| Q8_0 | 73, repeated | 32 | 73 → 27 | 77.7 (57.9–93.1) | 29.3 (24.0–36.3) | 24.5 (17.8–31.1) |
+| Q8_0 | 73, repeated | 96 | 73 → 19 | 76.7 (72.9–97.6) | 20.7 (18.4–35.0) | 16.5 (13.1–19.2) |
+| Q8_0 | 32, unique | 32 | 32 → 32 | 35.4 (29.0–102.2) | 37.0 (30.7–41.5) | 29.6 (22.6–36.3) |
+| Q8_0 | 96, unique | 96 | 96 → 96 | 103.2 (84.6–124.1) | 108.9 (69.7–117.2) | 73.3 (54.3–82.2) |
+
+The 73-token prompt repeats `hello ` 24 times inside the fixture’s chat template. Its three 32-row batches contain 9, 11 and 7 distinct IDs. At a batch limit of 96, all 19 distinct IDs fit in one batch. The unique cases isolate the effect of overlapping reads. The timing ranges reflect browser scheduling and warm local storage. Direct embedding reads are separate from the projection weight counters.
+
+#### Generation measurements with batched embeddings
+
+We compared [the serial version](https://github.com/BxMattOG/DS4Web/tree/b1d61b3) and the new path on one SwiftShader WebGPU device per session. Both used the same two-layer GGUF fixture with 32-component Q8_0 embeddings, a 6 KiB GPU weight cache, 4 MiB RAM cache, one resident layer, 32-row batches and eight greedy outputs. Each build kept its own weights warm. Each reply started with an empty prompt cache and disk checkpoints off.
+
+| Prompt and KV | Warm pairs | Reads | Prefill, ms | Time to first ID, ms | Next seven steps, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 73, FP32 | 20 | 73 → 27 | 656.6 (561.2–746.0) → 613.6 (502.4–830.6) | 665.6 (569.9–756.2) → 623.6 (508.9–843.6) | 252.7 (228.0–323.4) → 254.4 (219.2–397.4) |
+| 74, FP32 | 12 | 74 → 66 | 644.6 (564.5–795.3) → 594.1 (494.4–684.1) | 655.4 (572.1–805.4) → 604.0 (501.7–693.2) | 277.2 (210.2–294.5) → 244.2 (214.9–317.8) |
+| 73, FP16 | 4 | 73 → 27 | 636.6 (559.0–672.6) → 566.9 (546.0–600.4) | 646.1 (567.1–679.4) → 576.3 (552.6–611.0) | 242.0 (221.6–279.4) → 252.1 (233.8–273.3) |
+
+The first ID timing starts at generation after model setup. Prefill excludes output scoring. The repeated prompt used two sessions of ten warm pairs with initialization order reversed. The 74-token prompt used 48 distinct letters plus the chat template. Each two-pair block ran both orders. All 36 warm pairs and four cold pairs matched on generated IDs, final prompt hidden states, live KV bytes and GPU submission counts.
+
+For the repeated FP32 prompt, median warm prefill fell 6.5% and median time to first ID fell 6.3%. The 74-token FP32 prompt took 7.8% less time for both. The cold prefill results varied. In the two repeated FP32 sessions they were 1,931 → 1,774 ms and 1,844 → 1,860 ms, respectively. The 74-token cold pair took 1,557 → 1,493 ms and the FP16 cold pair took 2,143 → 2,133 ms. The FP16 sample is small. Decode medians moved in both directions, including a 4.2% increase in the FP16 sample. These software measurements cannot establish 12B throughput on physical GPUs.
+
+To repeat the isolated measurements, run the following in the idle app’s developer console. The trace creates and removes a unique temporary GGUF file. For a paired FP32 generation check, use the [two-snapshot trace](#investigating-fp32-partial-residency) with `b1d61b3` as the baseline. That check uses an in-memory fixture, so the file latency can differ.
+
+```js
+const { traceGemmaEmbeddings } = await import("./gemma4-embedding-trace.js")
+for (const q8 of [false, true]) console.table(await traceGemmaEmbeddings({ q8 }))
+```
+
+### 6. Further prefill work
+
+- Compare gathering embeddings from a fully resident tied output head against the batched file reader.
 - Measure whether caching complete **projection plans** saves additional work beyond the shared scales and projection tables. Invalidate bindings when a pooled buffer or weight changes.
 - For **attention**, [`attend_prefill`](../gemma4-attention.wgsl) scores four keys in parallel per query/head and reduces each dot product through workgroup barriers. Prototype sharing a KV tile across queries or grouped query heads. For eligible adapters compare subgroup reductions. Preserve Gemma's score convention, ordered masking, global K/V sharing and FP32 accumulation. Check error and greedy IDs at page and window boundaries.
 

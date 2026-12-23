@@ -14,6 +14,43 @@ export function gemmaBatchEnd(start, total, visionEnds, batch = gemmaPrefillRows
     return end;
 }
 
+// Bound concurrent GGUF slices even on the wider tiled prefill path.
+export const gemmaEmbeddingReads = 4;
+
+export async function gemmaPrefillEmbeddings(decoder, tokens, positions, embeddings, signal) {
+    const rows = new Array(tokens.length), byId = new Map();
+    for (const [i, id] of tokens.entries()) {
+        const media = embeddings.get(positions[i]);
+        if (media) {
+            signal?.throwIfAborted();
+            // Different media positions can have the same placeholder ID.
+            rows[i] = await decoder.begin(id, media);
+        } else if (byId.has(id)) byId.get(id).push(i);
+        else byId.set(id, [i]);
+    }
+
+    // Share an iterator so a slow file slice never blocks other free readers.
+    // The first layer reads these rows without modifying them.
+    const pending = byId.entries();
+    let failed = false;
+    async function read() {
+        for (const [id, indices] of pending) {
+            if (failed) return;
+            signal?.throwIfAborted();
+            try {
+                const row = await decoder.begin(id);
+                for (const i of indices) rows[i] = row;
+            } catch (error) {
+                failed = true;
+                throw error;
+            }
+        }
+    }
+    await Promise.all(Array.from({ length: Math.min(gemmaEmbeddingReads, byId.size) }, read));
+    signal?.throwIfAborted();
+    return rows;
+}
+
 export async function generateGemma(kernels, model, {
     messages, thinking = false, maxTokens, temperature = 0, topP = 1, minP = 0.05, random = Math.random,
     gemmaMedia = [], assistant, checkpoint, promptCache, kvLimit = 1024 ** 3, signal, onProgress, onToken, onCheckpoint, onOptimization,
@@ -111,6 +148,8 @@ export async function generateGemma(kernels, model, {
         let rows = [];
         if (prefix) {
             rows.push(prefix.row);
+        } else if (stage === "prefill" && tokens.length > 1) {
+            rows = await gemmaPrefillEmbeddings(decoder, tokens, positions, embeddings, signal);
         } else {
             for (const [i, id] of tokens.entries()) rows.push(await decoder.begin(id, embeddings.get(positions[i])));
         }
