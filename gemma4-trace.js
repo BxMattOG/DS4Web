@@ -6,8 +6,9 @@ import { generateGemma } from "./gemma4-engine.js";
 import { makeGemmaFixture } from "./gemma4-fixture.js";
 import { createWeightCache } from "./weight-cache.js";
 
-export async function traceGemma({ half = false, fullDepth = false, comparePrefill = false, compareHandoff = false, measureRope = false } = {}) {
-    if ([comparePrefill, compareHandoff, measureRope].filter(Boolean).length > 1) {
+export async function traceGemma({ half = false, fullDepth = false, comparePrefill = false,
+    compareHandoff = false, measureRope = false, compareChunks = false } = {}) {
+    if ([comparePrefill, compareHandoff, measureRope, compareChunks].filter(Boolean).length > 1) {
         throw new Error("Choose one Gemma trace comparison at a time.");
     }
     if (measureRope) fullDepth = true;
@@ -79,18 +80,21 @@ export async function traceGemma({ half = false, fullDepth = false, comparePrefi
             cases.unshift([0, 0]);
             cases.push([4 * 1024 ** 2, "full"]);
         }
-        const content = fullDepth && !comparePrefill && !compareHandoff && !measureRope ? "hello" : "hello ".repeat(24);
+        const content = fullDepth && !comparePrefill && !compareHandoff && !measureRope && !compareChunks ? "hello" : "hello ".repeat(24);
         for (const [gpuLimit, prefix] of cases) {
             const cache = createWeightCache(device, { gpuLimit, ramLimit: 4 * 1024 ** 2 }, { signal });
             const kernels = await createFlashKernels(device, signal, cache);
             kernels.gemmaAttention = await createGemmaAttention(device, signal);
             const runs = ["cold", "warm"];
-            if (prefix && compareHandoff) runs.push("handoff control");
+            if (compareChunks) runs.push("32-row control");
+            else if (prefix && compareHandoff) runs.push("handoff control");
             else if (prefix && comparePrefill) runs.push("prefill control");
             else if (!measureRope && prefix && prefix !== "full") runs.push("paged control");
             for (const run of runs) {
                 // Preserve the warm weight cache. Change one optimization per control.
                 const active = { ...kernels };
+                // Keep the historical multi-batch traces reproducible on portable devices.
+                if (!compareChunks || run === "32-row control") active.gemmaPrefillRows = 32;
                 if (run === "paged control") active.gemmaResident = null;
                 if (run === "handoff control") {
                     // Same prefill allocations and work. Force the decoder to seed from host KV.
@@ -105,10 +109,28 @@ export async function traceGemma({ half = false, fullDepth = false, comparePrefi
                     if (compareHandoff || ((comparePrefill || measureRope) && name === "prefill")) phase.writeBytes = 0;
                     if (measureRope && name === "prefill") phase.rope = { layers: 0, writes: 0, writeBytes: 0 };
                 }
+                let start, before;
+                const batches = [];
                 const result = await generateGemma(active, model, {
                     signal, gemmaHalfKv: half, messages: [{ role: "user", content }], maxTokens: fullDepth ? 3 : 8,
-                    onPrefillStart: () => begin("prefill"),
-                    onPrefillEnd: () => begin("head"),
+                    onProgress: compareChunks ? ({ stage, layer, first, current }) => {
+                        if (stage === "prefill" && layer === 0) batches.push(current - first + 1);
+                    } : undefined,
+                    onPrefillStart() {
+                        begin("prefill");
+                        if (compareChunks) {
+                            before = cache.stats();
+                            start = performance.now();
+                        }
+                    },
+                    onPrefillEnd() {
+                        if (compareChunks) {
+                            const ms = performance.now() - start, after = cache.stats();
+                            const hostBytes = after.fileBytes - before.fileBytes + after.ramHits - before.ramHits;
+                            Object.assign(phase, { batches, ms, hostBytes, gpuBytes: after.gpuHits - before.gpuHits });
+                        }
+                        begin("head");
+                    },
                     onToken({ id }) {
                         if (id === undefined) return;
                         if (!ids.length) begin("decode");

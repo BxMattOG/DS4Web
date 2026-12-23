@@ -106,11 +106,14 @@ fn gemma_packed(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
     }
 }
 
-// Exact eight-token groups share one packed load and one reduction tree.
-// Keep the four-token entry point for tails and preserve its summation order.
+// An uneven batch ends with an overlapping group of eight valid input rows.
+// Only store its new rows, keeping the packed inner loop branch-free and
+// giving each output (including an in-place GeGLU) exactly one writer.
 @compute @workgroup_size(32)
 fn gemma_packed_eight(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let token = group.y * 8u;
+    let first_token = group.y * 8u;
+    let token = min(first_token, shape.w - 8u);
+    let skip = first_token - token;
     let vectors = shape.x / 4u;
     let row = group.x * shape.y;
     let part = lane % 4u;
@@ -140,8 +143,8 @@ fn gemma_packed_eight(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_in
         let hi = finish8(32u);
         for (var i = 0u; i < 4u; i++) {
             let at = (token + i) * span.z + span.y + group.x;
-            store_projection(at, lo[i]);
-            store_projection(at + 4u * span.z, hi[i]);
+            if (i >= skip) { store_projection(at, lo[i]); }
+            if (i + 4u >= skip) { store_projection(at + 4u * span.z, hi[i]); }
         }
     }
 }

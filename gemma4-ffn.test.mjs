@@ -7,14 +7,14 @@ globalThis.GPUMapMode ??= { READ: 1 };
 
 // Record actual dispatches, resources and aligned span offsets. Numerical
 // validation of WGSL lives in the browser's Gemma self-test.
-async function fixture(t, { tiled = false, gemmaTileLimit } = {}) {
+async function fixture(t, { tiled = false, gemmaTileLimit, limits } = {}) {
     t.mock.method(globalThis, "fetch", async () => ({ ok: true, text: async () => "" }));
     const calls = [], buffers = [];
     const device = {
         features: new Set(tiled ? ["subgroups"] : []),
         limits: { maxComputeWorkgroupsPerDimension: 65535, maxStorageBufferBindingSize: 128 * 1024 ** 2,
             maxBufferSize: 256 * 1024 ** 2, minUniformBufferOffsetAlignment: 256,
-            maxComputeWorkgroupStorageSize: 16384, maxComputeInvocationsPerWorkgroup: 256, maxComputeWorkgroupSizeX: 256 },
+            maxComputeWorkgroupStorageSize: 16384, maxComputeInvocationsPerWorkgroup: 256, maxComputeWorkgroupSizeX: 256, ...limits },
         createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
         createComputePipelineAsync: async ({ compute }) => ({ name: compute.entryPoint, getBindGroupLayout: () => ({}) }),
         pushErrorScope() {}, async popErrorScope() { return null; },
@@ -61,14 +61,26 @@ function tensor(type, columns = 96, rows = 160) {
 
 const input = (batch) => Array.from({ length: batch }, () => new Float32Array(96));
 
+test("portable and tiled prefill allow 96 rows only within WebGPU limits", async (t) => {
+    for (const tiled of [false, true]) {
+        assert.equal((await fixture(t, { tiled })).kernels.gemmaPrefillRows, 96);
+        for (const limits of [{ maxBufferSize: 8 * 1024 ** 2 }, { maxStorageBufferBindingSize: 8 * 1024 ** 2 },
+            { maxComputeWorkgroupsPerDimension: 8192 }, { maxComputeInvocationsPerWorkgroup: 64 },
+            { maxComputeWorkgroupSizeX: 64 }]) {
+            assert.equal((await fixture(t, { tiled, limits })).kernels.gemmaPrefillRows, undefined);
+        }
+    }
+});
+
 test("portable projections select scalar, eight-token and tail kernels without over-dispatching", async (t) => {
     const { kernels, calls, buffers } = await fixture(t);
     for (const type of [Q4_0, Q8_0]) {
-        for (const batch of [1, 2, 4, 7, 8, 9, 15, 16, 32, 96]) {
+        for (const batch of [1, 2, 4, 7, 8, 9, 15, 16, 31, 32, 33, 34, 35, 36, 37, 38, 39, 73, 95, 96]) {
             await kernels.gemmaMatvec(tensor(type), input(batch));
             const call = calls.pop();
-            assert.equal(call.name, batch === 1 ? "gemma_packed_decode" : batch % 8 ? "gemma_packed" : "gemma_packed_eight");
-            assert.equal(call.y, batch % 8 ? Math.ceil(batch / 4) : batch / 8);
+            const eight = batch > 32 || batch % 8 === 0;
+            assert.equal(call.name, batch === 1 ? "gemma_packed_decode" : eight ? "gemma_packed_eight" : "gemma_packed");
+            assert.equal(call.y, Math.ceil(batch / (eight ? 8 : 4)));
             assert.equal(call.span[0], 0);
         }
     }

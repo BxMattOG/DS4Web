@@ -11,6 +11,8 @@ async function prepare(base, device, signal) {
     const model = await loadModel(file, shape);
     const cache = createWeightCache(device, { gpuLimit: 6144, ramLimit: 4 * 1024 ** 2 }, { signal });
     const kernels = await createFlashKernels(device, signal, cache);
+    // Match the reference build's batch boundaries and FP32 reduction order.
+    kernels.gemmaPrefillRows = 32;
     kernels.gemmaAttention = await createGemmaAttention(device, signal);
 
     return async () => {

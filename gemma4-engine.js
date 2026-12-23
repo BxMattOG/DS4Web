@@ -10,11 +10,15 @@ const maxRewindReserveBytes = 512 * 1024 ** 2;
 export function gemmaBatchEnd(start, total, visionEnds, batch = gemmaPrefillRows) {
     if (visionEnds.has(start)) return visionEnds.get(start);
     const end = Math.min(total, start + batch);
+    // Move one aligned group to the final text batch so both can use fused layers.
+    if (!visionEnds.size && batch > gemmaPrefillRows && end < total && total - end < gemmaMinFusedRows) {
+        return end - gemmaMinFusedRows;
+    }
     for (let i = start + 1; i < end; i++) if (visionEnds.has(i)) return i;
     return end;
 }
 
-// Bound concurrent GGUF slices even on the wider tiled prefill path.
+// Bound concurrent GGUF slices even on the wider text prefill path.
 export const gemmaEmbeddingReads = 4;
 
 export async function gemmaPrefillEmbeddings(decoder, tokens, positions, embeddings, signal) {
@@ -175,15 +179,32 @@ export async function generateGemma(kernels, model, {
     }
     const handoff = !draft && !gemmaMedia.length && maxTokens > 1 && Boolean(kernels.gemmaResident);
     let prefillKv, decodeKv, completed = false;
-    onPrefillStart?.(resumed);
-    try {
+    function beginPrefill() {
         const remaining = ids.length - position;
         if (!gemmaMedia.length && (remaining > textBatch || (handoff && remaining >= gemmaMinFusedRows))) {
             kernels.beginGemmaPrefill?.(ids.length, textBatch, { decodeTotal: handoff ? total : 0 });
         }
+    }
+    onPrefillStart?.(resumed);
+    try {
+        beginPrefill();
         while (position < ids.length) {
             const end = gemmaBatchEnd(position, ids.length, visionEnds, textBatch);
-            const rows = await evaluate(ids.slice(position, end), position, "prefill", end, ids.length);
+            let rows;
+            try {
+                rows = await evaluate(ids.slice(position, end), position, "prefill", end, ids.length);
+            } catch (error) {
+                if (!(error instanceof WebGpuMemoryError) || end - position <= gemmaPrefillRows) throw error;
+                signal?.throwIfAborted();
+                // No layer can evict host pages until commit. Drop every GPU
+                // ring, since its writes may already have wrapped over old KV.
+                kernels.releaseGemmaPrefillScratch?.();
+                for (const history of decoder.histories) history.discardUncommitted(position);
+                textBatch = gemmaPrefillRows;
+                onOptimization?.("Low WebGPU memory. Retrying Gemma prefill in 32-row batches.");
+                beginPrefill();
+                continue;
+            }
             // The cutoff may fall inside a batch. Use its own hidden row and
             // write the visible history before commit can evict sliding pages.
             if (position < saveEnd && saveEnd <= end && saveEnd < ids.length) {

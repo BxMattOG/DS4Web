@@ -18,7 +18,7 @@ The Node suite and the browser's synthetic diagnostics ran without downloaded mo
 
 ### WebGPU operation counts
 
-[The trace](../gemma4-trace.js) uses the existing **two-layer** Gemma fixture, portable kernels, a 4 MiB RAM cache, 73 prompt tokens and eight greedy output tokens. Each run recomputes the prompt. The warm run reuses weights and kernels. At 6 and 12 KiB, a third run disables resident decoding while keeping the same warm cache and prefill kernels. All ten runs returned identical token IDs. Each cell gives queue submissions / readback mappings.
+[The trace](../gemma4-trace.js) uses the existing **two-layer** Gemma fixture, portable kernels, a 4 MiB RAM cache, 73 prompt tokens in 32-row batches and eight greedy output tokens. See [wider text batches](#6-wider-text-batches) for the current default. Each run recomputes the prompt. The warm run reuses weights and kernels. At 6 and 12 KiB, a third run disables resident decoding while keeping the same warm cache and prefill kernels. All ten runs returned identical token IDs. Each cell gives queue submissions / readback mappings.
 
 | GPU weight cache | Run | Prefill | First output head | Seven subsequent decode steps |
 | --- | --- | ---: | ---: | ---: |
@@ -192,7 +192,7 @@ console.table(pairs)
 
 ## Prefill
 
-[Generation](../gemma4-engine.js) tokenizes the full conversation, finds a reusable prefix, [embeds new tokens](#5-batch-embedding-reads), then processes text in batches of 32 or up to 96 on the tiled path. [Layer execution](../gemma4-layer.js) tries a group of up to four layers, a single complete layer, attention-only fusion, then the host-coordinated path. The fused paths require at least eight rows, compatible packed weights and GPU cache hits. Cold tiles become eligible only after they have been loaded.
+[Generation](../gemma4-engine.js) tokenizes the full conversation, finds a reusable prefix, [embeds new tokens](#5-batch-embedding-reads), then processes text in [batches of up to 96 rows](#6-wider-text-batches) on both portable and tiled paths. [Layer execution](../gemma4-layer.js) tries a group of up to four layers, a single complete layer, attention-only fusion, then the host-coordinated path. The fused paths require at least eight rows, compatible packed weights and GPU cache hits. Cold tiles become eligible only after they have been loaded.
 
 ### 1. Reuse KV across text batches
 
@@ -314,7 +314,7 @@ console.table(runs.map(({ gpuLimit, run, prefill }) => ({
 
 ### 4. Packed feed-forward projections
 
-Gate, up and down matrices account for **71.3% of uniform projection weight bytes**. The [portable Q4_0 and Q8_0 kernels](../gemma4-packed.wgsl) reuse each unpacked weight across eight tokens when the batch is divisible by eight. Single-token projections use a scalar accumulator. Other batch sizes use groups of up to four so the last group can be short. The 32 lanes reduce their sums in two stages with two workgroup barriers, down from six, preserving the original addition order. These projection changes also apply to attention matrices and the output head.
+Gate, up and down matrices account for **71.3% of uniform projection weight bytes**. The [portable Q4_0 and Q8_0 kernels](../gemma4-packed.wgsl) reuse each unpacked weight across eight tokens for aligned batches and for batches over 32 rows. In an uneven wide batch, the final group reads the last eight valid inputs and writes only the outputs that earlier groups did not cover. This repeats at most seven rows of arithmetic and keeps bounds checks out of the inner loop. Short uneven batches use groups of up to four. Single-token projections use a scalar accumulator. The 32 lanes reduce their sums in two stages with two workgroup barriers, down from six, preserving the original addition order. These projection changes also apply to attention matrices and the output head.
 
 The gate projection runs first. The up projection reads the matching gate element and writes `GELU(gate) × up` back into that element. Each output has one writer. This works even when the two matrices use different packed formats or stream through different tile boundaries. It saves one activation dispatch and **60 KiB of scratch per input token** at width 15,360, or **1.875 MiB** at 32 rows. Standalone blocks also save one queue submission. Layers already grouped into one compute pass keep their submission count.
 
@@ -337,7 +337,7 @@ The [benchmark](../gemma4-ffn-trace.js) compared [2d6eebd](https://github.com/Bx
 
 The Q4_0 eight-token calls with cached weights ranged from 11.41 to 14.89 seconds before and 7.42 to 8.62 seconds after. Q8_0 showed more overlap at eight tokens, with ranges of 10.22–12.20 and 7.58–11.57 seconds respectively. All four single-token calls for each new kernel were faster than the fastest corresponding control.
 
-**Reduced hidden width** uses 512 hidden units with the same 3,840 input and output columns. Medians cover six warm calls per revision with GPU-cached weights. This smaller case includes the default 32-token prefill batch.
+**Reduced hidden width** uses 512 hidden units with the same 3,840 input and output columns. Medians cover six warm calls per revision with GPU-cached weights. This smaller case includes the original 32-token prefill batch.
 
 | Format | Tokens | Before → after, ms | Time saved |
 | --- | ---: | ---: | ---: |
@@ -431,8 +431,63 @@ const { traceGemmaEmbeddings } = await import("./gemma4-embedding-trace.js")
 for (const q8 of [false, true]) console.table(await traceGemmaEmbeddings({ q8 }))
 ```
 
-### 6. Further prefill work
+### 6. Wider text batches
 
+A 4,096-token prompt needs **43 passes through the model instead of 128** on eligible portable devices. Each pass applies all 48 layers to one batch. At uniform Q4_0, each pass scans 5.710 GiB of logical layer weights. That is **730.9 → 245.5 GiB** over the prompt, excluding embeddings and the final vocabulary projection. Weights already cached on the GPU contribute to that count. Real upload savings depend on cache hits, and the number of query/key pairs is unchanged.
+
+Two scheduling ideas informed this change.
+
+- [DwarfStar’s `m5_prefill_cap` planner](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/ds4.c#L1285-L1294) spreads expert loading over a larger batch and caps it by dispatch and context limits. Dense Gemma can similarly reuse each loaded projection tile across more prompt rows.
+- [WebLLM](https://github.com/mlc-ai/web-llm/blob/1cb0d599d09b13b9af53cb2c5b30b26f83405773/src/llm_chat.ts#L1308-L1329) fills [bounded chunks](https://github.com/mlc-ai/web-llm/blob/1cb0d599d09b13b9af53cb2c5b30b26f83405773/src/support.ts#L278-L330) and tracks KV progress per chunk. DS4Web already chunks prompts. It now uses the existing 96-row tiled limit for portable text prefill too, with a small adjustment for the final batch.
+
+[Batch selection](../gemma4-engine.js) applies to the unevaluated suffix after a prefix restore. The [device](../flash-kernels.js) needs 128 invocations along X, at least 12,288 workgroups per dimension and a 16 MiB storage binding. A 96-row 12B feed-forward activation uses 5.625 MiB, up from 1.875 MiB. The [sliding KV rings](#estimates-for-gemma-4-12b) also need extra space. The 1 GiB GPU KV ceiling stays in place. If the device or host KV budget falls short, the engine keeps 32-row text batches. Media turns retain their existing boundaries.
+
+For 97 rows, the scheduler chooses **88 + 9**. A 96 + 1 split would leave one token below the eight-row fusion minimum. The new split keeps both batches eligible and preserves the same pass count. If a wide evaluation still exhausts WebGPU memory after the usual retries, the engine discards GPU scratch and uncommitted host KV, then continues from the last committed position at 32 rows. Cancellation and validation errors propagate.
+
+#### Measured prefill time
+
+We compared [PR #10 on main](https://github.com/BxMattOG/DS4Web/tree/6318ede) with wider batches on Chromium 156, Linux and SwiftShader, a software WebGPU adapter pinned to two logical CPUs. Each scenario used a fresh browser session, a synthetic two-layer GGUF in browser storage, separate 4 MiB RAM caches and eight greedy outputs. Both versions recomputed the entire prompt with no checkpoint. The 73-token prompt repeats `hello ` 24 times. The 96- and 97-token cases use 70 and 71 copies of `x` before chat formatting.
+
+The table reports median milliseconds for prefill, excluding first-token scoring. Each pair ran both versions on one device. The first version in each two-pair block was randomized and the next pair reversed the order. The cold call and first call with warm weights are shown separately below for the 73-token partial case.
+
+| GPU weight cache | KV | Tokens | Batches | Submits / maps | Median prefill, ms | Faster pairs |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| Disabled | FP32 | 73 | 3 → 1 | 45 / 24 → 15 / 8 | 534.50 → 461.05 | 5 / 6 |
+| 6 KiB, one layer | FP32 | 73 | 3 → 1 | 24 / 15 → 8 / 5 | 711.25 → 631.10 | 8 / 10 |
+| 6 KiB, one layer | FP32 | 96 | 3 → 1 | 24 / 15 → 8 / 5 | 812.35 → 771.95 | 7 / 10 |
+| 6 KiB, one layer | FP32 | 97 | 4 → 2 | 39 / 23 → 16 / 10 | 867.35 → 825.25 | 8 / 10 |
+| 4 MiB, full | FP32 | 73 | 3 → 1 | 3 / 3 → 1 / 1 | 728.70 → 653.45 | 6 / 6 |
+| 6 KiB, one layer | FP16 | 73 | 3 → 1 | 24 / 15 → 8 / 5 | 619.10 → 545.40 | 6 / 6 |
+
+**Startup matters.** With one resident layer and 73 tokens, median time to the first token fell from 722.15 to 641.70 ms. Cold prefill took 2,438.4 → 1,348.8 ms, but the first warm prefill took 830.1 → 1,182.4 ms. A single cold batch can populate the cache without running a fused layer, deferring its first use until the next prompt. Each startup comparison is a single pair. Results vary by session and adapter.
+
+All eight greedy IDs matched in all 60 pairs, including startup. Live KV and the final prompt hidden row matched byte for byte in 38 of the 48 steady-state pairs. The 97-token split changed which rows used fused kernels, with small FP32 differences in all ten pairs. Across all scenarios and startup runs the largest absolute differences were 2.38e-6 in KV and 2.32e-6 in the final prompt hidden row.
+
+**Streamed feed-forward block.** We also timed synthetic Q4_0 projections with the 12B input and output width of 3,840, reduced hidden width of 512, and GPU weight caching disabled. With 73 or 96 tokens, RAM-to-GPU staging fell from 9,953,280 to 3,317,760 bytes and submissions from nine to three. Every output element matched in both cases. Across four alternating warm pairs per size, median time fell **4,001.40 → 3,670.05 ms** at 73 tokens and was nearly flat at 96 tokens (**4,503.55 → 4,482.70 ms**). An earlier shader that masked inputs inside the packed loop slowed the 73-token block by 5.3%. The final shader overlaps the last eight inputs instead. The full 12B model and physical GPU throughput remain unmeasured.
+
+#### Reproduce the chunk measurements
+
+Run the [operation trace](../gemma4-trace.js) from the idle app. The 32-row control shares warm weights with the wide run. The older trace modes pin 32 rows so their multi-batch comparisons remain reproducible.
+
+```js
+const { traceGemma } = await import("./gemma4-trace.js")
+const runs = await traceGemma({ compareChunks: true })
+console.table(runs.map(({ gpuLimit, run, prefill }) => ({ gpuLimit, run, ...prefill })))
+```
+
+For the streamed block comparison, follow the [two-checkout instructions](#reproduce-the-comparison) using `6318ede` as the baseline. Run each size on an idle candidate page.
+
+```js
+const { createFlashKernels: control } = await import("../baseline/flash-kernels.js")
+const { traceGemmaFfn } = await import("./gemma4-ffn-trace.js")
+for (const batch of [73, 96]) {
+    console.table(await traceGemmaFfn({ control, batches: [batch], chunked: true, streamed: true, runs: 4 }))
+}
+```
+
+### 7. Further prefill work
+
+- Measure whether compiling [fused prefill pipelines](../flash-kernels.js) during the first weight loads can lower the first warm latency. Compare cold, first warm and later prompts separately. Skip compilation when the cache cannot hold a complete attention block.
 - Compare gathering embeddings from a fully resident tied output head against the batched file reader.
 - Measure whether caching complete **projection plans** saves additional work beyond the shared scales and projection tables. Invalidate bindings when a pooled buffer or weight changes.
 - For **attention**, [`attend_prefill`](../gemma4-attention.wgsl) scores four keys in parallel per query/head and reduces each dot product through workgroup barriers. Prototype sharing a KV tile across queries or grouped query heads. For eligible adapters compare subgroup reductions. Preserve Gemma's score convention, ordered masking, global K/V sharing and FP32 accumulation. Check error and greedy IDs at page and window boundaries.

@@ -250,8 +250,8 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
     const parameters = createGemmaParameters(device, weightCache);
     const gemmaTileBytes = (weightCache?.stats().gpuLimit ?? 0) >= 4 * 1024 ** 3 ? 16 * 1024 ** 2 : 4 * 1024 ** 2;
     // Keep the shared-memory tile on the adapters already using it.
-    const tiledPrefill = device.features.has("subgroups") && device.limits.maxComputeWorkgroupStorageSize >= 16 * 1024 &&
-        device.limits.maxComputeInvocationsPerWorkgroup >= 128 && device.limits.maxComputeWorkgroupSizeX >= 128;
+    const wideGroups = device.limits.maxComputeInvocationsPerWorkgroup >= 128 && device.limits.maxComputeWorkgroupSizeX >= 128;
+    const tiledPrefill = wideGroups && device.features.has("subgroups") && device.limits.maxComputeWorkgroupStorageSize >= 16 * 1024;
     const packedFfn = !tiledPrefill && device.adapterInfo?.vendor === "intel" && device.adapterInfo.architecture === "xe-lpg";
     const prefillScratch = weightCache ? createGpuScratchPool(device, 96 * 1024 ** 2) : null;
     const gemmaPipelines = {
@@ -306,7 +306,8 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
             return releaseGemmaHandoff();
         },
         releaseGemmaHandoff,
-        gemmaPrefillRows: tiledPrefill && storageBytes >= 16 * 1024 ** 2 && workgroups >= 12288 ? 96 : undefined,
+        // A 96-row 12B FFN needs 5.625 MiB and at most 11,520 activation groups.
+        gemmaPrefillRows: wideGroups && storageBytes >= 16 * 1024 ** 2 && workgroups >= 12288 ? 96 : undefined,
         async gemmaMatvec(tensor, inputs) {
             gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
             return gemmaProjection.project([tensor], inputs);
@@ -607,7 +608,9 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
             // Standalone FFNs and fused layers both end in gate, up, down.
             // Only the portable packed shader interprets span.x as a GeGLU flag.
             const portable = packed && !tiled;
-            const tokens = portable && batch % 8 === 0 ? 8 : 4;
+            // Limit overlapping tail work to wide batches. Short uneven batches
+            // keep their four-token kernel and single-token decode is unchanged.
+            const tokens = portable && (batch % 8 === 0 || batch > 32) ? 8 : 4;
             const gated = portable && ffn && plans.length === tilesToRead.length - 2;
             const pipeline = tiled ? await gemmaPipelines.packedPrefill()
                 : portable && batch === 1 ? await gemmaPipelines.packedDecode()

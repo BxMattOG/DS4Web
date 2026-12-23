@@ -2,6 +2,7 @@
 // Both revisions share warm weights on one portable device isolated from chat.
 // The optional control is createFlashKernels from another checkout.
 import { createFlashKernels, flashRowBytes, Q4_0, Q8_0 } from "./flash-kernels.js";
+import { gemmaBatchEnd } from "./gemma4-engine.js";
 import { gemmaShape } from "./gemma4-weights.js";
 import { createWeightCache } from "./weight-cache.js";
 
@@ -19,7 +20,7 @@ function matrix(name, type, columns, rows, seed) {
         bytes.subarray(start * stride, (start + count) * stride) };
 }
 
-export async function traceGemmaFfn({ control, fullSize = false, q8 = false, streamed = false,
+export async function traceGemmaFfn({ control, fullSize = false, q8 = false, streamed = false, chunked = false,
     batches = fullSize ? [1, 8] : [1, 8, 32], runs = 6 } = {}) {
     if (!Number.isSafeInteger(runs) || runs < 1 || !batches.length ||
         batches.some((n) => !Number.isSafeInteger(n) || n < 1)) {
@@ -60,9 +61,17 @@ export async function traceGemmaFfn({ control, fullSize = false, q8 = false, str
             // Warm up both paths. Alternate first position on each measured pair.
             for (let run = 0; run <= runs; run++) {
                 for (const [version, kernels] of run % 2 ? versions : [...versions].reverse()) {
+                    const cap = chunked ? kernels.gemmaPrefillRows ?? 32 : batch;
+                    const chunks = [];
+                    for (let first = 0; first < batch;) {
+                        const end = gemmaBatchEnd(first, batch, new Map(), cap);
+                        chunks.push(inputs.slice(first, end));
+                        first = end;
+                    }
                     submits = storageBytes = 0;
                     const before = cache.stats(), start = performance.now();
-                    const out = await kernels.gemmaFfn(...tensors, inputs);
+                    const out = [];
+                    for (const chunk of chunks) out.push(...await kernels.gemmaFfn(...tensors, chunk));
                     const ms = performance.now() - start, after = cache.stats();
                     reference ??= out;
                     if (out.length !== batch || out.some((row, i) => row.length !== columns ||
@@ -72,12 +81,13 @@ export async function traceGemmaFfn({ control, fullSize = false, q8 = false, str
                     if (!run) continue;
                     const gpuBytes = after.gpuHits - before.gpuHits, ramBytes = after.ramHits - before.ramHits;
                     const streamBytes = after.streamBytes - before.streamBytes;
-                    if ((streamed ? ramBytes : gpuBytes) !== weightBytes || after.fileBytes !== before.fileBytes ||
-                        streamBytes !== (streamed ? weightBytes : 0)) {
+                    const expected = weightBytes * chunks.length;
+                    if ((streamed ? ramBytes : gpuBytes) !== expected || after.fileBytes !== before.fileBytes ||
+                        streamBytes !== (streamed ? expected : 0)) {
                         throw new Error("Unexpected weight source for a warm Gemma FFN.");
                     }
                     results.push({ version, run, format: q8 ? "Q8_0" : "Q4_0", columns, hidden,
-                        batch, ms, submits, storageBytes, gpuBytes, ramBytes, streamBytes });
+                        batch, chunks: chunks.map((rows) => rows.length), ms, submits, storageBytes, gpuBytes, ramBytes, streamBytes });
                 }
             }
         }
