@@ -2,9 +2,9 @@
 @group(0) @binding(1) var<storage, read> input: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> output: array<f32>;
 @group(0) @binding(3) var<uniform> shape: vec4<u32>; // columns, packed row stride, GGML type, batch
-@group(0) @binding(4) var<uniform> span: vec4<u32>; // unused, first output row, output width, unused
+@group(0) @binding(4) var<uniform> span: vec4<u32>; // fuse GeGLU, first output row, output width, unused
 
-var<workgroup> partial: array<vec4<f32>, 32>;
+var<workgroup> partial: array<vec4<f32>, 64>;
 var<workgroup> decode_partial: array<f32, 32>;
 const shifts = vec4<u32>(0u, 8u, 16u, 24u);
 
@@ -48,6 +48,33 @@ fn apply4(w: vec4<f32>, at: u32, vectors: u32, n_tokens: u32) -> vec4<f32> {
     return sum;
 }
 
+fn geglu(x: f32, up: f32) -> f32 {
+    let z = 0.7978845608028654 * (x + 0.044715 * x * x * x);
+    return (0.5 * x * (1.0 + tanh(clamp(z, -20.0, 20.0)))) * up;
+}
+
+// The up dispatch follows the gate dispatch. Each output element has a
+// single writer, so it can consume its own gate value in place.
+fn store_projection(index: u32, value: f32) {
+    if (span.x == 0u) {
+        output[index] = value;
+    } else {
+        output[index] = geglu(output[index], value);
+    }
+}
+
+// Fold 32 lanes into eight disjoint sums, then finish in lane zero.
+// Keep the original 16, 8, 4, 2, 1 pairings with two barriers instead of six.
+fn fold8(i: u32) {
+    partial[i] = (partial[i] + partial[i + 16u]) + (partial[i + 8u] + partial[i + 24u]);
+}
+
+fn finish8(base: u32) -> vec4<f32> {
+    let even = (partial[base] + partial[base + 4u]) + (partial[base + 2u] + partial[base + 6u]);
+    let odd = (partial[base + 1u] + partial[base + 5u]) + (partial[base + 3u] + partial[base + 7u]);
+    return even + odd;
+}
+
 @compute @workgroup_size(32)
 fn gemma_packed(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     // Four lanes read adjacent words of each block, reusing them for up to four tokens.
@@ -68,20 +95,58 @@ fn gemma_packed(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
     }
     partial[lane] = sum;
     workgroupBarrier();
-    for (var step = 16u; step > 0u; step >>= 1u) {
-        if (lane < step) { partial[lane] += partial[lane + step]; }
-        workgroupBarrier();
-    }
+    if (lane < 8u) { fold8(lane); }
+    workgroupBarrier();
     if (lane == 0u) {
         let row_index = span.y + group.x;
+        let result = finish8(0u);
         for (var i = 0u; i < n_tokens; i++) {
-            output[(token + i) * span.z + row_index] = partial[0][i];
+            store_projection((token + i) * span.z + row_index, result[i]);
+        }
+    }
+}
+
+// Exact eight-token groups share one packed load and one reduction tree.
+// Keep the four-token entry point for tails and preserve its summation order.
+@compute @workgroup_size(32)
+fn gemma_packed_eight(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let token = group.y * 8u;
+    let vectors = shape.x / 4u;
+    let row = group.x * shape.y;
+    let part = lane % 4u;
+    let q4 = shape.z == 2u;
+    let bytes = select(34u, 18u, q4);
+    var first = vec4<f32>(0.0);
+    var second = vec4<f32>(0.0);
+    for (var b = lane / 4u; b < shape.x / 32u; b += 8u) {
+        let offset = row + b * bytes;
+        let a = token * vectors + b * 8u + part;
+        let c = a + 4u * vectors;
+        let w = packed_pair(offset + 2u + part * 4u, q4);
+        let scale = half_scale(offset);
+        first += scale * (apply4(w.lo, a, vectors, 4u) + apply4(w.hi, a + 4u, vectors, 4u));
+        second += scale * (apply4(w.lo, c, vectors, 4u) + apply4(w.hi, c + 4u, vectors, 4u));
+    }
+    partial[lane] = first;
+    partial[32u + lane] = second;
+    workgroupBarrier();
+    if (lane < 8u) {
+        fold8(lane);
+        fold8(lane + 32u);
+    }
+    workgroupBarrier();
+    if (lane == 0u) {
+        let lo = finish8(0u);
+        let hi = finish8(32u);
+        for (var i = 0u; i < 4u; i++) {
+            let at = (token + i) * span.z + span.y + group.x;
+            store_projection(at, lo[i]);
+            store_projection(at + 4u * span.z, hi[i]);
         }
     }
 }
 
 @group(0) @binding(5) var<storage, read> ffn_up_weights: array<u32>;
-var<workgroup> up_partial: array<vec4<f32>, 32>;
 
 fn ffn_up_word(at: u32) -> u32 {
     let index = at >> 2u;
@@ -115,22 +180,19 @@ fn gemma_prefill_gate_up_q4(@builtin(workgroup_id) group: vec3<u32>, @builtin(lo
         }
     }
     partial[lane] = gate;
-    up_partial[lane] = up;
+    partial[32u + lane] = up;
     workgroupBarrier();
     for (var step = 16u; step > 0u; step >>= 1u) {
         if (lane < step) {
             partial[lane] += partial[lane + step];
-            up_partial[lane] += up_partial[lane + step];
+            partial[32u + lane] += partial[32u + lane + step];
         }
         workgroupBarrier();
     }
     if (lane == 0u) {
         let row_index = span.y + group.x;
         for (var i = 0u; i < n_tokens; i++) {
-            let x = partial[0][i];
-            let z = 0.7978845608028654 * (x + 0.044715 * x * x * x);
-            output[(token + i) * span.z + row_index] =
-                (0.5 * x * (1.0 + tanh(clamp(z, -20.0, 20.0)))) * up_partial[0][i];
+            output[(token + i) * span.z + row_index] = geglu(partial[0][i], partial[32][i]);
         }
     }
 }
@@ -150,11 +212,16 @@ fn gemma_packed_decode(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
     }
     decode_partial[lane] = sum;
     workgroupBarrier();
-    for (var step = 16u; step > 0u; step >>= 1u) {
-        if (lane < step) { decode_partial[lane] += decode_partial[lane + step]; }
-        workgroupBarrier();
+    if (lane < 8u) {
+        decode_partial[lane] = (decode_partial[lane] + decode_partial[lane + 16u])
+            + (decode_partial[lane + 8u] + decode_partial[lane + 24u]);
     }
-    if (lane == 0u) { output[span.y + group.x] = decode_partial[0]; }
+    workgroupBarrier();
+    if (lane == 0u) {
+        let even = (decode_partial[0] + decode_partial[4]) + (decode_partial[2] + decode_partial[6]);
+        let odd = (decode_partial[1] + decode_partial[5]) + (decode_partial[3] + decode_partial[7]);
+        store_projection(span.y + group.x, even + odd);
+    }
 }
 
 const prefill_rows = 16u;

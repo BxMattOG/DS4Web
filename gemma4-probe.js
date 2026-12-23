@@ -38,6 +38,35 @@ function maxError(a, b) {
     return a.reduce((error, row, i) => row.reduce((max, x, j) => Math.max(max, Math.abs(x - b[i][j])), error), 0);
 }
 
+// Force short final tiles and shared staging buffers. Vary both the
+// projection format and the batch width against an independent CPU result.
+async function checkPackedFfn(device, signal) {
+    const cache = createWeightCache(device, { gpuLimit: 0, ramLimit: 256 * 1024 }, { signal, streamWindowBytes: 8192 });
+    const gpu = await createFlashKernels(device, signal, cache, { gemmaTileLimit: 3072 });
+    const random = fixtureRandom();
+    function tensor(name, type, columns, rows) {
+        const stride = flashRowBytes(type, columns);
+        const data = packedWeights({ id: name, type, dims: [columns, rows], stride }, random);
+        return { name, type, columns, rows, readRows: async (start, count) =>
+            data.slice(start * stride, (start + count) * stride) };
+    }
+    const inputs = Array.from({ length: 16 }, (_, r) => Float32Array.from({ length: 96 }, (_, i) => Math.cos(i * 0.3 + r)));
+    let error = 0;
+    for (const [gateType, upType] of [[Q4_0, Q4_0], [Q8_0, Q8_0], [Q4_0, Q8_0]]) {
+        const gate = tensor("ffn_gate", gateType, 96, 160), up = tensor("ffn_up", upType, 96, 160);
+        const down = tensor("ffn_down", gateType, 160, 96);
+        const g = await gemmaScalarProjection(gate, inputs), u = await gemmaScalarProjection(up, inputs);
+        const expected = await gemmaScalarProjection(down, g.map((row, i) => row.map((x, j) => gelu(x, true) * u[i][j])));
+        for (const batch of [1, 8, 9, 16]) {
+            const actual = await gpu.gemmaFfn(gate, up, down, inputs.slice(0, batch));
+            error = Math.max(error, maxError(actual, expected.slice(0, batch)));
+        }
+    }
+    const { streamBytes, ramHits } = cache.stats();
+    if (!(error < 1e-6) || !streamBytes || !ramHits) throw new Error(`Gemma packed FFN failed streaming or scalar comparison: ${error}.`);
+    return `Streamed Q4_0, Q8_0 and mixed FFNs matched scalar results for 1, 8, 9 and 16 rows (max error ${error.toExponential(2)}).`;
+}
+
 export async function runGemmaProbe(device, signal) {
     const fixture = makeGemmaFixture();
     const model = await loadModel(fixture.file, fixture.shape);
@@ -81,6 +110,7 @@ export async function runGemmaProbe(device, signal) {
     const ffnError = maxError(await gpu.gemmaFfn(gate, up, down, inputs), await gemmaScalarProjection(down, intermediate));
     if (!(ffnError < 1e-6)) throw new Error(`Gemma GPU feed-forward differs from the scalar result: ${ffnError}.`);
     reports.push(`GPU feed-forward matched the scalar gated activation (max error ${ffnError.toExponential(2)}).`);
+    reports.push(await checkPackedFfn(device, signal));
     const qkv = ["attn_q", "attn_k", "attn_v"].map((name) => model.layers[0].tensor(name));
     const grouped = await gpu.gemmaQkv(qkv, inputs);
     const qkvError = Math.max(...await Promise.all(qkv.map(async (tensor, i) =>

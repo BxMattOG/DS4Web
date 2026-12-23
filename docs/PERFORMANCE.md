@@ -1,6 +1,6 @@
 # Gemma 4 12B performance review
 
-The review of [5957ee0](https://github.com/BxMattOG/DS4Web/tree/5957ee051190beaf80affe7edfb8e92c390aac03) identified a gap between the automatic GPU weight cache ceiling of 2 GiB and the 6.24 GiB needed for full Q4_0 residency. **Partial GPU decoding now runs automatically** when at least the first layer fits. At 2 GiB, up to 16 of 48 uniform Q4_0 layers can keep their intermediate results and KV on the GPU across decode steps. The remaining layers and output head still account for most of the weight traffic. [Fused text prefill](#1-reuse-kv-across-text-batches) keeps eligible layers’ KV on the GPU between prompt batches and [passes it directly into decoding](#gpu-kv-handoff).
+The review of [5957ee0](https://github.com/BxMattOG/DS4Web/tree/5957ee051190beaf80affe7edfb8e92c390aac03) identified a gap between the automatic GPU weight cache ceiling of 2 GiB and the 6.24 GiB needed for full Q4_0 residency. **Partial GPU decoding now runs automatically** when at least the first layer fits. At 2 GiB, up to 16 of 48 uniform Q4_0 layers can keep their intermediate results and KV on the GPU across decode steps. The remaining layers and output head still account for most of the weight traffic. [Packed projections](#4-packed-feed-forward-projections) now share weights across eight prompt tokens and fuse the feed-forward activation on the portable path. [Fused text prefill](#1-reuse-kv-across-text-batches) keeps eligible layers’ KV on the GPU between prompt batches and [passes it directly into decoding](#gpu-kv-handoff).
 
 | Order | Experiment | Primary metric | Main risk |
 | --- | --- | --- | --- |
@@ -22,20 +22,20 @@ The Node suite and the browser's synthetic diagnostics ran without downloaded mo
 
 | GPU weight cache | Run | Prefill | First output head | Seven subsequent decode steps |
 | --- | --- | ---: | ---: | ---: |
-| Disabled | Cold | 51 / 24 | 1 / 1 | 126 / 63 |
-| Disabled | Warm | 51 / 24 | 1 / 1 | 126 / 63 |
-| 6 KiB, first layer | Cold | 35 / 18 | 1 / 1 | 70 / 42 |
-| 6 KiB, first layer | Warm | 27 / 15 | 1 / 1 | 70 / 42 |
-| 6 KiB | Warm, paged control | 27 / 15 | 1 / 1 | 126 / 63 |
-| 12 KiB, both layers with paged head | Cold | 19 / 10 | 1 / 1 | 14 / 14 |
+| Disabled | Cold | 45 / 24 | 1 / 1 | 112 / 63 |
+| Disabled | Warm | 45 / 24 | 1 / 1 | 112 / 63 |
+| 6 KiB, first layer | Cold | 31 / 18 | 1 / 1 | 63 / 42 |
+| 6 KiB, first layer | Warm | 24 / 15 | 1 / 1 | 63 / 42 |
+| 6 KiB | Warm, paged control | 24 / 15 | 1 / 1 | 112 / 63 |
+| 12 KiB, both layers with paged head | Cold | 17 / 10 | 1 / 1 | 14 / 14 |
 | 12 KiB, both layers with paged head | Warm | 3 / 3 | 1 / 1 | 14 / 14 |
-| 12 KiB | Warm, paged control | 3 / 3 | 1 / 1 | 126 / 63 |
-| 4 MiB | Cold | 19 / 10 | 1 / 1 | 7 / 7 |
+| 12 KiB | Warm, paged control | 3 / 3 | 1 / 1 | 112 / 63 |
+| 4 MiB | Cold | 17 / 10 | 1 / 1 | 7 / 7 |
 | 4 MiB | Warm | 3 / 3 | 1 / 1 | 7 / 7 |
 
 With the **same 6 KiB cache**, one resident layer reduced decode readback mappings from 9 to 6 per step. With **12 KiB**, two resident layers and a paged output head reduced them from 9 to 2. Full residency used one mapping per step on this fixture. Prefill counts stayed the same in each control pair. These counts measure synchronization frequency. Throughput on real hardware remains unmeasured.
 
-A second trace uses the **48-layer attention schedule** with tiny matrices, an eight-token sliding window and an 84,672-byte GPU weight cache. It processes 27 prompt tokens and emits three greedy tokens. With the first 16 layers resident, the two subsequent decode steps used 570 submissions and 260 readbacks. With paged decoding and the same cache, they used 850 submissions and 386 readbacks. That is **130 versus 193 mappings per step** with identical output IDs. Only the layer count and local/global pattern match the 12B architecture.
+A second trace uses the **48-layer attention schedule** with tiny matrices, an eight-token sliding window and an 84,672-byte GPU weight cache. It processes 27 prompt tokens and emits three greedy tokens. With the first 16 layers resident, the two subsequent decode steps used 506 submissions and 260 readbacks. With paged decoding and the same cache, they used 754 submissions and 386 readbacks. That is **130 versus 193 mappings per step** with identical output IDs. Only the layer count and local/global pattern match the 12B architecture.
 
 To reproduce, start the app, open its browser developer console on the idle local page and run the following. The trace creates a separate device, counts calls on that device and destroys it afterward. It never uses the selected files.
 
@@ -140,7 +140,7 @@ The [projection loop](../flash-kernels.js) still uses cached weights first. Whil
 
 #### Measured feed-forward traffic
 
-The [streaming trace](../gemma4-stream-trace.js) runs one synthetic Q4_0 Gemma 4 12B feed-forward block with the production dimensions (3,840 embedding, 15,360 hidden) and 4 MiB tiles. Each configuration runs eight input rows from a memory-backed File, then one row from RAM. The GPU weight cache is disabled. The control uses the previous per-tile uploads. The three matrices total **99,532,800 bytes per call** in every case. The outputs matched element for element.
+These results predate [packed activation fusion](#4-packed-feed-forward-projections), which removes one submission per portable block. The [streaming trace](../gemma4-stream-trace.js) runs one synthetic Q4_0 Gemma 4 12B feed-forward block with the production dimensions (3,840 embedding, 15,360 hidden) and 4 MiB tiles. Each configuration runs eight input rows from a memory-backed File, then one row from RAM. The GPU weight cache is disabled. The control uses the previous per-tile uploads. The three matrices total **99,532,800 bytes per call** in every case. The outputs matched element for element.
 
 | Window per buffer | File reads on the first call | Submissions per call | Temporary weight buffers allocated per call | Total bytes allocated for those buffers |
 | --- | ---: | ---: | ---: | ---: |
@@ -204,11 +204,83 @@ console.table(runs.map(({ gpuLimit, run, prefill }) => ({
 })))
 ```
 
-### 4. Further prefill work
+### 4. Packed feed-forward projections
+
+Gate, up and down matrices account for **71.3% of uniform projection weight bytes**. The [portable Q4_0 and Q8_0 kernels](../gemma4-packed.wgsl) reuse each unpacked weight across eight tokens when the batch is divisible by eight. Single-token projections use a scalar accumulator. Other batch sizes use groups of up to four so the last group can be short. The 32 lanes reduce their sums in two stages with two workgroup barriers, down from six, preserving the original addition order. These projection changes also apply to attention matrices and the output head.
+
+The gate projection runs first. The up projection reads the matching gate element and writes `GELU(gate) × up` back into that element. Each output has one writer. This works even when the two matrices use different packed formats or stream through different tile boundaries. It saves one activation dispatch and **60 KiB of scratch per input token** at width 15,360, or **1.875 MiB** at 32 rows. Standalone blocks also save one queue submission. Layers already grouped into one compute pass keep their submission count.
+
+The [scheduler](../flash-kernels.js) keeps the existing 16 × 16 tiled prefill and Intel Xe-LPG paired Q4_0 paths on eligible adapters. Tiled prefill, unpacked up projections and [subgroup decode](../gemma4-resident.js) retain a separate activation. The measurements below cover the portable path.
+
+#### Feed-forward timings
+
+The [benchmark](../gemma4-ffn-trace.js) compared [2d6eebd](https://github.com/BxMattOG/DS4Web/tree/2d6eebd) with this change in Chromium 156 on Linux using **SwiftShader**, a software WebGPU adapter. Both revisions shared a device and deterministic synthetic weights. Each batch had one untimed warm-up per revision, followed by alternating pairs of runs. Each time covers a complete standalone gate, up, activation and down block, including allocations, submission and final readback. Every output element matched across revisions. In the [Gemma self-test](../gemma4-probe.js), streamed Q4_0, Q8_0 and mixed blocks with 1, 8, 9 and 16 rows differed from the scalar reference by at most 6.98e-10.
+
+**Full 12B matrix dimensions** use 3,840 input and output columns and 15,360 hidden units. Times are medians of four warm calls per revision. A cached Q4_0 block reads 99,532,800 logical weight bytes per call and Q8_0 reads 188,006,400. For the RAM stream, each call stages all 99,532,800 bytes again with GPU weight caching disabled. The optimization leaves these byte counts unchanged. Compare revisions within each row, as different rows used separate browser sessions.
+
+| Format | Weights | Tokens | Before → after, ms | Time saved | Submissions |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Q4_0 | GPU cache | 1 | 6,414.80 → 3,017.65 | 53.0% | 4 → 3 |
+| Q4_0 | GPU cache | 8 | 12,863.15 → 8,384.65 | 34.8% | 4 → 3 |
+| Q8_0 | GPU cache | 1 | 5,917.90 → 2,959.20 | 50.0% | 4 → 3 |
+| Q8_0 | GPU cache | 8 | 10,755.25 → 8,273.65 | 23.1% | 4 → 3 |
+| Q4_0 | RAM stream | 1 | 5,841.50 → 2,931.90 | 49.8% | 7 → 6 |
+| Q4_0 | RAM stream | 8 | 11,576.85 → 8,828.65 | 23.7% | 7 → 6 |
+
+The Q4_0 eight-token calls with cached weights ranged from 11.41 to 14.89 seconds before and 7.42 to 8.62 seconds after. Q8_0 showed more overlap at eight tokens, with ranges of 10.22–12.20 and 7.58–11.57 seconds respectively. All four single-token calls for each new kernel were faster than the fastest corresponding control.
+
+**Reduced hidden width** uses 512 hidden units with the same 3,840 input and output columns. Medians cover six warm calls per revision with GPU-cached weights. This smaller case includes the default 32-token prefill batch.
+
+| Format | Tokens | Before → after, ms | Time saved |
+| --- | ---: | ---: | ---: |
+| Q4_0 | 1 | 345.75 → 155.15 | 55.1% |
+| Q4_0 | 8 | 663.15 → 476.25 | 28.2% |
+| Q4_0 | 32 | 2,612.90 → 1,838.15 | 29.7% |
+| Q8_0 | 1 | 319.30 → 164.50 | 48.5% |
+| Q8_0 | 8 | 688.05 → 482.50 | 29.9% |
+| Q8_0 | 32 | 2,580.40 → 1,989.25 | 22.9% |
+
+**Generation check.** The two-layer fixture uses the [same workload as the operation trace](#webgpu-operation-counts). Each revision ran one warm-up and ten measured replies per budget in alternating order. Each reply recomputed the 73-token prompt and emitted eight greedy tokens. Decode spans the first through last ID, including resident setup. Token IDs, the last prompt hidden row and live KV bytes matched in every pair. Times are medians in milliseconds.
+
+| GPU weight cache | Prefill, before → after | Seven decode steps, before → after |
+| --- | ---: | ---: |
+| Disabled | 751.30 → 604.15 | 581.05 → 438.20 |
+| 6 KiB, first layer | 830.60 → 852.40 | 470.55 → 367.55 |
+| 4 MiB, both layers and head | 920.80 → 856.20 | 262.35 → 238.95 |
+| 6 KiB, independent repeat | 763.85 → 670.10 | 400.00 → 329.95 |
+
+With one layer resident, prefill took 2.6% longer in the first comparison and 12.3% less time in a fresh browser session. The direction varied, so a prefill speedup for partial residency remains uncertain. Decode took 21.9% and 17.5% less time respectively. Across the 20 warm pairs, the new code was faster on 14 prefills and 16 decodes.
+
+These software timings cannot predict 12B tokens per second on a physical GPU. Test register pressure, occupancy and memory bandwidth on the target adapter, including short tails. Use [Diagnostics](#measure-on-your-device) for model throughput.
+
+#### Reproduce the comparison
+
+To repeat the standalone feed-forward measurements, serve two clean snapshots on the same origin. From the repository root with this change checked out, run the following in a POSIX shell.
+
+```sh
+bench=$(mktemp -d)
+mkdir "$bench/baseline" "$bench/candidate"
+git archive 2d6eebd | tar -xf - -C "$bench/baseline"
+git archive HEAD | tar -xf - -C "$bench/candidate"
+python3 -m http.server 8800 --bind 127.0.0.1 --directory "$bench"
+```
+
+Open [the candidate](http://127.0.0.1:8800/candidate/) and run these calls in the developer console with the page idle. The full-size cases can take several minutes on a software adapter. For a single revision, use the regular app page and omit `control`. No model files are needed.
+
+```js
+const { createFlashKernels: control } = await import("../baseline/flash-kernels.js")
+const { traceGemmaFfn } = await import("./gemma4-ffn-trace.js")
+for (const q8 of [false, true]) {
+    console.table(await traceGemmaFfn({ control, q8, fullSize: true, runs: 4 }))
+    console.table(await traceGemmaFfn({ control, q8 }))
+}
+console.table(await traceGemmaFfn({ control, fullSize: true, streamed: true, runs: 4 }))
+```
+
+### 5. Further prefill work
 
 - For **embeddings**, `evaluate` awaits `decoder.begin` for each ID in order. [`bindWeights.vector`](../weight-layout.js) caches small F32 tables, so ordinary embedding rows still use individual file slices. Deduplicate IDs per batch and use bounded parallel reads or gather from a resident tied head. Preserve original row order, scaling and media overrides.
 - Measure whether caching complete **projection plans** saves additional work beyond the shared scales and projection tables. Invalidate bindings when a pooled buffer or weight changes.
-- **Feed-forward matrices** account for 71.3% of uniform projection bytes. [`gemma_packed`](../gemma4-packed.wgsl) reuses weights across four tokens. The 16 × 16 tiled kernel uses 16 KiB of shared memory and no subgroup operations itself. Its current selection is tied to subgroup availability. Benchmark that kernel independently on eligible devices, retaining the portable path when it wins. Compare 8/16/32/64/96 rows and tails of 1–7 rows. The existing fused Q4 gate/up variant is restricted to Intel Xe-LPG on the non-tiled path.
 - For **attention**, [`attend_prefill`](../gemma4-attention.wgsl) scores four keys in parallel per query/head and reduces each dot product through workgroup barriers. Prototype sharing a KV tile across queries or grouped query heads. For eligible adapters compare subgroup reductions. Preserve Gemma's score convention, ordered masking, global K/V sharing and FP32 accumulation. Check error and greedy IDs at page and window boundaries.
 
 ## Autoregressive decode
@@ -233,10 +305,10 @@ The [trace](../gemma4-trace.js) compares a warm run with a control that discards
 
 | Resident layers and output head | GPU weight cache | Prompt KV uploaded from host, control → handoff | All decode `writeBuffer` bytes, control → handoff | Decode submits / maps |
 | --- | ---: | ---: | ---: | ---: |
-| 1 of 2, paged head | 6 KiB | 1,024 → 0 | 86,984 → 85,960 | 70 / 42 |
+| 1 of 2, paged head | 6 KiB | 1,024 → 0 | 86,984 → 85,960 | 63 / 42 |
 | 2 of 2, paged head | 12 KiB | 10,368 → 0 | 13,952 → 3,584 | 14 / 14 |
 | 2 of 2, resident head | 4 MiB | 10,368 → 0 | 11,264 → 896 | 7 / 7 |
-| 16 of 48, paged head | 84,672 B | 33,024 → 0 | 331,584 → 298,560 | 570 / 260 |
+| 16 of 48, paged head | 84,672 B | 33,024 → 0 | 331,584 → 298,560 | 506 / 260 |
 
 The reduction in `queue.writeBuffer` payloads matches the reported KV reuse exactly. These counts exclude mapped weight staging. They measure requested uploads, and hardware timing remains unverified. To reproduce, run the following from the idle app’s developer console.
 

@@ -135,7 +135,7 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
             const [packed, gelu, norm, residual, writeQkv, attend, attendPage, mergePages, ringTiles, pageTiles,
                 mergeTiles, embed, greedyPick] = await Promise.all([
                 subgroup ? compile("subgroup", "gemma_subgroup") : pipelines.packedDecode(),
-                pipelines.gelu(),
+                subgroup ? pipelines.gelu() : null,
                 compile("resident", "gemma_norm"), compile("resident", "gemma_residual"),
                 compile("resident", "gemma_write_qkv"), compile("attention", "gemma_attend_resident"),
                 paged && !tiled ? compile("attention", "gemma_attend") : null,
@@ -162,7 +162,8 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
             const query = allocate((qLength + 2) * 4, storage), mix = allocate(qLength * 4, storage);
             const scratchBytes = tiled ? tileScratchBytes : paged ? Math.ceil(capacity / pageRows) * partialBytes : 0;
             const partials = scratchBytes ? allocate(scratchBytes, storage) : null;
-            const gate = allocate(hidden * 4, storage), up = allocate(hidden * 4, storage);
+            // The portable up projection applies GeGLU in the gate buffer.
+            const gate = allocate(hidden * 4, storage), up = subgroup ? allocate(hidden * 4, storage) : gate;
             const output = full ? allocate(outputBytes, storage | copy) : x;
             const readback = allocate(outputBytes + historyBytes, GPUBufferUsage.MAP_READ | io);
             const candidates = greedyPick ? allocate(candidateBytes, storage | copy) : null;
@@ -173,16 +174,16 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
             }
             const positionBuffer = allocate(16, uniform | io);
             const normalizedParams = fixed.uniform(Float32Array.of(epsilon, 1, 0, 0));
-            const activate = work(gelu, { 0: up, 2: gate }, Math.ceil(hidden / 128));
+            const activate = subgroup ? work(gelu, { 0: up, 2: gate }, Math.ceil(hidden / 128)) : null;
             const alignment = Math.max(16, device.limits.minUniformBufferOffsetAlignment), layout = packed.getBindGroupLayout(0);
             let planIndex = 0;
-            function project(from, to) {
+            function project(from, to, gated = false) {
                 const index = planIndex++, { tensor, rows, tile, stride } = plans[index];
                 const tiles = Math.ceil(rows / tile);
-                const params = fixed.table(`decode:${tensor.type}:${tensor.columns}:${stride}:${rows}:${tile}`, () => {
+                const params = fixed.table(`decode:${tensor.type}:${tensor.columns}:${stride}:${rows}:${tile}:${+gated}`, () => {
                     const data = new Uint32Array((tiles + 1) * alignment / 4);
                     data.set([tensor.columns, stride, tensor.type, 1]);
-                    for (let i = 0; i < tiles; i++) data.set([0, i * tile, rows, 0], (i + 1) * alignment / 4);
+                    for (let i = 0; i < tiles; i++) data.set([+gated, i * tile, rows, 0], (i + 1) * alignment / 4);
                     return data;
                 });
                 let groups;
@@ -226,7 +227,8 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                     project(mix, projected),
                     normalize(residual, projected, x, postAttn),
                     normalize(norm, x, normalized, ffnScale),
-                    project(normalized, gate), project(normalized, up), activate, project(gate, projected),
+                    project(normalized, gate), project(normalized, up, !subgroup), ...(activate ? [activate] : []),
+                    project(gate, projected),
                     normalize(residual, projected, x, postFfn, layerParams),
                 ];
                 const pages = [], readOffset = offset;
