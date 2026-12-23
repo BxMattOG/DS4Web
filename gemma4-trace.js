@@ -6,8 +6,11 @@ import { generateGemma } from "./gemma4-engine.js";
 import { makeGemmaFixture } from "./gemma4-fixture.js";
 import { createWeightCache } from "./weight-cache.js";
 
-export async function traceGemma({ fullDepth = false, comparePrefill = false, compareHandoff = false } = {}) {
-    if (compareHandoff && comparePrefill) throw new Error("Choose one Gemma trace comparison at a time.");
+export async function traceGemma({ fullDepth = false, comparePrefill = false, compareHandoff = false, measureRope = false } = {}) {
+    if ([comparePrefill, compareHandoff, measureRope].filter(Boolean).length > 1) {
+        throw new Error("Choose one Gemma trace comparison at a time.");
+    }
+    if (measureRope) fullDepth = true;
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw new Error("A WebGPU adapter is required.");
     const { file, shape } = makeGemmaFixture({ fullDepth });
@@ -22,12 +25,32 @@ export async function traceGemma({ fullDepth = false, comparePrefill = false, co
             if (phase) phase.submits++;
             submit(commands);
         };
-        if (comparePrefill || compareHandoff) {
+        // The prefill QKV shader reads rotation pairs at binding 8 and
+        // positions at 12. Count an upload once even across multiple groups.
+        const writes = new WeakMap();
+        if (measureRope) {
+            const bind = device.createBindGroup.bind(device);
+            device.createBindGroup = (options) => {
+                if (phase?.rope && options.entries.some(({ binding }) => binding === 12)) {
+                    const buffer = options.entries.find(({ binding }) => binding === 8).resource.buffer;
+                    phase.rope.layers++;
+                    if (writes.has(buffer)) {
+                        phase.rope.writes++;
+                        phase.rope.writeBytes += writes.get(buffer);
+                        writes.delete(buffer);
+                    }
+                }
+                return bind(options);
+            };
+        }
+        if (comparePrefill || compareHandoff || measureRope) {
             const write = device.queue.writeBuffer.bind(device.queue);
             device.queue.writeBuffer = (buffer, offset, data, start = 0, size) => {
                 if (phase?.writeBytes !== undefined) {
                     const unit = data.BYTES_PER_ELEMENT ?? 1;
-                    phase.writeBytes += size === undefined ? data.byteLength - start * unit : size * unit;
+                    const bytes = size === undefined ? data.byteLength - start * unit : size * unit;
+                    phase.writeBytes += bytes;
+                    if (phase.rope) writes.set(buffer, bytes);
                 }
                 write(buffer, offset, data, start, size);
             };
@@ -52,7 +75,11 @@ export async function traceGemma({ fullDepth = false, comparePrefill = false, co
         // The first 16 layers of the 48-layer schedule span two GPU submissions.
         const cases = fullDepth ? [[14 * 5184 + 2 * 6048, 16]]
             : [[0, 0], [6 * 1024, 1], [12 * 1024, 2], [4 * 1024 ** 2, "full"]];
-        const content = fullDepth && !comparePrefill && !compareHandoff ? "hello" : "hello ".repeat(24);
+        if (measureRope) {
+            cases.unshift([0, 0]);
+            cases.push([4 * 1024 ** 2, "full"]);
+        }
+        const content = fullDepth && !comparePrefill && !compareHandoff && !measureRope ? "hello" : "hello ".repeat(24);
         for (const [gpuLimit, prefix] of cases) {
             const cache = createWeightCache(device, { gpuLimit, ramLimit: 4 * 1024 ** 2 }, { signal });
             const kernels = await createFlashKernels(device, signal, cache);
@@ -60,7 +87,7 @@ export async function traceGemma({ fullDepth = false, comparePrefill = false, co
             const runs = ["cold", "warm"];
             if (prefix && compareHandoff) runs.push("handoff control");
             else if (prefix && comparePrefill) runs.push("prefill control");
-            else if (prefix && prefix !== "full") runs.push("paged control");
+            else if (!measureRope && prefix && prefix !== "full") runs.push("paged control");
             for (const run of runs) {
                 // Preserve the warm weight cache. Change one optimization per control.
                 const active = { ...kernels };
@@ -75,7 +102,8 @@ export async function traceGemma({ fullDepth = false, comparePrefill = false, co
                 const ids = [], counts = {};
                 function begin(name) {
                     phase = counts[name] = { submits: 0, maps: 0 };
-                    if (compareHandoff || (comparePrefill && name === "prefill")) phase.writeBytes = 0;
+                    if (compareHandoff || ((comparePrefill || measureRope) && name === "prefill")) phase.writeBytes = 0;
+                    if (measureRope && name === "prefill") phase.rope = { layers: 0, writes: 0, writeBytes: 0 };
                 }
                 const result = await generateGemma(active, model, {
                     signal, messages: [{ role: "user", content }], maxTokens: fullDepth ? 3 : 8,
@@ -112,6 +140,7 @@ export async function traceGemma({ fullDepth = false, comparePrefill = false, co
                         throw new Error(`Unexpected Gemma KV handoff traffic at ${gpuLimit} bytes.`);
                     }
                 }
+                if (measureRope) counts.ids = ids;
                 results.push({ gpuLimit, run, ...result, ...counts });
             }
         }

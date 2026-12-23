@@ -103,7 +103,7 @@ The same warm weights and prompt were used twice, once with retention disabled a
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 2 layers, 1 cached | 6 KiB | 1,792 B | 0 B | 59,416 → 57,624 | 4,992 B |
 | 2 layers, 2 cached | 12 KiB | 14,080 B | 0 B | 30,624 → 16,544 | 15,360 B |
-| 48 layers, 16 cached | 84,672 B | 49,664 B | 0 B | 1,103,136 → 1,053,472 | 89,344 B |
+| 48 layers, 16 cached | 84,672 B | 49,664 B | 0 B | 1,068,096 → 1,018,432 | 89,344 B |
 
 The prior KV columns cover fused layers only. The trace independently counts bytes passed to `queue.writeBuffer` during prefill. The difference equals the reported reuse. Weight staging via mapped buffers, compute time and physical memory traffic are outside that measurement. Cold layers can still need a one-time upload. On the first 48-layer run, fused prefill uploaded 20,736 bytes and reused 28,928 bytes.
 
@@ -171,10 +171,43 @@ console.table(await traceGemmaStreaming())
 
 The cache still protects dense tiles from scan eviction. Compare protecting complete sequential layer groups with the existing first-come tile policy. Account for the vocabulary head separately. For partial budgets, consider storing the nonresident tail in RAM first while preserving a way to reload GPU tiles after eviction.
 
-### 3. Reuse work within the batch
+### 3. Share rotary position tables
+
+Gemma 4 12B uses two rotary position embedding (RoPE) schedules. Each group of six layers has five sliding layers with 256-wide heads and one global layer with 512-wide heads. The global layers also use proportional frequency factors from the model. The same schedule at the same absolute positions produces the same sine and cosine pairs, regardless of which layer consumes them.
+
+[The decoder](../gemma4-layer.js) now builds [one table per schedule](../gemma4-rope.js) for the batch. The CPU uses double-precision pairs for both queries and keys, preserving its original rounding. Fused layers share a float32 upload per schedule across WebGPU submissions. Partial residency can use both representations in one batch. The host path also benefits during paged decode and on short prompt tails. The fully resident decoder already shares rotations within a step.
+
+- Tables belong to one decoder and one sequence of absolute positions. A different sequence or a commit invalidates the CPU lookup. The next fused batch returns the previous GPU buffers to scratch. Ending prefill, cancelling or failing a fused pass frees the retained buffers. An allocation retry can upload temporary copies.
+- At the real 12B widths, a 96-row text batch needs **576 KiB** for the two double-precision tables and **288 KiB** for the corresponding GPU buffers. A 32-row batch uses one third as much. These figures exclude temporary upload arrays, idle scratch and KV.
+
+#### Measured prefill work
+
+The comparison with [89be816](https://github.com/BxMattOG/DS4Web/tree/89be816) used the reduced-width 48-layer fixture on Chromium 156 with SwiftShader. Each cache budget ran cold and warm, recomputing a 73-token prompt in batches of 32, 32 and 9 before generating three greedy tokens. In every matched run, token IDs, the last prompt hidden row and live KV bytes agreed. Prefill submissions and readbacks stayed the same.
+
+| Warm GPU weight cache | Sine/cosine pairs | RoPE writes | RoPE bytes written | All prefill `writeBuffer` bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Disabled | 32,704 → 876 | 0 → 0 | 0 → 0 | 1,439,744 → 1,439,744 |
+| 84,672 B, 16 layers | 27,448 → 876 | 48 → 6 | 42,048 → 7,008 | 1,053,472 → 1,018,432 |
+| 4 MiB, all layers and head | 16,352 → 876 | 144 → 6 | 130,816 → 7,008 | 247,552 → 123,744 |
+
+The fixture has 8-wide sliding and 16-wide global heads, so the two schedules need `73 × (8 + 16) / 2 = 876` pairs. Previously every fused layer computed one set of pairs and each paged layer computed two. The six warm uploads cover both schedules in all three batches. Counts exclude initial output scoring and decode.
+
+**12B transfer estimate.** At full fusion the old phase uploads totaled `(40 × 256 + 8 × 512) × 4 = 57,344` bytes per prompt token. Sharing reduces that to `(256 + 512) × 4 = 3,072` bytes. Across 4,096 fully fused prompt tokens that saves **212 MiB** of requested uploads. With just the first 16 layers fused, the estimate is **60 MiB**. Fewer fused batches, evictions and retries change these savings. Real hardware latency and throughput remain unmeasured.
+
+To reproduce the upload counts, run the following in the idle app’s developer console. For the control, copy only [gemma4-trace.js](../gemma4-trace.js) into a checkout of `89be816` and repeat in a fresh page. The trace counts writes to the QKV shader’s rotation binding once per upload. The [Node tests](../gemma4-rope.test.mjs) check trigonometric call counts on the host path and exact values at both 12B widths.
+
+```js
+const { traceGemma } = await import("./gemma4-trace.js")
+const runs = await traceGemma({ measureRope: true })
+console.table(runs.map(({ gpuLimit, run, prefill }) => ({
+    gpuLimit, run, ...prefill.rope, prefillBytes: prefill.writeBytes
+})))
+```
+
+### 4. Further prefill work
 
 - For **embeddings**, `evaluate` awaits `decoder.begin` for each ID in order. [`bindWeights.vector`](../weight-layout.js) caches small F32 tables, so ordinary embedding rows still use individual file slices. Deduplicate IDs per batch and use bounded parallel reads or gather from a resident tied head. Preserve original row order, scaling and media overrides.
-- The fused encoder rebuilds **position tables** of sines and cosines for every layer, despite only two frequency schedules. Compute one table per schedule and batch. Measure whether caching complete projection plans saves additional work beyond the shared scales and projection tables. Invalidate bindings when a pooled buffer or weight changes.
+- Measure whether caching complete **projection plans** saves additional work beyond the shared scales and projection tables. Invalidate bindings when a pooled buffer or weight changes.
 - **Feed-forward matrices** account for 71.3% of uniform projection bytes. [`gemma_packed`](../gemma4-packed.wgsl) reuses weights across four tokens. The 16 × 16 tiled kernel uses 16 KiB of shared memory and no subgroup operations itself. Its current selection is tied to subgroup availability. Benchmark that kernel independently on eligible devices, retaining the portable path when it wins. Compare 8/16/32/64/96 rows and tails of 1–7 rows. The existing fused Q4 gate/up variant is restricted to Intel Xe-LPG on the non-tiled path.
 - For **attention**, [`attend_prefill`](../gemma4-attention.wgsl) scores four keys in parallel per query/head and reduces each dot product through workgroup barriers. Prototype sharing a KV tile across queries or grouped query heads. For eligible adapters compare subgroup reductions. Preserve Gemma's score convention, ordered masking, global K/V sharing and FP32 accumulation. Check error and greedy IDs at page and window boundaries.
 
@@ -227,7 +260,7 @@ The first generated token comes from the prompt’s final hidden row. The next o
 
 #### Warm setup measurements
 
-The [setup trace](../gemma4-setup-trace.js) ran on [ea56469](https://github.com/BxMattOG/DS4Web/tree/ea56469) and this revision in Chromium 156 on Linux with SwiftShader and portable kernels. Each GPU budget started with a fresh device. One cold generation preceded two warm generations. Every generation recomputed the prompt without prefix reuse and emitted three greedy tokens. The two-layer fixture used 73 prompt tokens and the 48-layer fixture used 27. Both have reduced matrix widths. All 24 runs matched the token IDs for their fixture. Bind group and queue submission counts matched across revisions.
+The [setup trace](../gemma4-setup-trace.js) ran on [ea56469](https://github.com/BxMattOG/DS4Web/tree/ea56469) and [1397470](https://github.com/BxMattOG/DS4Web/tree/1397470) in Chromium 156 on Linux with SwiftShader and portable kernels. Each GPU budget started with a fresh device. One cold generation preceded two warm generations. Every generation recomputed the prompt without prefix reuse and emitted three greedy tokens. The two-layer fixture used 73 prompt tokens and the 48-layer fixture used 27. Both have reduced matrix widths. All 24 runs matched the token IDs for their fixture. Bind group and queue submission counts matched across revisions.
 
 | Resident layers | GPU weight budget | Pipeline requests | Buffer allocations | Setup writes | Setup bytes written |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -247,7 +280,7 @@ Counts cover one warm initialization with compatible GPU KV handed off from pref
 
 These wall times average just two warm replies per case on a **software adapter**. They illustrate the cost of repeating setup in this environment. Real 12B latency and steady-state throughput still need measurement on physical GPUs. The gap includes the first decode step, which still processes uncached layers and the head in partial mode.
 
-To reproduce, start the app and run the following in the idle page’s developer console. For the baseline, copy only `gemma4-setup-trace.js` into a clean checkout of `ea56469` and repeat in a fresh page.
+To reproduce, start the app and run the following in the idle page’s developer console. Use `1397470` for the setup change in isolation. For the baseline, copy only `gemma4-setup-trace.js` into a clean checkout of `ea56469` and repeat in a fresh page.
 
 ```js
 const { traceGemmaSetup } = await import("./gemma4-setup-trace.js")
