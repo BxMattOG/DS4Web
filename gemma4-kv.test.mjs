@@ -100,7 +100,8 @@ for (const half of [false, true]) {
         const messages = [{ role: "user", content: "hello ".repeat(70) }];
         const options = { messages, maxTokens: 1, checkpoint, gemmaHalfKv: half, onCheckpoint: (s) => reports.push(s) };
         const first = {}, next = {};
-        await generateGemma(kernels, model, { ...options, promptCache: first });
+        // Save inside a wide batch, then restore and verify with the 32-row path.
+        await generateGemma({ ...kernels, gemmaPrefillRows: 96 }, model, { ...options, promptCache: first });
         assert.ok(first.prefix.ids.length > n);
         assert.match(reports[0], /first 133 of/);
         assert.equal(store.file.size, limit);

@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadModel } from "./flash-weights.js";
 import { createGemmaHistory } from "./gemma4-attention.js";
-import { generateGemma } from "./gemma4-engine.js";
+import { gemmaBatchEnd, generateGemma } from "./gemma4-engine.js";
 import { makeGemmaFixture } from "./gemma4-fixture.js";
 import { gemmaResidentKvPlan } from "./gemma4-resident.js";
 import { gemmaShape } from "./gemma4-weights.js";
 import { bindGemmaPrefillKv, createGemmaPrefillKv } from "./gemma4-prefill.js";
+import { WebGpuMemoryError } from "./gpu-dispatch.js";
 
 globalThis.GPUBufferUsage ??= { STORAGE: 1, COPY_SRC: 2, COPY_DST: 4 };
 
@@ -165,6 +166,80 @@ test("global KV is released as soon as the next batch would exceed the binding l
     bindGemmaPrefillKv(device, geometry(history, 32), make, retained).commit();
     assert.equal(retained.bytes, 0);
     assert.ok(buffers[0].destroyed);
+});
+
+test("wide text chunks minimize passes and leave at least eight rows for fusion", () => {
+    const text = new Map();
+    for (const start of [0, 133]) {
+        for (let rows = 1; rows <= 4096; rows++) {
+            const total = start + rows;
+            let position = start, count = 0;
+            while (position < total) {
+                const end = gemmaBatchEnd(position, total, text, 96);
+                assert.ok(end > position && end <= total && end - position <= 96);
+                if (rows >= 8) assert.ok(end - position >= 8);
+                if (end < total) assert.equal((end - position) % 8, 0);
+                count++;
+                position = end;
+            }
+            assert.equal(count, Math.ceil(rows / 96));
+        }
+    }
+    assert.equal(gemmaBatchEnd(0, 97, text, 96), 88);
+    assert.equal(gemmaBatchEnd(0, 33, text, 32), 32);
+    const media = new Map([[94, 99]]);
+    assert.equal(gemmaBatchEnd(0, 100, media, 96), 94);
+    assert.equal(gemmaBatchEnd(94, 100, media, 96), 99);
+});
+
+test("discarding wide prefill writes keeps protected sliding pages available for prompt rewind", () => {
+    const history = createGemmaHistory(1, 1, 8);
+    history.protectRewind(135, 192);
+    append(history, 192);
+    for (let i = 192; i < 288; i++) history.append(i, [0], [0]);
+    history.discardUncommitted(192);
+    assert.equal(history.end, 192);
+    assert.throws(() => history.discardUncommitted(135));
+    append(history, 32);
+    history.rewind(135);
+    assert.deepEqual([...history.range(127, 128)][0][1], Float32Array.of(128, -128));
+});
+
+test("a failed wide batch rolls back just the in-flight KV and retries once at 32 rows", async () => {
+    const { file, shape } = makeGemmaFixture(), model = await loadModel(file, shape);
+    for (const mode of ["retry", "exhausted", "validation", "cancel"]) {
+        const control = new AbortController(), events = [], promptCache = {};
+        const run = generateGemma({
+            gemmaPrefillRows: 96,
+            beginGemmaPrefill(total, rows) { events.push([total, rows]); },
+            releaseGemmaPrefillScratch() { events.push("release"); },
+            gemmaMatvec: (tensor, inputs) => inputs.map(() => new Float32Array(tensor.rows)),
+            gemmaAttention(queries, history) {
+                // Fail after just one layer on retry, and after both layers in the error cases.
+                if (Boolean(history.window) === (mode === "retry") && history.end > 96 &&
+                    (queries.length > 32 || mode === "exhausted")) {
+                    if (mode === "validation") throw new Error("validation");
+                    if (mode === "cancel") control.abort();
+                    throw new WebGpuMemoryError("allocation");
+                }
+                return queries;
+            },
+        }, model, {
+            signal: control.signal, promptCache, messages: [{ role: "user", content: "x".repeat(139) }], maxTokens: 1,
+            onProgress({ stage, layer, current }) { if (stage === "prefill" && !layer) events.push(current); },
+        });
+        if (mode === "retry") {
+            await run;
+            assert.deepEqual(promptCache.prefix.decoder.histories.map((h) => h.end), [165, 165]);
+            assert.deepEqual(events, [[165, 96], 96, 165, "release", [165, 32], 128, 160, 165, "release"]);
+        } else if (mode === "exhausted") {
+            await assert.rejects(run, WebGpuMemoryError);
+            assert.deepEqual(events, [[165, 96], 96, 165, "release", [165, 32], 128, "release"]);
+        } else {
+            await assert.rejects(run, mode === "cancel" ? { name: "AbortError" } : /validation/);
+            assert.deepEqual(events, [[165, 96], 96, 165, "release"]);
+        }
+    }
 });
 
 test("generation releases prefill buffers before scoring and on cancellation", async () => {

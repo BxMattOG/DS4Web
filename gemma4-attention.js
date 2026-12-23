@@ -60,6 +60,12 @@ export function createGemmaHistory(width, heads, window, half = false) {
             if (position > end || position < end - 1) throw new Error("Invalid Gemma KV commit.");
             truncate(position);
         },
+        // An interrupted batch may have appended a different number of rows
+        // in each layer. Keep the protected prompt pages for the next turn.
+        discardUncommitted(position) {
+            if (!canRewind(position, false)) throw new Error("Cannot discard committed Gemma history.");
+            truncate(position);
+        },
         canRewind,
         rewindReserveBytes(position, promptEnd, maxEnd) {
             if (!window) return 0;
