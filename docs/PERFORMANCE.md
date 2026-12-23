@@ -140,7 +140,7 @@ All 21 FP16 pairs including warm-ups preserved greedy IDs. Maximum absolute diff
 | 6 KiB, one resident layer | 661.55 → 667.75 | 329.95 → 372.35 |
 | 4 MiB, fully resident | 803.20 → 779.65 | 207.65 → 209.55 |
 
-**Possible FP32 regression with one resident layer.** The first six warm pairs showed 12.9% longer decode time. Another 14 pairs in a fresh session showed 369.30 → 423.90 ms. In a third session we reversed which version initialized and ran first. Across those 20 pairs decode took 350.50 → 347.85 ms. Each session alternated execution order after one warm-up pair.
+**Initial FP32 results with one resident layer.** See the [follow-up investigation](#investigating-fp32-partial-residency) for repeat runs and uncertainty estimates. The first six warm pairs showed 12.9% longer decode time. Another 14 pairs in a fresh session showed 369.30 → 423.90 ms. In a third session we reversed which version initialized and ran first. Across those 20 pairs decode took 350.50 → 347.85 ms. Each session alternated execution order after one warm-up pair.
 
 Across all 40 warm pairs, median prefill rose from 732.95 to 804.45 ms (+9.8%) and decode from 357.30 to 377.05 ms (+5.5%). The median percentage changes within individual pairs were +3.4% and +2.6%, respectively. All FP32 token IDs, hidden rows and KV bytes matched. For comparison, running the base version on both sides for 14 warm pairs with separate weight caches gave a 0.8% difference in prefill medians and 7.7% in decode. Recheck partial residency on the target device before drawing throughput conclusions. Real-model quality and physical GPU throughput remain unverified.
 
@@ -152,6 +152,42 @@ const { traceGemmaCheckpoints } = await import("./gemma4-kv-trace.js")
 console.table(await traceGemmaCheckpoints({ control }))
 const { traceGemma } = await import("./gemma4-trace.js")
 console.log(await traceGemma({ half: true, compareHandoff: true }))
+```
+
+#### Investigating FP32 partial residency
+
+**The original slowdown did not repeat consistently.** We compared [the original FP32 code](https://github.com/BxMattOG/DS4Web/tree/340ac02) with [the KV changes](https://github.com/BxMattOG/DS4Web/tree/4a286dd) using the same two-layer workload above. Across 148 warm pairs, **prefill took 1.9% longer and decode took 0.2% less time**. Both intervals include zero. A small regression is still possible, so the next check is a run on a physical GPU.
+
+| Chromium 156 on SwiftShader, one resident layer | Warm pairs | Prefill time change (95% interval) | Decode time change (95% interval) |
+| --- | ---: | ---: | ---: |
+| Initial alternating runs | 40 | +7.6% (+1.6% to +13.8%) | −0.1% (−7.3% to +6.7%) |
+| Randomized order | 40 | −3.1% (−7.5% to +1.4%) | +3.6% (−2.0% to +9.8%) |
+| Alternating, two logical CPUs | 14 | −0.2% (−6.0% to +5.5%) | −0.3% (−10.5% to +8.3%) |
+| Alternating, one logical CPU | 14 | +1.7% (−6.5% to +9.8%) | +4.2% (−8.8% to +18.8%) |
+| Randomized, two logical CPUs | 40 | +2.3% (−0.9% to +5.6%) | −5.4% (−12.3% to +1.6%) |
+| **All comparisons** | 148 | +1.9% (−0.5% to +4.3%) | −0.2% (−3.7% to +3.4%) |
+| Two copies of the baseline, two logical CPUs | 20 | −3.2% (−10.3% to +6.1%) | −1.4% (−14.7% to +11.0%) |
+
+Positive values mean the candidate took longer. The initial 9.8% and 5.5% estimates compared separate medians. Using that same calculation on all 148 pairs gives +0.45% for prefill and +1.90% for decode. To account for changing machine load, the table above uses the geometric mean of the candidate-to-baseline time ratios for consecutive runs on the same device. The baseline-only control and profiling runs are excluded from the 148 pairs. The intervals use 10,000 bootstrap samples of two-pair blocks within each browser session. They describe run-to-run variation on this machine. They do not predict variation across devices.
+
+For the randomized tests, each block ran both orders, starting with a seeded choice. A second browser session reversed which build initialized first. The first pair in each session warmed the caches and was excluded. The initial 40-pair comparison used alternating order.
+
+SwiftShader runs on the CPU. The environment exposed three logical CPUs with a quota equivalent to two. During the randomized sessions the Linux control group reported throttling in 812 of 1,148 scheduling periods. Limiting the benchmark to two CPUs reduced that to 21 of 1,062 periods. The counters cover the whole group, so they cannot assign a delay to either version.
+
+**Where the time went**
+
+- Both builds produced identical IDs, final prompt hidden states and live KV bytes at the same cache state. A cold first batch can run before a full layer is cached. In a separate check, warming the weights changed hidden values by at most 9.54e-7 and KV values by at most 1.19e-6 in both versions. Greedy IDs stayed the same.
+- Twelve additional warm pairs with WebGPU timestamps showed identical dispatches, submissions, mappings and bytes per phase. Prefill used 60 dispatches, 24 submissions and 15 mappings. Seven decode steps used 147 dispatches, 63 submissions and 42 mappings. Median total compute-pass time during decode was 186.1 ms on the baseline and 185.6 ms on the candidate. The single-page attention pipeline moved from setup to first use. Neither version compiled a pipeline during a warm reply.
+- Isolated WGSL tests used 16 query heads, 80 KV rows and the 12B widths of 256 and 512. All 12 cases returned byte-identical results. Global QKV prefill varied from 11.4% faster in 16 pairs to 10.2% slower in 64 pairs and 2.2% slower in 64 more with reversed order. The last 95% interval, resampling individual shader pairs, spanned −3.0% to +7.5%.
+- Copying and validating an already mapped FP32 buffer took 11.10 → 3.95 ms for four sliding layers of 32 prefill rows and 0.97 → 0.24 ms for one decode step over the first 16 layers. These medians cover 20 paired measurements of the host operations alone. The fixture’s corresponding operations were below 0.06 ms per call.
+
+**Reproduce on another adapter.** Serve the [two snapshots](#reproduce-the-comparison) using `340ac02` for the baseline and the current branch for the candidate. Run the [FP32 trace](../gemma4-fp32-trace.js) from the idle candidate page. It uses synthetic weights, checks the partial decode path and compares outputs after timing. Repeat in a fresh browser session with `{ seed: 1099, reverse: true }`. Record the adapter and browser alongside both results.
+
+```js
+const { traceGemmaFp32 } = await import("./gemma4-fp32-trace.js")
+const { summary, pairs } = await traceGemmaFp32({ seed: 904 })
+console.table(summary)
+console.table(pairs)
 ```
 
 ## Prefill
