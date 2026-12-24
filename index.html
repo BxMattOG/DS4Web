@@ -239,6 +239,21 @@
     }
     #result[data-state="pass"] { border-color: var(--cp-success); }
     #result[data-state="fail"] { border-color: var(--cp-danger); }
+    #gemma-benchmark { width: min(52rem, calc(100% - 1rem)); }
+    #gemma-benchmark fieldset { margin: 0; padding: 0; border: 0; }
+    #gemma-benchmark label { font-size: 0.875rem; }
+    #gemma-benchmark .fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+    #gemma-benchmark .table-wrap { min-width: 0; overflow-x: auto; }
+    #gemma-benchmark table { width: 100%; font-size: 0.85rem; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    #gemma-benchmark th, #gemma-benchmark td { padding: 0.5rem; border-bottom: 1px solid var(--cp-border); text-align: right; }
+    #gemma-benchmark th:first-child, #gemma-benchmark td:first-child { text-align: left; }
+    #gemma-benchmark td { white-space: nowrap; }
+    #gemma-benchmark td small { display: block; color: var(--cp-text-muted); font-size: 0.75rem; }
+    #gemma-benchmark td:first-child small { max-width: 10rem; white-space: normal; }
+    #gemma-benchmark .baseline { background: var(--cp-highlight); }
+    #gemma-benchmark .warning { color: var(--cp-danger); }
+    #benchmark-status, #benchmark-device { overflow-wrap: anywhere; }
+    #benchmark-progress { width: 100%; accent-color: var(--cp-accent); }
     @media (max-width: 32rem) {
       main { gap: 0.5rem; padding: 0.75rem 0.5rem 0.5rem; }
       .topbar { padding: 0 0.25rem; }
@@ -373,6 +388,7 @@
         <div id="result" role="status" data-state="idle">Ready.</div>
         <button type="button" id="stop-diagnostic" class="secondary" hidden>Stop</button>
         <pre id="reply" aria-label="Generated text from diagnostics or API" hidden></pre>
+        <button type="button" class="secondary" id="open-benchmark">Benchmark Gemma 4</button>
         <details>
           <summary>Synthetic self-tests</summary>
           <div class="stack">
@@ -416,6 +432,93 @@
         </details>
         <div><button type="button" id="clear-gemma-kv" class="secondary" data-lock>Delete Gemma disk checkpoint</button></div>
       </div>
+    </dialog>
+    <dialog id="gemma-benchmark" aria-labelledby="benchmark-title">
+      <div class="dialog-header">
+        <h2 id="benchmark-title">Gemma 4 benchmark</h2>
+        <button type="button" class="secondary" data-close>Done</button>
+      </div>
+      <form class="stack" id="benchmark-form">
+        <details open id="benchmark-settings">
+          <summary>Experiment settings</summary>
+          <fieldset class="stack" data-lock>
+            <div class="fields">
+              <label>Weights
+                <select id="benchmark-source">
+                  <option value="model">Selected GGUF</option>
+                  <option value="partial">Synthetic · partial</option>
+                  <option value="full">Synthetic · full</option>
+                  <option value="paged">Synthetic · paged</option>
+                </select>
+              </label>
+              <label>GPU preference
+                <select id="benchmark-power">
+                  <option value="high-performance">High performance</option>
+                  <option value="low-power">Low power</option>
+                </select>
+              </label>
+              <label>Compare with default
+                <select id="benchmark-experiment">
+                  <option value="stream">Weight streaming</option>
+                  <option value="batch">Prefill batch size</option>
+                  <option value="partial">Partial GPU decode</option>
+                  <option value="packed">Packed projections</option>
+                  <option value="kv">GPU KV reuse</option>
+                  <option value="intel">Intel Xe-LPG FFN</option>
+                  <option value="all">All experiments</option>
+                  <option value="default">Default only</option>
+                </select>
+              </label>
+            </div>
+            <p class="quiet" id="benchmark-hint"></p>
+            <div class="fields" id="benchmark-cache">
+              <label>GPU weight cache (GiB)<input id="benchmark-gpu" type="number" step="any" min="0" placeholder="Auto"></label>
+              <label>RAM weight cache (GiB)<input id="benchmark-ram" type="number" step="any" min="0" placeholder="Auto"></label>
+            </div>
+            <div class="fields">
+              <label>Measured runs per setting<input id="benchmark-repeats" type="number" min="1" max="20" value="3" required></label>
+              <label>Max output tokens<input id="benchmark-tokens" type="number" min="1" max="512" value="8" required></label>
+              <label>KV precision<select id="benchmark-precision"><option>FP32</option><option>FP16</option></select></label>
+            </div>
+            <details>
+              <summary>Prompts and exact token replay</summary>
+              <div class="stack">
+                <label class="inline"><input id="benchmark-exact" type="checkbox"> Use complete prompt token IDs</label>
+                <div class="stack" id="benchmark-text">
+                  <label>Opening prompt<textarea id="benchmark-opening" rows="3" maxlength="32768">Explain how a web browser renders a page, from the first request to the final pixels. Describe the roles of the CPU and GPU and explain what can make a page feel slow. Give examples.</textarea></label>
+                  <label>Fixed assistant reply for the follow-up<textarea id="benchmark-assistant" rows="2" maxlength="32768">The browser builds, lays out, paints and composites a page.</textarea></label>
+                  <label>Follow-up prompt (blank skips this turn)<textarea id="benchmark-followup" rows="2" maxlength="32768">Now explain what happens when the user scrolls. Describe which work can be reused and how that affects responsiveness.</textarea></label>
+                </div>
+                <div class="stack" id="benchmark-ids" hidden>
+                  <p class="quiet">Paste JSON arrays including the chat template and all previous turns. The follow-up must contain the entire prompt.</p>
+                  <label>Opening IDs<textarea id="benchmark-opening-ids" rows="3" placeholder="[2, …]"></textarea></label>
+                  <label>Follow-up IDs (optional)<textarea id="benchmark-followup-ids" rows="3"></textarea></label>
+                </div>
+              </div>
+            </details>
+            <p class="quiet">Greedy text generation. One cold default run and one warm-up per setting precede the measurements. The benchmark releases warm chat weights and leaves the conversation intact. All experiments can take a long time.</p>
+          </fieldset>
+        </details>
+        <div class="row">
+          <button type="submit" id="benchmark-run" data-lock>Run benchmark</button>
+          <button type="button" id="benchmark-stop" hidden>Stop</button>
+          <button type="button" id="benchmark-export" class="secondary" disabled>Export JSON</button>
+        </div>
+        <progress id="benchmark-progress" aria-label="Benchmark progress" hidden></progress>
+        <p id="benchmark-status" role="status">Ready. The browser chooses the GPU and may ignore your preference.</p>
+        <p class="quiet" id="benchmark-device" hidden></p>
+        <section class="stack" id="benchmark-results" hidden>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Measured medians">
+            <table>
+              <thead><tr><th>Setting</th><th>Runs</th><th>Prefill<br>tok/s</th><th>Steady<br>tok/s</th><th>First<br>ms</th><th>Gap<br>ms</th><th>Max logit Δ</th><th>Greedy IDs</th></tr></thead>
+              <tbody id="benchmark-body"></tbody>
+            </table>
+          </div>
+          <p class="quiet">Medians exclude startup and warm-up. Percentages show changes from the default for each turn. Higher tok/s and lower ms are better. Steady decode starts at token two. Gap measures the delay from token one to two. Logit differences use the first output distribution.</p>
+          <div class="quiet" id="benchmark-notes"></div>
+        </section>
+        <p class="quiet">JSON includes device, browser, prompt hashes, timings and counters. Prompt text, token IDs, model filenames and weights stay out of the report.</p>
+      </form>
     </dialog>
   </main>
   <script type="module" src="./chat-ui.js"></script>

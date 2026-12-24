@@ -201,7 +201,7 @@ async function createMistralFfn(device, module, signal, weightCache) {
     };
 }
 
-export async function createFlashKernels(device, signal, weightCache, { gemmaTileLimit = Infinity } = {}) {
+export async function createFlashKernels(device, signal, weightCache, { gemmaTileLimit = Infinity, gemmaBenchmark } = {}) {
     const module = await loadComputeShader(device, new URL("./flash-kernels.wgsl", import.meta.url));
     const [project, attend, indexScores] = await Promise.all([
         createVectorDispatch(device, module, "project"),
@@ -254,7 +254,9 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
     const tiledPrefill = wideGroups && device.features.has("subgroups") && device.limits.maxComputeWorkgroupStorageSize >= 16 * 1024;
     const packedFfn = !tiledPrefill && device.adapterInfo?.vendor === "intel" && device.adapterInfo.architecture === "xe-lpg";
     const prefillScratch = weightCache ? createGpuScratchPool(device, 96 * 1024 ** 2) : null;
+    if (gemmaBenchmark) gemmaBenchmark.paths = { tiledPrefill, packedFfn, gemmaTileBytes };
     const gemmaPipelines = {
+        benchmark: gemmaBenchmark,
         prefillScratch,
         rotations: prefillScratch && createGemmaRotationBuffers(device, prefillScratch),
         // Use the same tile keys before and after any cache pressure adjustment.
@@ -403,6 +405,8 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
 
 function encodeGemmaProjection(device, pass, plan, from, to, params, offsets, batch, align, first, last, weightAt, grid) {
     const { rows, packed, tiled, tile, layout, pipeline } = plan;
+    plan.benchmark?.projection(tiled ? "tiled" : !packed ? "plain" : batch === 1 ? "single" :
+        plan.tokens === 8 ? "packed8" : "packed4", last - first);
     pass.setPipeline(pipeline);
     for (let i = first; i < last; i++) {
         const entries = [weightAt(i), from, to, params, ...(!packed ? [grid] : [])]
@@ -490,6 +494,7 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
             const gate = scratch("gate", elements * 4);
             const g = plans[attentionOut + 1], u = plans[attentionOut + 2];
             if (layer.packedGateUp && g.tensor.type === Q4_0 && u.tensor.type === Q4_0) {
+                pipelines.benchmark?.projection("intelGateUp", g.tiles);
                 const params = fixed.uniform(g.shape), gateSpans = spans(g);
                 for (let i = 0; i < g.tiles; i++) {
                     pass.setPipeline(layer.packedGateUp);
@@ -559,6 +564,7 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
 
 function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
     let generic;
+    const { benchmark } = gemmaPipelines;
     const { pipeline } = gemmaShaders(device);
     let fusedUnavailable = false, layerUnavailable = false, groupUnavailable = false;
     const storage = GPUBufferUsage.STORAGE;
@@ -604,13 +610,15 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
         for (const { tensor, rows, stride, tile } of tilesToRead) {
             const { type, columns } = tensor, packed = isPacked(type);
             if (tile < 1 || !(packed || [F32, F16, BF16].includes(type))) throw new Error("Unsupported Gemma matrix layout.");
-            const tiled = packed && batch >= 8 && gemmaPipelines.packedPrefill !== null;
+            const portableRows = benchmark?.variant.packedRows;
+            const tiled = packed && batch >= 8 && !portableRows && gemmaPipelines.packedPrefill !== null;
             // Standalone FFNs and fused layers both end in gate, up, down.
             // Only the portable packed shader interprets span.x as a GeGLU flag.
             const portable = packed && !tiled;
             // Limit overlapping tail work to wide batches. Short uneven batches
             // keep their four-token kernel and single-token decode is unchanged.
-            const tokens = portable && (batch % 8 === 0 || batch > 32) ? 8 : 4;
+            const eight = portableRows ? portableRows === 8 && batch >= 8 : batch % 8 === 0 || batch > 32;
+            const tokens = portable && eight ? 8 : 4;
             const gated = portable && ffn && plans.length === tilesToRead.length - 2;
             const pipeline = tiled ? await gemmaPipelines.packedPrefill()
                 : portable && batch === 1 ? await gemmaPipelines.packedDecode()
@@ -622,7 +630,7 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
                 for (let i = 0; i < tiles; i++) table.set([+gated, i * tile, rows, 0xbf800000], i * offsetStride / 4);
                 return table;
             };
-            plans.push({ tensor, rows, packed, tiled, stride, tile, tiles, spans, pipeline, tokens, gated, layout: pipeline.getBindGroupLayout(0),
+            plans.push({ benchmark, tensor, rows, packed, tiled, stride, tile, tiles, spans, pipeline, tokens, gated, layout: pipeline.getBindGroupLayout(0),
                 shape: Uint32Array.of(columns, stride, type, packed ? batch : 1) });
         }
         return plans;
@@ -645,7 +653,7 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
                     pipeline("resident", "gemma_prefill_norm"),
                     pipeline("resident", "gemma_prefill_residual"),
                     gemmaPipelines.packedPrefill ? gemmaPipelines.gelu() : null,
-                    gemmaPipelines.packedGateUp?.(),
+                    benchmark?.variant.intelFfn === false ? null : gemmaPipelines.packedGateUp?.(),
                 ]) : null,
                 options.attnScale,
             ]);
@@ -753,7 +761,7 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
                         device.queue.writeBuffer(buffer, 0, data);
                         return buffer;
                     };
-                    stream = createGemmaWeightStream(device, cache, plans, signal, make);
+                    stream = createGemmaWeightStream(device, cache, plans, signal, make, benchmark?.variant.streamWindowBytes);
                     let queued = 0;
                     let nextRead, allowReadAhead = true;
                     const windowEnd = ({ tile, stride, tiles }, first, pendingBytes) =>

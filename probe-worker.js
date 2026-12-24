@@ -502,11 +502,11 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
     return gemma ? { reports: summary, usage: result } : summary;
 }
 
-async function requestProbeDevice(generation, generationSelfTest) {
+async function requestProbeDevice(generation, generationSelfTest, powerPreference = "high-performance") {
     if (!navigator.gpu) {
         throw new Error("WebGPU is unavailable. Use a WebGPU-enabled browser over localhost or HTTPS.");
     }
-    const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference });
     if (!adapter) throw new Error("The browser did not provide a WebGPU adapter.");
 
     const info = adapter.info;
@@ -519,8 +519,8 @@ async function requestProbeDevice(generation, generationSelfTest) {
     return { device, label };
 }
 
-async function runProbe({ file, files, name, layer, generation, generationSelfTest }, signal, session) {
-    const gpu = session?.gpu ?? await requestProbeDevice(generation, generationSelfTest);
+async function runProbe({ file, files, name, layer, generation, generationSelfTest, benchmark }, signal, session) {
+    const gpu = session?.gpu ?? await requestProbeDevice(generation || benchmark, generationSelfTest, benchmark?.powerPreference);
     const { device, label } = gpu;
     if (session && !session.gpu) {
         session.gpu = gpu;
@@ -533,6 +533,11 @@ async function runProbe({ file, files, name, layer, generation, generationSelfTe
         });
     }
     try {
+        if (benchmark) {
+            const { runGemmaBenchmark } = await import("./gemma4-benchmark.js");
+            await runGemmaBenchmark(device, files, benchmark, signal, (data) => self.postMessage(data));
+            return { adapter: label, reports: ["Gemma benchmark complete. Review the comparisons before exporting."] };
+        }
         if (generationSelfTest === "mistral-mtp") return { adapter: label, reports: await runMistralMtpTest(device, signal) };
         if (generationSelfTest === "gemma") {
             const { runGemmaProbe } = await import("./gemma4-probe.js");
@@ -613,7 +618,7 @@ self.addEventListener("message", async ({ data }) => {
     try {
         if (data.keepWarm) {
             const g = data.generation;
-            if (!g || data.generationSelfTest || g.imageFiles?.length || g.audioSamples || g.videoFrames?.length) {
+            if (!g || data.benchmark || data.generationSelfTest || g.imageFiles?.length || g.audioSamples || g.videoFrames?.length) {
                 throw new Error("Only text chat turns can reuse a loaded model session.");
             }
             if (Boolean(data.files) === Boolean(warmSession)) {

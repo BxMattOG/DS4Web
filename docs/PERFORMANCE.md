@@ -1,5 +1,7 @@
 # Gemma 4 12B performance review
 
+Use [Benchmark Gemma 4](BENCHMARK.md) in Diagnostics to investigate hardware differences. For a partially cached model, start with weight streaming and partial decode. For a fully cached model, start with prefill batch size and the packed projection path.
+
 The review of [5957ee0](https://github.com/BxMattOG/DS4Web/tree/5957ee051190beaf80affe7edfb8e92c390aac03) identified a gap between the automatic GPU weight cache ceiling of 2 GiB and the 6.24 GiB needed for full Q4_0 residency. **Partial GPU decoding now runs automatically** when at least the first layer fits. At 2 GiB, up to 16 of 48 uniform Q4_0 layers can keep their intermediate results and KV on the GPU across decode steps. The remaining layers and output head still account for most of the weight traffic. [Packed projections](#4-packed-feed-forward-projections) now share weights across eight prompt tokens and fuse the feed-forward activation on the portable path. [Fused text prefill](#1-reuse-kv-across-text-batches) keeps eligible layers’ KV on the GPU between prompt batches and [passes it directly into decoding](#gpu-kv-handoff).
 
 | Order | Experiment | Primary metric | Main risk |

@@ -78,6 +78,8 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
         return null;
     }
     const { layers, full, plans, historyBytes, capacity, pageRows, partialBytes } = plan;
+    // The benchmark can disable just the cached prefix without disabling full decode.
+    if (!full && pipelines.benchmark?.variant.partial === false) return null;
     const histories = allHistories.slice(0, layers);
     const max = storageLimit(device.limits), limit = device.limits.maxComputeWorkgroupsPerDimension;
     const outputBytes = (full ? vocab : embedding) * 4;

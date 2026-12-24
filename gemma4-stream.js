@@ -2,15 +2,15 @@ import { wordBytes } from "./gpu-dispatch.js";
 
 // One stream spans a projection, a QKV group or an entire gated FFN. The
 // caller owns both storage buffers and maps its final output before cleanup.
-export function createGemmaWeightStream(device, cache, plans, signal, make) {
+export function createGemmaWeightStream(device, cache, plans, signal, make, limit = Infinity) {
     const source = cache?.stream;
-    if (!source?.windowBytes || !plans.some(({ tiles }) => tiles > 1)) return null;
+    if (!limit || !source?.windowBytes || !plans.some(({ tiles }) => tiles > 1)) return null;
     const alignment = device.limits.minStorageBufferOffsetAlignment;
     function planBytes({ rows, tile, stride, tiles }) {
         const pitch = Math.ceil(tile * stride / alignment) * alignment;
         return (tiles - 1) * pitch + wordBytes((rows - (tiles - 1) * tile) * stride);
     }
-    const slotBytes = Math.min(source.windowBytes, device.limits.maxBufferSize, Math.max(...plans.map(planBytes)));
+    const slotBytes = Math.min(limit, source.windowBytes, device.limits.maxBufferSize, Math.max(...plans.map(planBytes)));
     const slots = [{}, {}];
     let cursor = 0, next;
     const prefetch = (plan, first) => plan && source.prefetch(plan, first, slotBytes, alignment);
