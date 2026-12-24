@@ -38,7 +38,7 @@ function fixture({ gpuLimit = 0, ramLimit = 0, signal, measureRam, streamWindowB
         } },
     };
     const cache = createWeightCache(device, { gpuLimit, ramLimit, reserve: 10 }, { signal, measureRam, streamWindowBytes });
-    const create = (plans = [plan]) => createGemmaWeightStream(device, cache, plans, signal, make);
+    const create = (plans = [plan], limit) => createGemmaWeightStream(device, cache, plans, signal, make, limit);
     function command(first, last, binding) {
         for (let i = first; i < last; i++) {
             const { buffer, offset, size } = binding(i);
@@ -177,4 +177,14 @@ test("read-ahead crosses projections but stops before cacheable or routed weight
     assert.equal(ticket.paddedBytes, 8);
     assert.equal(cold.cache.prefetchColdDense(cold.plan, 1, 2, ticket.paddedBytes), null);
     assert.deepEqual(cold.reads, [[0, 2]]);
+});
+
+test("benchmark stream limits reduce slot size without changing the underlying cache", async () => {
+    const { create, cache, plan, command, buffers, fences } = fixture();
+    assert.equal(create([plan], 0), null);
+    const stream = create([plan], 8);
+    assert.equal(await stream.submit(plan, 0, command), 1);
+    assert.equal(buffers[0].data.length, 8);
+    assert.equal(cache.stream.windowBytes, 16);
+    fences[0].resolve();
 });

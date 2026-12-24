@@ -1,0 +1,130 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { benchmarkCounters, benchmarkPrompts } from "./gemma4-benchmark.js";
+import {
+    benchmarkComparison, benchmarkDecode, benchmarkRates, benchmarkSchedule, benchmarkSummary, benchmarkVariants,
+} from "./gemma4-benchmark-report.js";
+
+test("the sweep changes one option at a time and skips unsupported comparisons", () => {
+    const { variants, skipped } = benchmarkVariants("all", 96, true);
+    assert.deepEqual(skipped, []);
+    assert.deepEqual(variants.map((v) => v.id), ["default", "stream-0", "stream-4", "stream-8", "batch-32",
+        "batch-48", "batch-64", "partial-off", "packed-4", "packed-8", "kv-off", "intel-off"]);
+    for (const variant of variants.slice(1)) assert.equal(Object.keys(variant).length, 3);
+    const limited = benchmarkVariants("all", 32, false);
+    assert.equal(limited.skipped.length, 4);
+    assert.ok(limited.variants.every((v) => !v.rows && v.intelFfn === undefined));
+    assert.throws(() => benchmarkVariants("intel", 96, false), /Xe-LPG/);
+    assert.throws(() => benchmarkVariants("batch", 32, false), /device limit/);
+});
+
+test("cold and warm-up passes precede counterbalanced measurement rounds", () => {
+    const { variants } = benchmarkVariants("packed", 96, false);
+    const entries = [...benchmarkSchedule(variants, 3)];
+    assert.equal(entries.length, 13);
+    assert.equal(entries[0].stage, "cold");
+    assert.deepEqual(entries.slice(1, 4).map((e) => e.stage), Array(3).fill("warmup"));
+    const ids = (round) => entries.filter((e) => e.round === round).map((e) => e.variant.id);
+    assert.deepEqual(ids(1), ["default", "packed-4", "packed-8"]);
+    assert.deepEqual(ids(2), ids(1).reverse());
+    assert.deepEqual(ids(3), ["packed-4", "packed-8", "default"]);
+    assert.throws(() => [...benchmarkSchedule(variants, 0)], /1 to 20/);
+});
+
+test("exact replay validates both complete arrays and preserves the shared prefix", () => {
+    const options = { exact: true, opening: [2, 1, 0], followup: [2, 1, 3, 5] };
+    const prepare = (patch) => benchmarkPrompts(null, { ...options, ...patch }, 6, 8, 4);
+    const [opening, next] = prepare();
+    assert.equal(opening.chat.replyStart, 2);
+    assert.deepEqual(next.chat.ids, options.followup);
+    assert.equal(prepare({ followup: null }).length, 1);
+    for (const bad of [[], "1", [6], [-1], [1.1]]) assert.throws(() => prepare({ opening: bad }), /token IDs/);
+    assert.throws(() => prepare({ followup: [1, 1, 2, 3, 4] }), /Shorten/);
+    const tokenizer = { chat: (messages) => ({ ids: messages.map((m) => m.content.length) }) };
+    const turns = benchmarkPrompts(tokenizer, { opening: "ab", assistant: "c", followup: "def" }, 6, 8, 4);
+    assert.deepEqual(turns.map((t) => t.chat.ids), [[2], [2, 1, 3]]);
+});
+
+test("score comparison handles masked logits, shorter replies, mismatches and invalid scores", () => {
+    const reference = { ids: [3, 2], logits: [-Infinity, 1], hidden: [4, 0] };
+    const compare = (changes) => benchmarkComparison(reference, { ...reference, ...changes });
+    assert.equal(compare({}).idsMatch, true);
+    assert.deepEqual(compare({ ids: [3], logits: [-Infinity, 0.75], hidden: [4.5, 0] }),
+        { idsMatch: false, firstMismatch: 1, maxAbsLogitDiff: 0.25, maxAbsHiddenDiff: 0.5 });
+    assert.equal(compare({ ids: [4, 2] }).firstMismatch, 0);
+    assert.equal(compare({ ids: [3, 2, 1] }).firstMismatch, 2);
+    assert.throws(() => compare({ logits: [4, 1] }), /Invalid/);
+    assert.throws(() => compare({ hidden: [4, NaN] }), /Invalid/);
+});
+
+test("decode paths distinguish no generation step, EOS and eviction mid-reply", () => {
+    const path = (overrides) => benchmarkDecode({ reason: "length", generated: 1, ...overrides }, 48);
+    assert.equal(path({}).decodeMode, "none");
+    assert.equal(path({ reason: "eos" }).decodeMode, "paged");
+    assert.deepEqual(path({ generated: 3, residentSteps: 2 }), { decodeMode: "full", residentLayers: 48 });
+    assert.equal(path({ reason: "eos", generated: 3, residentSteps: 2 }).decodeMode, "mixed");
+    assert.deepEqual(path({ generated: 3, partialSteps: 2, partialLayers: 16 }), { decodeMode: "partial", residentLayers: 16 });
+});
+
+test("worker timing excludes prefix tokens and isolates the second token gap", () => {
+    const rates = (tokenMs) => benchmarkRates({ fresh: 12, prefillMs: 200, headMs: 45, tokenMs });
+    assert.deepEqual(rates([250, 450, 490, 530]), { prefillMs: 200, headMs: 45, prefillTps: 60, firstMs: 250,
+        secondGapMs: 200, decodeTps: 3000 / 280, steadyTps: 25 });
+    assert.equal(rates([]).firstMs, null);
+    assert.equal(rates([500]).decodeTps, null);
+    assert.equal(rates([500, 530]).steadyTps, null);
+    assert.equal(benchmarkRates({ fresh: 0, prefillMs: 5, tokenMs: [] }).prefillTps, null);
+});
+
+test("summary excludes warm-ups and flags inactive controls, mismatches and file reads", () => {
+    const { variants } = benchmarkVariants("all", 96, false);
+    const trial = (variant, rate, bad = false) => ({
+        variant, turn: "opening", stage: "measured", rates: { prefillTps: rate, steadyTps: null },
+        comparison: { idsMatch: !bad, maxAbsLogitDiff: bad ? 1 : 0, maxAbsHiddenDiff: 0 },
+        batches: [20], fresh: 20, cache: {}, optimizations: [], result: {},
+        phases: { prefill: { fileBytes: bad ? 16 : 0, streamBytes: 0, projections: { packed4: 2 } } },
+    });
+    const trials = [{ ...trial("default", 100), stage: "cold", comparison: null },
+        { ...trial("default", 100), stage: "warmup" }, trial("default", 3), trial("default", 5),
+        trial("partial-off", 1, true), trial("batch-32", 4), trial("packed-4", 9), trial("stream-0", 5)];
+    const rows = benchmarkSummary({ variants, turns: [{ turn: "opening" }], trials });
+    assert.equal(rows.length, 5);
+    assert.deepEqual(rows[0].metrics.prefillTps, { n: 2, min: 3, median: 4, max: 5 });
+    assert.equal(rows[0].metrics.steadyTps, null);
+    assert.equal(rows[1].metrics.prefillTps.changePct, 25);
+    assert.deepEqual(rows[1].notes, ["No baseline streaming"]);
+    assert.deepEqual(rows[2].notes, ["Same batches"]);
+    assert.deepEqual(rows[3].notes, ["No partial decode", "File reads", "Token mismatch"]);
+    assert.equal(rows[3].maxAbsLogitDiff, 1);
+    assert.deepEqual(rows[4].notes, ["Same packed kernel"]);
+});
+
+test("device counters separate submissions, typed writes, mapped bytes, readbacks and staging waits", async () => {
+    globalThis.GPUBufferUsage ??= { MAP_READ: 1 };
+    globalThis.GPUMapMode ??= { READ: 1 };
+    const stats = { gpuHits: 0, ramHits: 0, fileBytes: 0, streamWindows: 0, streamBytes: 0, streamWaits: 0, streamWaitMs: 0 };
+    const device = { queue: { submit() {}, writeBuffer() {} }, createBuffer: ({ size }) => ({ size, async mapAsync() {} }) };
+    const counters = benchmarkCounters(device, { stats: () => ({ ...stats }) });
+    const phases = {};
+    counters.phase(phases, "prefill");
+    device.queue.submit([]);
+    device.queue.writeBuffer({}, 0, new Float32Array(10), 4, 2);
+    device.queue.writeBuffer({}, 0, new ArrayBuffer(16), 4);
+    device.createBuffer({ mappedAtCreation: true, size: 12 });
+    const out = device.createBuffer({ usage: GPUBufferUsage.MAP_READ, size: 64 });
+    stats.streamWaits = 2;
+    stats.streamWaitMs = 3.5;
+    counters.projection("packed8", 5);
+    counters.phase(phases, "head");
+    await out.mapAsync(GPUMapMode.READ, 8);
+    await out.mapAsync(GPUMapMode.READ, 0, 16);
+    counters.phase(phases);
+    assert.equal(phases.prefill.uploadBytes, 32);
+    assert.equal(phases.prefill.projections.packed8, 5);
+    assert.equal(phases.prefill.submissions, 1);
+    assert.equal(phases.prefill.streamWaitMs, 3.5);
+    assert.equal(phases.head.streamWaits, 0);
+    assert.equal(phases.head.readbackBytes, 72);
+    assert.equal(phases.head.readbacks, 2);
+    assert.equal(phases.head.uploadBytes, 0);
+});

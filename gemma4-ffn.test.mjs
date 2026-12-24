@@ -7,7 +7,7 @@ globalThis.GPUMapMode ??= { READ: 1 };
 
 // Record actual dispatches, resources and aligned span offsets. Numerical
 // validation of WGSL lives in the browser's Gemma self-test.
-async function fixture(t, { tiled = false, gemmaTileLimit, limits } = {}) {
+async function fixture(t, { tiled = false, gemmaTileLimit, limits, gemmaBenchmark } = {}) {
     t.mock.method(globalThis, "fetch", async () => ({ ok: true, text: async () => "" }));
     const calls = [], buffers = [];
     const device = {
@@ -51,7 +51,7 @@ async function fixture(t, { tiled = false, gemmaTileLimit, limits } = {}) {
             };
         },
     };
-    const kernels = await createFlashKernels(device, undefined, null, { gemmaTileLimit });
+    const kernels = await createFlashKernels(device, undefined, null, { gemmaTileLimit, gemmaBenchmark });
     return { kernels, calls, buffers };
 }
 
@@ -128,4 +128,17 @@ test("shared-memory tiled prefill keeps its own projection and activation path",
     assert.equal(calls[1].y, 2);
     assert.equal(calls[1].span[0], 0);
     assert.notEqual(calls[0].output, calls[1].output);
+});
+
+test("benchmark portable rows override a tiled adapter and reset between turns", async (t) => {
+    const seen = [];
+    const gemmaBenchmark = { variant: {}, projection: (kind) => seen.push(kind) };
+    const { kernels, calls } = await fixture(t, { tiled: true, gemmaBenchmark });
+    for (const [packedRows, batch, name] of [[4, 16, "gemma_packed"], [8, 15, "gemma_packed_eight"],
+        [8, 7, "gemma_packed"], [8, 1, "gemma_packed_decode"], [undefined, 16, "gemma_packed_prefill"]]) {
+        gemmaBenchmark.variant = { packedRows };
+        await kernels.gemmaMatvec(tensor(Q4_0), input(batch));
+        assert.equal(calls.pop().name, name);
+    }
+    assert.deepEqual(seen, ["packed4", "packed8", "packed4", "single", "tiled"]);
 });

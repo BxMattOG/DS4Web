@@ -58,7 +58,7 @@ export async function gemmaPrefillEmbeddings(decoder, tokens, positions, embeddi
 export async function generateGemma(kernels, model, {
     messages, thinking = false, maxTokens, temperature = 0, topP = 1, minP = 0.05, random = Math.random,
     gemmaMedia = [], assistant, checkpoint, promptCache, kvLimit = 1024 ** 3, signal, onProgress, onToken, onCheckpoint, onOptimization,
-    onPrefillStart, onPrefillEnd, gemmaHalfKv = false,
+    onPrefillStart, onPrefillEnd, onPromptLogits, gemmaHalfKv = false,
 }) {
     if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) throw new Error("Set a positive generation length.");
     if (!(Number.isFinite(temperature) && temperature >= 0 && topP > 0 && topP <= 1 && minP >= 0 && minP <= 1)) {
@@ -244,6 +244,7 @@ export async function generateGemma(kernels, model, {
             else if (!saveEnd) onCheckpoint?.("Disk KV checkpoint skipped: this prefix exceeds the 256 MiB disk limit.");
         }
         [logits] = await output([hidden], "prefill", ids.length, ids.length);
+        onPromptLogits?.(logits);
         while (generated < maxTokens) {
             signal?.throwIfAborted();
             const id = pending ?? sample(logits);

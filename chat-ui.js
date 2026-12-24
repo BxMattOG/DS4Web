@@ -1,3 +1,4 @@
+import { setupGemmaBenchmark } from "./gemma4-benchmark-ui.js";
 import { connectGemmaApi } from "./gemma4-api-client.js";
 import { clearGemmaCheckpoint } from "./gemma4-kv.js";
 
@@ -107,13 +108,13 @@ function updateResult(state, text) {
 
 function run(request, hooks) {
     if (active) throw new Error("A WebGPU operation is already running.");
-    const generating = Boolean(request.generation || request.generationSelfTest);
+    const generating = Boolean(request.generation || request.generationSelfTest || request.benchmark);
     const controller = new AbortController(), { signal } = controller;
     const job = { controller, generating, worker: null, cancel };
     active = job;
     refreshControls();
     const output = document.createTextNode("");
-    if (generating && !hooks?.chat) {
+    if (generating && !hooks?.chat && !request.benchmark) {
         diagnosticReply.replaceChildren(output);
         diagnosticReply.hidden = false;
     } else diagnosticReply.hidden = true;
@@ -149,7 +150,7 @@ function run(request, hooks) {
         brief("Stopping...");
         job.worker?.postMessage({ cancel: true });
     }
-    const stopped = (warm = false) => finish("stopped", "Generation stopped.", undefined, warm);
+    const stopped = (warm = false) => finish("stopped", request.benchmark ? "Benchmark stopped." : "Generation stopped.", undefined, warm);
 
     async function start() {
         try {
@@ -184,6 +185,8 @@ function run(request, hooks) {
             job.worker = worker;
             worker.onmessage = ({ data }) => {
                 if (active !== job) return;
+                if (request.benchmark && !signal.aborted) hooks.benchmark(data);
+                if (data.benchmarkHeader || data.benchmarkTrial) return;
                 if (data.gemmaKvKey) {
                     verifiedFiles = request.files;
                     gemmaKvKey = data.gemmaKvKey;
@@ -393,5 +396,6 @@ apiButton.addEventListener("click", () => {
     });
 });
 
+setupGemmaBenchmark(run, fileInput);
 refreshModel();
 refreshAttachments();

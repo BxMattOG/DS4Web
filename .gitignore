@@ -20,6 +20,7 @@ coverage/
 *.cpuprofile
 *.heapprofile
 *.trace.json
+/ds4web-gemma-*.json
 /playwright-report/
 /test-results/
 
