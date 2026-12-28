@@ -3,37 +3,62 @@ import { loadModel } from "./flash-weights.js";
 import { createGemmaAttention } from "./gemma4-attention.js";
 import { benchmarkComparison, benchmarkDecode, benchmarkRates, benchmarkSchedule, benchmarkVariants } from "./gemma4-benchmark-report.js";
 import { generateGemma } from "./gemma4-engine.js";
+import { createGemmaProfiler } from "./gemma4-profiler.js";
 import { createGemmaTokenizer } from "./gemma4-tokenizer.js";
 import { availableLocalRam, createWeightCache, planWeightCache, weightUploadWindow } from "./weight-cache.js";
 
 const MiB = 1024 ** 2;
 
-// Only the disposable benchmark worker instruments the device. Do not insert
-// queue fences or map a buffer a second time to obtain measurements.
-export function benchmarkCounters(device, cache) {
-    let current, before;
+// Only the disposable worker instruments the device. Host timers observe
+// existing API calls. The optional query resolve runs outside these phases.
+export function benchmarkCounters(device, cache, profile = false, profiler = null) {
+    let current, before, started;
     const queue = device.queue;
     const submit = queue.submit.bind(queue), write = queue.writeBuffer.bind(queue), create = device.createBuffer.bind(device);
     queue.submit = (commands) => {
         if (current) current.submissions++;
+        if (!current?.host) return submit(commands);
+        const start = performance.now();
+        current.host.firstSubmitMs ??= start - started;
         submit(commands);
+        current.host.submitMs += performance.now() - start;
     };
     queue.writeBuffer = (buffer, offset, data, start = 0, size) => {
         if (current) {
             const unit = data.BYTES_PER_ELEMENT ?? 1;
             current.writeBytes += size === undefined ? data.byteLength - start * unit : size * unit;
         }
+        if (!current?.host) return write(buffer, offset, data, start, size);
+        const t0 = performance.now();
         write(buffer, offset, data, start, size);
+        current.host.writeMs += performance.now() - t0;
     };
     device.createBuffer = (options) => {
+        const host = options.mappedAtCreation && current?.host;
+        const start = host ? performance.now() : 0;
         const buffer = create(options);
         if (current && options.mappedAtCreation) current.mappedUploadBytes += options.size;
+        if (host) {
+            // The ordinary tile upload allocates, copies and unmaps in one
+            // synchronous loop. It never calls queue.writeBuffer.
+            const unmap = buffer.unmap;
+            buffer.unmap = () => {
+                unmap.call(buffer);
+                host.mappedUploadMs += performance.now() - start;
+                buffer.unmap = unmap;
+            };
+        }
         if (options.usage & GPUBufferUsage.MAP_READ) {
             const map = buffer.mapAsync.bind(buffer);
             buffer.mapAsync = (mode, offset = 0, size) => {
                 if (current && (mode & GPUMapMode.READ)) {
                     current.readbacks++;
                     current.readbackBytes += size ?? buffer.size - offset;
+                    const { host } = current;
+                    if (host) {
+                        const t0 = performance.now();
+                        return map(mode, offset, size).then(() => { host.mapWaitMs += performance.now() - t0; });
+                    }
                 }
                 return map(mode, offset, size);
             };
@@ -41,7 +66,12 @@ export function benchmarkCounters(device, cache) {
         return buffer;
     };
     return {
-        variant: {},
+        profiler, variant: {},
+        drain: profile ? async (done) => {
+            const start = performance.now();
+            await done;
+            current.host.drainWaitMs += performance.now() - start;
+        } : null,
         projection(kind, count) {
             if (current) current.projections[kind] = (current.projections[kind] ?? 0) + count;
         },
@@ -54,8 +84,13 @@ export function benchmarkCounters(device, cache) {
                 current.uploadBytes = current.writeBytes + current.mappedUploadBytes;
             }
             before = after;
+            profiler?.phase(name);
             current = name ? (phases[name] = { submissions: 0, readbacks: 0, readbackBytes: 0,
                 writeBytes: 0, mappedUploadBytes: 0, projections: {} }) : null;
+            if (profile && current) {
+                started = performance.now();
+                current.host = { firstSubmitMs: null, writeMs: 0, mappedUploadMs: 0, submitMs: 0, mapWaitMs: 0, drainWaitMs: 0 };
+            }
         },
     };
 }
@@ -110,6 +145,7 @@ async function measureTurn(runtime, entry, promptCache, turn, progress) {
     const phases = {}, batches = [], tokenMs = [], ids = [], optimizations = [];
     let start, prefillMs, headStart, reused, logits, lastProgress = 0;
     counters.variant = variant;
+    await counters.profiler?.start();
     const t0 = performance.now();
     const result = await generateGemma(active, model, {
         messages: [], signal, promptCache, kvLimit, maxTokens: options.maxTokens, gemmaHalfKv: options.half,
@@ -142,6 +178,7 @@ async function measureTurn(runtime, entry, promptCache, turn, progress) {
     });
     const elapsedMs = performance.now() - t0;
     counters.phase(phases);
+    const profileError = await counters.profiler?.finish(phases);
     const fresh = result.promptTokens - reused;
     const current = { ids, logits, hidden: promptCache.prefix.hidden };
     // Only keep the default warm output for each turn. No vocabulary-sized
@@ -151,13 +188,40 @@ async function measureTurn(runtime, entry, promptCache, turn, progress) {
     const { gpuBytes, gpuLimit, ramBytes, ramLimit, gpuReduced, ramReduced, monitorUnavailable, streamReduced } = cache.stats();
     const { residentLayers, decodeMode } = benchmarkDecode(result, model.layers.length);
     const headMs = tokenMs.length ? tokenMs[0] - (headStart - t0) : null;
-    return { stage, round, variant: variant.id, turn, fresh, reused, batches, phases, result, residentLayers, decodeMode, tokenMs, elapsedMs,
+    return { stage, round, variant: variant.id, turn, fresh, reused, batches, phases, profileError, result, residentLayers, decodeMode, tokenMs, elapsedMs,
         rates: benchmarkRates({ fresh, prefillMs, headMs, tokenMs }), comparison, optimizations,
         cache: { gpuBytes, gpuLimit, ramBytes, ramLimit, gpuReduced, ramReduced, monitorUnavailable, streamReduced } };
 }
 
 export async function runGemmaBenchmark(device, files, options, signal, send) {
-    const { source, repeats, maxTokens, experiment, powerPreference } = options;
+    const { source, repeats, experiment, powerPreference, profile } = options;
+    const micro = source === "micro";
+    // 48 layers plus a tiled vocabulary can encode thousands of passes per
+    // token when streaming is disabled. Cap real-model queries at 16K/phase.
+    const phases = micro ? ["projection"] : ["prefill", "head", "decode"];
+    const profiler = profile ? await createGemmaProfiler(device, phases, source === "model" ? 8 : 1) : null;
+    const info = device.adapterInfo ?? {};
+    const adapter = Object.fromEntries(["vendor", "architecture", "description", "isFallbackAdapter",
+        "subgroupMinSize", "subgroupMaxSize"].map((key) => [key, info[key]]));
+    const common = {
+        started: new Date().toISOString(), browser: navigator.userAgent, adapter, powerPreference,
+        source, repeats, experiment, subgroups: device.features.has("subgroups"),
+        profiling: profiler ? "gpu" : profile ? "host" : "off",
+        maxPassesPerPhase: profiler?.capacity ?? null, defaultStreamWindowBytes: weightUploadWindow / 2,
+    };
+    const prepare = async (cache, gemmaTileLimit) => {
+        const counters = benchmarkCounters(device, cache, profile, profiler);
+        const kernels = await createFlashKernels(device, signal, cache, { gemmaBenchmark: counters, gemmaTileLimit });
+        return { kernels, counters };
+    };
+    try {
+        const run = micro ? (await import("./gemma4-microbenchmark.js")).runGemmaMicrobenchmark : runGenerationBenchmark;
+        await run(device, files, options, signal, send, common, prepare);
+    } finally { profiler?.destroy(); }
+}
+
+async function runGenerationBenchmark(device, files, options, signal, send, common, prepare) {
+    const { source, repeats, maxTokens, experiment } = options;
     if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 512) throw new Error("Choose 1 to 512 output tokens.");
     const synthetic = source !== "model";
     if (!synthetic && !files?.length) throw new Error("Choose a local Gemma GGUF first.");
@@ -176,16 +240,9 @@ export async function runGemmaBenchmark(device, files, options, signal, send) {
     const cache = createWeightCache(device, budget, {
         signal, measureRam: available === null ? undefined : () => availableLocalRam(signal),
     });
-    const counters = benchmarkCounters(device, cache);
-    const kernels = await createFlashKernels(device, signal, cache, {
-        gemmaBenchmark: counters, gemmaTileLimit: synthetic ? 512 : Infinity,
-    });
-    kernels.gemmaAttention = await createGemmaAttention(device, signal);
-    const info = device.adapterInfo ?? {};
-    const adapter = Object.fromEntries(["vendor", "architecture", "description", "isFallbackAdapter",
-        "subgroupMinSize", "subgroupMaxSize"].map((key) => [key, info[key]]));
+    const { kernels, counters } = await prepare(cache, synthetic ? 512 : Infinity);
+    kernels.gemmaAttention = await createGemmaAttention(device, signal, counters.profiler);
     const rowLimit = kernels.gemmaPrefillRows ?? 32;
-    const subgroups = device.features.has("subgroups");
     const { variants, skipped } = benchmarkVariants(experiment, rowLimit, counters.paths.packedFfn);
     const schedule = [...benchmarkSchedule(variants, repeats)];
     const turns = await Promise.all(prompts.map(async ({ turn, chat }) => ({
@@ -193,13 +250,12 @@ export async function runGemmaBenchmark(device, files, options, signal, send) {
     })));
     const total = schedule.length * turns.length;
     const header = {
-        schema: "ds4web-gemma-benchmark/1", started: new Date().toISOString(), browser: navigator.userAgent,
-        source, adapter, powerPreference, subgroups, paths: counters.paths, fileBytes, layers: model.layers.length,
+        ...common, schema: "ds4web-gemma-benchmark/1", paths: counters.paths, fileBytes, layers: model.layers.length,
         quantization: model.quantization, context: model.context,
         ffnGgmlTypes: [...new Set(model.layers.map((l) => l.tensor("ffn_gate").type))],
-        precision: options.half ? "FP16" : "FP32", maxTokens, repeats, experiment, exact: options.exact,
+        precision: options.half ? "FP16" : "FP32", maxTokens, exact: options.exact,
         requestedCache: synthetic ? null : options.weightCache, budget, kvLimit, rowLimit,
-        defaultStreamWindowBytes: weightUploadWindow / 2, variants, skipped, turns, total,
+        variants, skipped, turns, total,
     };
     send({ benchmarkHeader: header });
     const runtime = { counters, cache, kernels, model, options, kvLimit, signal, references: new Map() };

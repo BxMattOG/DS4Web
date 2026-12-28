@@ -17,6 +17,11 @@ const bytes = (n) => n < 1024 ** 2 ? (n / 1024).toFixed(0) + " KiB" : (n / 1024 
 
 function settings(files) {
     const source = value("source"), exact = field("exact").checked;
+    const common = { source, profile: field("profile").checked, repeats: limit("repeats"), powerPreference: value("power") };
+    if (source === "micro") return {
+        ...common, operation: value("operation"), location: value("location"), format: value("format"),
+        batch: Number(value("batch")), experiment: value("sweep"),
+    };
     if (source === "model" && !files.length) throw new Error("Choose your GGUF in the chat window first, or select synthetic weights.");
     function tokens(name) {
         const input = value(name + "-ids").trim();
@@ -28,23 +33,74 @@ function settings(files) {
         throw new Error("Enter " + name + " IDs as a nonempty JSON array of nonnegative integers.");
     }
     return {
-        source, experiment: value("experiment"), powerPreference: value("power"),
-        repeats: limit("repeats"), maxTokens: limit("tokens"), half: value("precision") === "FP16",
+        ...common, experiment: value("experiment"),
+        maxTokens: limit("tokens"), half: value("precision") === "FP16",
         weightCache: { gpuGiB: limit("gpu"), ramGiB: limit("ram") },
         exact, opening: exact ? tokens("opening") : value("opening"),
         assistant: exact ? "" : value("assistant"), followup: exact ? tokens("followup") : value("followup"),
     };
 }
 
+function renderProfile(rows) {
+    const select = field("sample"), table = field("timings");
+    field("breakdown").hidden = !rows[0]?.profile;
+    if (!rows[0]?.profile) return;
+    const previous = select.value;
+    select.replaceChildren(...rows.map((row) =>
+        new Option([row.turn, row.label].filter(Boolean).join(" · "), [row.turn, row.variant].join("/"))));
+    select.value = previous;
+    if (select.selectedIndex < 0) select.selectedIndex = 0;
+    function draw() {
+        const { profile } = rows[select.selectedIndex];
+        const phases = Object.values(profile);
+        table.replaceChildren();
+        const header = table.createTHead().insertRow(), body = table.createTBody();
+        for (const name of ["Median ms", ...Object.keys(profile)]) {
+            const th = document.createElement("th");
+            th.textContent = ({ head: "First score", prefill: "Prefill", decode: "Decode", projection: "Projection" })[name] ?? name;
+            header.append(th);
+        }
+        function line(title, get) {
+            const values = phases.map(get);
+            if (!values.some(Boolean)) return;
+            const row = body.insertRow();
+            row.insertCell().textContent = title;
+            for (const metric of values) {
+                const cell = row.insertCell();
+                cell.textContent = metric ? metric.median.toFixed(3) : "—";
+                if (metric) cell.title = metric.n + " samples";
+            }
+        }
+        line("GPU pass total", (p) => p.passMs);
+        const groups = { qkv: "QKV", attentionKv: "Attention and KV", attentionOutput: "Attention output",
+            ffnGate: "FFN gate", ffnUp: "FFN up and activation", ffnGateUp: "FFN gate and up",
+            ffnDown: "FFN down", vocabulary: "Vocabulary scores", projection: "Other projection" };
+        for (const [key, title] of Object.entries(groups)) line(title, (p) => p.groups[key]);
+        line("Between GPU passes", (p) => p.gapMs);
+        line("Host to first submit", (p) => p.host.firstSubmitMs);
+        line("Host queue writes", (p) => p.host.writeMs);
+        line("Mapped uploads", (p) => p.host.mappedUploadMs);
+        line("Host submissions", (p) => p.host.submitMs);
+        line("Upload queue wait", (p) => p.host.drainWaitMs);
+        line("Readback wait", (p) => p.host.mapWaitMs);
+        line("Stream slot wait", (p) => p.streamWaitMs);
+    }
+    select.onchange = draw;
+    draw();
+}
+
 function render(report) {
     const body = field("body"), notes = field("notes");
-    const rows = benchmarkSummary(report);
+    const rows = benchmarkSummary(report), micro = report.source === "micro";
+    field("micro-head").hidden = field("micro-help").hidden = !micro;
+    field("chat-head").hidden = field("chat-help").hidden = micro;
+    renderProfile(rows);
     field("results").hidden = !rows.length && !report.skipped.length;
     body.replaceChildren();
     notes.textContent = report.skipped.join(" ");
     let last;
-    for (const { turn, label, variant, runs, metrics, idsMatch, maxAbsLogitDiff, notes } of rows) {
-        if (last !== turn) {
+    for (const { turn, label, variant, runs, metrics, idsMatch, maxAbsLogitDiff, maxAbsDiff, notes } of rows) {
+        if (!micro && last !== turn) {
             const trial = report.trials.find((t) => t.turn === turn && t.stage === "measured" && t.variant === "default");
             const heading = document.createElement("th");
             heading.colSpan = 8;
@@ -65,9 +121,12 @@ function render(report) {
             setting.append(caveat);
         }
         row.insertCell().textContent = runs;
-        for (const key of ["prefillTps", "steadyTps", "firstMs", "secondGapMs"]) {
+        const keys = micro ? ["elapsedMs", "rowsPerSecond", "submissions", "streamWindows", "streamWaitMs"]
+            : ["prefillTps", "steadyTps", "firstMs", "secondGapMs"];
+        for (const key of keys) {
             const metric = metrics[key], cell = row.insertCell();
-            cell.textContent = metric ? metric.median.toFixed(2) : "—";
+            const digits = ["submissions", "streamWindows"].includes(key) && Number.isInteger(metric?.median) ? 0 : 2;
+            cell.textContent = metric ? metric.median.toFixed(digits) : "—";
             if (metric?.changePct !== undefined) {
                 const change = document.createElement("small");
                 change.textContent = (metric.changePct > 0 ? "+" : "") + metric.changePct.toFixed(1) + "%";
@@ -75,9 +134,10 @@ function render(report) {
             }
             if (metric) cell.title = `${metric.min.toFixed(2)} – ${metric.max.toFixed(2)} (${metric.n} samples)`;
         }
-        row.insertCell().textContent = maxAbsLogitDiff ? maxAbsLogitDiff.toExponential(2) : "0";
-        row.insertCell().textContent = idsMatch ? "Match" : "Differ";
-        if (!idsMatch) row.classList.add("warning");
+        const difference = micro ? maxAbsDiff : maxAbsLogitDiff;
+        row.insertCell().textContent = difference ? difference.toExponential(2) : "0";
+        if (!micro) row.insertCell().textContent = idsMatch ? "Match" : "Differ";
+        if (micro ? difference > 0 : !idsMatch) row.classList.add("warning");
     }
 }
 
@@ -86,7 +146,30 @@ export function setupGemmaBenchmark(run, fileInput) {
     const status = field("status"), stop = field("stop"), save = field("export"), progress = field("progress");
     let report, cancel, initialized = false;
     function refresh() {
-        field("hint").textContent = hints[value("experiment")];
+        const micro = value("source") === "micro";
+        field("micro").hidden = field("micro-sweep").hidden = field("batch-field").hidden = !micro;
+        field("generation-sweep").hidden = field("token-field").hidden = field("tokens").disabled = micro;
+        field("prompts").hidden = field("precision-field").hidden = micro;
+        field("profile-info").hidden = !field("profile").checked;
+        if (micro) {
+            field("batch").disabled = value("operation") === "vocabulary";
+            if (field("batch").disabled) field("batch").value = "1";
+            const sweep = field("sweep");
+            sweep.querySelector('[value="stream"]').disabled = value("location") === "gpu";
+            sweep.querySelector('[value="packed"]').disabled = Number(value("batch")) < 8;
+            if (sweep.selectedOptions[0]?.disabled) sweep.value = "default";
+            field("size").textContent = "Generating dimensions…";
+            import("./gemma4-microbenchmark.js").then(({ projectionPlan }) => {
+                if (value("source") !== "micro") return;
+                const { matrices, weightBytes } = projectionPlan(settings(fileInput.files));
+                const shape = matrices.map((m) => m.columns + " × " + m.rows).join(", ");
+                field("size").textContent = shape + " · " + bytes(weightBytes) +
+                    " of generated weights plus temporary buffers. No GGUF required. Use RAM for streaming tests and at least 8 rows for packed comparisons.";
+            }).catch(() => { field("size").textContent = "Could not estimate projection size."; });
+        }
+        field("hint").textContent = micro && value("sweep") === "stream"
+            ? "Compare the default 16 MiB stream window with 4 MiB, 8 MiB and streaming off."
+            : hints[value(micro ? "sweep" : "experiment")];
         field("cache").hidden = field("gpu").disabled = field("ram").disabled = value("source") !== "model";
         field("ids").hidden = !field("exact").checked;
         field("text").hidden = field("exact").checked;
@@ -139,7 +222,14 @@ export function setupGemmaBenchmark(run, fileInput) {
                     const gpu = [adapter.vendor, adapter.architecture].filter(Boolean).join(" ") || "Unknown adapter";
                     field("device").hidden = false;
                     const weights = header.source === "model" ? header.quantization : "Synthetic " + header.source;
-                    field("device").textContent = `${gpu} · ${weights} · ${precision} KV · ${bytes(budget.gpuLimit)} GPU · ${bytes(budget.ramLimit)} RAM · default up to ${rowLimit} rows`;
+                    const workload = header.source === "micro"
+                        ? [field("operation").selectedOptions[0].textContent, header.format,
+                            header.batch + (header.batch === 1 ? " input row" : " input rows"),
+                            bytes(header.weightBytes) + " " + header.location.toUpperCase()]
+                        : [weights, precision + " KV", bytes(budget.gpuLimit) + " GPU", bytes(budget.ramLimit) + " RAM", "default up to " + rowLimit + " rows"];
+                    if (header.profiling === "gpu") workload.push("GPU timestamps enabled");
+                    if (header.profiling === "host") workload.push("GPU timestamps unavailable, host timings only");
+                    field("device").textContent = [gpu, ...workload].join(" · ");
                     progress.max = header.total;
                     progress.value = 0;
                     render(report);
@@ -153,7 +243,8 @@ export function setupGemmaBenchmark(run, fileInput) {
             finish(_usage, error, state) {
                 progress.hidden = stop.hidden = true;
                 if (report) report.status = state === "pass" ? "complete" : state === "stopped" ? "stopped" : "failed";
-                status.textContent = error ?? `Complete. All ${report.total} turns finished.`;
+                const unit = report?.source === "micro" ? "trials" : "turns";
+                status.textContent = error ?? `Complete. All ${report.total} ${unit} finished.`;
                 if (error && !report?.trials.length) field("settings").open = true;
             },
         });

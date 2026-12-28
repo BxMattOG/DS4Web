@@ -133,7 +133,78 @@ function caveats(variant, trials, baseline) {
     return notes;
 }
 
-export function benchmarkSummary({ variants, turns, trials }) {
+function profileSummary(group, notes) {
+    if (group.some((t) => t.profileError)) notes.push("GPU timing unavailable");
+    if (!Object.values(group[0].phases).some((p) => p.host)) return;
+    const profile = {};
+    let incomplete = false, rounded = false;
+    for (const name of Object.keys(group[0].phases)) {
+        const phases = group.map((t) => t.phases[name]).filter(Boolean);
+        const host = Object.fromEntries(["firstSubmitMs", "writeMs", "mappedUploadMs", "submitMs", "mapWaitMs", "drainWaitMs"].map((key) =>
+            [key, stats(phases.map((p) => p.host[key]))]));
+        const stamps = phases.map((p) => p.gpu).filter(Boolean);
+        const complete = stamps.filter((p) => !p.invalid && !p.skipped);
+        if (stamps.length !== complete.length) incomplete = true;
+        if (stamps.some((p) => p.zero)) rounded = true;
+        const keys = new Set(complete.flatMap((p) => Object.keys(p.groups)));
+        const groups = Object.fromEntries([...keys].map((key) =>
+            [key, stats(complete.map((p) => p.groups[key]?.ms))]));
+        profile[name] = { host, groups, passMs: stats(complete.map((p) => p.passMs)),
+            gapMs: stats(complete.map((p) => p.gapMs)), streamWaitMs: stats(phases.map((p) => p.streamWaitMs)) };
+    }
+    if (incomplete) notes.push("Incomplete GPU samples excluded");
+    if (rounded) notes.push("Some GPU timestamps rounded to zero");
+    return profile;
+}
+
+function relativeMetrics(samples, defaults) {
+    const metrics = {};
+    for (const key of Object.keys(samples[0])) {
+        const metric = stats(samples.map((s) => s[key]));
+        const reference = defaults?.[key]?.median;
+        if (metric && reference) metric.changePct = (metric.median / reference - 1) * 100;
+        metrics[key] = metric;
+    }
+    return metrics;
+}
+
+function projectionSummary({ variants, trials }) {
+    const rows = [];
+    const measured = trials.filter((t) => t.stage === "measured");
+    const baseline = measured.filter((t) => t.variant === "default");
+    let defaults;
+    for (const variant of variants) {
+        const group = measured.filter((t) => t.variant === variant.id);
+        if (!group.length) continue;
+        const notes = [];
+        const metrics = relativeMetrics(group.map(({ elapsedMs, rowsPerSecond, phases: { projection: p } }) => ({
+            elapsedMs, rowsPerSecond, submissions: p.submissions, streamWindows: p.streamWindows,
+            streamWaitMs: p.streamWaitMs, uploadBytes: p.uploadBytes, readbacks: p.readbacks,
+        })), defaults);
+        if (variant.id === "default") defaults = metrics;
+        if (variant.streamWindowBytes !== undefined && !baseline.some((t) => t.phases.projection.streamBytes)) {
+            notes.push("No baseline streaming");
+        } else if (variant.streamWindowBytes > 0 && metrics.streamWindows.median === defaults.streamWindows.median) {
+            notes.push("Same stream window count");
+        }
+        if (group.some((t) => t.streamReduced)) notes.push("Streaming fallback");
+        if (variant.packedRows) {
+            const kernel = "packed" + variant.packedRows;
+            if (!group.some((t) => t.phases.projection.projections[kernel])) notes.push("Requested kernel inactive");
+            else if (baseline.every((t) => {
+                const used = t.phases.projection.projections;
+                return used[kernel] && Object.keys(used).length === 1;
+            })) notes.push("Same packed kernel");
+        }
+        rows.push({ variant: variant.id, label: variant.label, runs: group.length, metrics, notes,
+            maxAbsDiff: Math.max(...group.map((t) => t.maxAbsDiff)), profile: profileSummary(group, notes) });
+    }
+    return rows;
+}
+
+export function benchmarkSummary(report) {
+    if (report.source === "micro") return projectionSummary(report);
+    const { variants, turns, trials } = report;
     const rows = [];
     for (const { turn } of turns) {
         const measured = trials.filter((t) => t.stage === "measured" && t.turn === turn);
@@ -142,17 +213,13 @@ export function benchmarkSummary({ variants, turns, trials }) {
         for (const variant of variants) {
             const group = measured.filter((t) => t.variant === variant.id);
             if (!group.length) continue;
-            const metrics = Object.fromEntries(Object.keys(group[0].rates).map((name) =>
-                [name, stats(group.map((t) => t.rates[name]))]));
+            const metrics = relativeMetrics(group.map((t) => t.rates), defaults);
             if (variant.id === "default") defaults = metrics;
-            else for (const [key, metric] of Object.entries(metrics)) {
-                const reference = defaults?.[key]?.median;
-                if (metric && reference) metric.changePct = (metric.median / reference - 1) * 100;
-            }
+            const notes = caveats(variant, group, baseline);
             rows.push({ turn, variant: variant.id, label: variant.label, runs: group.length, metrics,
                 maxAbsLogitDiff: Math.max(...group.map((t) => t.comparison.maxAbsLogitDiff)),
                 maxAbsHiddenDiff: Math.max(...group.map((t) => t.comparison.maxAbsHiddenDiff)),
-                idsMatch: group.every((t) => t.comparison.idsMatch), notes: caveats(variant, group, baseline) });
+                idsMatch: group.every((t) => t.comparison.idsMatch), notes, profile: profileSummary(group, notes) });
         }
     }
     return rows;

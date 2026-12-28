@@ -72,6 +72,7 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
     const { shape, head } = model, { embedding, hidden, heads, widths, vocab, epsilon } = shape;
     const plan = await planGemmaResident(model, allHistories, total, device.limits, cache, pipelines.tileRows);
     const { parameters } = pipelines;
+    const profile = pipelines.benchmark?.profiler;
     parameters.checkBudget();
     if (!plan) {
         onOptimization?.("Using paged decode. The first layer needs cached Q4_0/Q8_0 weights and space for GPU KV.");
@@ -233,7 +234,9 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                     project(mix, projected),
                     normalize(residual, projected, x, postAttn),
                     normalize(norm, x, normalized, ffnScale),
-                    project(normalized, gate), project(normalized, up, !subgroup), ...(activate ? [activate] : []),
+                ];
+                const gateStep = project(normalized, gate), upStep = project(normalized, up, !subgroup);
+                const down = [
                     project(gate, projected),
                     normalize(residual, projected, x, postFfn, layerParams),
                 ];
@@ -297,8 +300,9 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                 prepare(history.end);
                 blocks.push({
                     prepare,
-                    dispatch(pass, weights, position) {
+                    dispatch(pass, weights, position, encoder) {
                         for (const step of before) step(pass, weights);
+                        if (profile) pass = profile.begin(encoder, "attentionKv", pass);
                         current.write(pass);
                         if (tiled && (position >= tileThreshold || pages.length > 1)) {
                             if (window) current.partial(pass, heads, Math.ceil(Math.min(position + 1, window) / tileRows));
@@ -310,7 +314,16 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                             for (const page of pages) page.partial(pass);
                             merge(pass);
                         } else current.attend(pass);
+                        if (profile) pass = profile.begin(encoder, "attentionOutput", pass);
                         for (const step of after) step(pass, weights);
+                        if (profile) pass = profile.begin(encoder, "ffnGate", pass);
+                        gateStep(pass, weights);
+                        if (profile) pass = profile.begin(encoder, "ffnUp", pass);
+                        upStep(pass, weights);
+                        activate?.(pass);
+                        if (profile) pass = profile.begin(encoder, "ffnDown", pass);
+                        for (const step of down) step(pass, weights);
+                        return pass;
                     },
                     read(encoder, position, target, prefixBytes) {
                         const slot = window ? position % current.rows : position - current.first;
@@ -371,10 +384,15 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                 for (let first = 0; first < blocks.length; first += 8) {
                     signal?.throwIfAborted();
                     const end = Math.min(first + 8, blocks.length), last = end === blocks.length;
-                    const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
+                    const encoder = device.createCommandEncoder();
+                    let pass = profile?.begin(encoder, "qkv") ?? encoder.beginComputePass();
                     if (first === 0) readEmbedding?.(pass);
-                    for (let i = first; i < end; i++) blocks[i].dispatch(pass, weights, position);
+                    for (let i = first; i < end; i++) {
+                        if (profile && i !== first) pass = profile.begin(encoder, "qkv", pass);
+                        pass = blocks[i].dispatch(pass, weights, position, encoder);
+                    }
                     if (last) {
+                        if (profile && full) pass = profile.begin(encoder, "vocabulary", pass);
                         for (const step of finish) step(pass, weights);
                         if (score !== output) pick(pass);
                         reduce?.(pass);

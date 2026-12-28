@@ -502,7 +502,7 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
     return gemma ? { reports: summary, usage: result } : summary;
 }
 
-async function requestProbeDevice(generation, generationSelfTest, powerPreference = "high-performance") {
+async function requestProbeDevice(generation, generationSelfTest, powerPreference = "high-performance", profile = false) {
     if (!navigator.gpu) {
         throw new Error("WebGPU is unavailable. Use a WebGPU-enabled browser over localhost or HTTPS.");
     }
@@ -515,12 +515,23 @@ async function requestProbeDevice(generation, generationSelfTest, powerPreferenc
     const useSubgroups = (generation || generationSelfTest === "gemma") &&
         info?.subgroupMinSize === 32 && info.subgroupMaxSize === 32 &&
         adapter.features.has("subgroups") && navigator.gpu.wgslLanguageFeatures?.has("subgroup_id");
-    const device = await adapter.requestDevice({ requiredFeatures: useSubgroups ? ["subgroups"] : [] });
+    const requiredFeatures = useSubgroups ? ["subgroups"] : [];
+    if (profile && adapter.features.has("timestamp-query")) {
+        try {
+            const device = await adapter.requestDevice({ requiredFeatures: [...requiredFeatures, "timestamp-query"] });
+            return { device, label };
+        } catch {
+            // A request can consume its adapter even on failure. Retry once
+            // with a fresh adapter and the ordinary inference features.
+            return requestProbeDevice(generation, generationSelfTest, powerPreference);
+        }
+    }
+    const device = await adapter.requestDevice({ requiredFeatures });
     return { device, label };
 }
 
 async function runProbe({ file, files, name, layer, generation, generationSelfTest, benchmark }, signal, session) {
-    const gpu = session?.gpu ?? await requestProbeDevice(generation || benchmark, generationSelfTest, benchmark?.powerPreference);
+    const gpu = session?.gpu ?? await requestProbeDevice(generation || benchmark, generationSelfTest, benchmark?.powerPreference, benchmark?.profile);
     const { device, label } = gpu;
     if (session && !session.gpu) {
         session.gpu = gpu;

@@ -467,7 +467,8 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
         bindings.push(kv);
         const projected = scratch("projected", outBytes, storage | (layer ? 0 : GPUBufferUsage.COPY_SRC));
         const scales = fixed.qk(options.owner, qNorm, kNorm);
-        const pass = encoder.beginComputePass();
+        const profile = pipelines.benchmark?.profiler;
+        let pass = profile?.begin(encoder, "qkv") ?? encoder.beginComputePass();
         const project = (index, from, to) => {
             const plan = plans[index];
             encodeGemmaProjection(device, pass, plan, from, to, fixed.uniform(plan.shape), spans(plan),
@@ -481,11 +482,13 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
         project(0, normalized, q);
         project(1, normalized, k);
         if (v !== k) project(2, normalized, v);
+        if (profile) pass = profile.begin(encoder, "attentionKv", pass);
         run(pass, writeQkv, { 3: normParams,
             4: q, 5: k, 6: v, 7: scales, 8: phaseBuffer(rotation), 9: query, 10: kv.buffer,
             11: fixed.uniform(Uint32Array.of(width, qHeads, heads, window)),
             12: upload(Uint32Array.of(end, kv.slot, 0, 0), uniform) }, qHeads + 2 * heads, batch);
         run(pass, attend, [kv.buffer, query, mix, upload(Uint32Array.of(width, qHeads, heads, kv.base), uniform)], qHeads, batch);
+        if (profile) pass = profile.begin(encoder, "attentionOutput", pass);
         project(attentionOut, mix, projected);
         if (layer) {
             normalize(layer.residual, projected, layer.postAttn, act);
@@ -494,6 +497,7 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
             const gate = scratch("gate", elements * 4);
             const g = plans[attentionOut + 1], u = plans[attentionOut + 2];
             if (layer.packedGateUp && g.tensor.type === Q4_0 && u.tensor.type === Q4_0) {
+                if (profile) pass = profile.begin(encoder, "ffnGateUp", pass);
                 pipelines.benchmark?.projection("intelGateUp", g.tiles);
                 const params = fixed.uniform(g.shape), gateSpans = spans(g);
                 for (let i = 0; i < g.tiles; i++) {
@@ -510,10 +514,13 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
                 }
             } else {
                 const up = u.gated ? gate : scratch("up", elements * 4);
+                if (profile) pass = profile.begin(encoder, "ffnGate", pass);
                 project(attentionOut + 1, normalized, gate);
+                if (profile) pass = profile.begin(encoder, "ffnUp", pass);
                 project(attentionOut + 2, normalized, up);
                 if (!u.gated) run(pass, layer.gelu, { 0: up, 2: gate }, Math.ceil(elements / 128));
             }
+            if (profile) pass = profile.begin(encoder, "ffnDown", pass);
             project(attentionOut + 3, gate, projected);
             normalize(layer.residual, projected, layer.postFfn, act,
                 fixed.uniform(Float32Array.of(epsilon, layer.factor, 0, 0)));
@@ -771,7 +778,8 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
                         const copyResult = copyOffset !== undefined, resultBytes = batch * rows * 4;
                         const params = uploadUniform(shape), offsets = uploadUniform(spans());
                         const command = (first, last, weightAt) => {
-                            const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
+                            const encoder = device.createCommandEncoder();
+                            const pass = benchmark?.profiler?.begin(encoder, tensor) ?? encoder.beginComputePass();
                             encodeGemmaProjection(device, pass, plan, from, to, params, offsets, batch,
                                 offsetStride, first, last, weightAt, grid);
                             pass.end();
@@ -829,7 +837,9 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
                                 i++;
                             }
                             if (queued >= weightUploadWindow && !(copyResult && i === tiles)) {
-                                await device.queue.onSubmittedWorkDone();
+                                const done = device.queue.onSubmittedWorkDone();
+                                if (benchmark?.drain) await benchmark.drain(done);
+                                else await done;
                                 queued = 0;
                             }
                         }
@@ -842,7 +852,8 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
                         await project(plans[1], input, up);
                         signal?.throwIfAborted();
                         if (geluPipeline) {
-                            const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
+                            const encoder = device.createCommandEncoder();
+                            const pass = benchmark?.profiler?.begin(encoder, "ffnUp") ?? encoder.beginComputePass();
                             pass.setPipeline(geluPipeline);
                             pass.setBindGroup(0, device.createBindGroup({ layout: geluPipeline.getBindGroupLayout(0), entries: [
                                 { binding: 0, resource: { buffer: up } }, { binding: 2, resource: { buffer: gate } },

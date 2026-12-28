@@ -443,12 +443,13 @@
           <summary>Experiment settings</summary>
           <fieldset class="stack" data-lock>
             <div class="fields">
-              <label>Weights
+              <label>Workload
                 <select id="benchmark-source">
                   <option value="model">Selected GGUF</option>
                   <option value="partial">Synthetic · partial</option>
                   <option value="full">Synthetic · full</option>
                   <option value="paged">Synthetic · paged</option>
+                  <option value="micro">12B projection test</option>
                 </select>
               </label>
               <label>GPU preference
@@ -457,7 +458,7 @@
                   <option value="low-power">Low power</option>
                 </select>
               </label>
-              <label>Compare with default
+              <label id="benchmark-generation-sweep">Compare with default
                 <select id="benchmark-experiment">
                   <option value="stream">Weight streaming</option>
                   <option value="batch">Prefill batch size</option>
@@ -469,6 +470,34 @@
                   <option value="default">Default only</option>
                 </select>
               </label>
+              <label id="benchmark-micro-sweep" hidden>Compare with default
+                <select id="benchmark-sweep">
+                  <option value="stream">Weight streaming</option>
+                  <option value="packed">Packed projections</option>
+                  <option value="default">Default only</option>
+                </select>
+              </label>
+            </div>
+            <div class="stack" id="benchmark-micro" hidden>
+              <div class="fields">
+                <label>Projection
+                  <select id="benchmark-operation">
+                    <option value="gate">FFN gate</option>
+                    <option value="down">FFN down</option>
+                    <option value="ffn">Full FFN block</option>
+                    <option value="slidingQkv">Sliding QKV</option>
+                    <option value="globalQkv">Global QK</option>
+                    <option value="slidingOutput">Sliding attention output</option>
+                    <option value="globalOutput">Global attention output</option>
+                    <option value="vocabulary">Vocabulary scores</option>
+                  </select>
+                </label>
+                <label>Format<select id="benchmark-format"><option>Q4_0</option><option>Q8_0</option></select></label>
+                <label>Warm weights
+                  <select id="benchmark-location"><option value="ram">Stream from RAM</option><option value="gpu">Resident on GPU</option></select>
+                </label>
+              </div>
+              <p class="quiet" id="benchmark-size"></p>
             </div>
             <p class="quiet" id="benchmark-hint"></p>
             <div class="fields" id="benchmark-cache">
@@ -477,10 +506,17 @@
             </div>
             <div class="fields">
               <label>Measured runs per setting<input id="benchmark-repeats" type="number" min="1" max="20" value="3" required></label>
-              <label>Max output tokens<input id="benchmark-tokens" type="number" min="1" max="512" value="8" required></label>
-              <label>KV precision<select id="benchmark-precision"><option>FP32</option><option>FP16</option></select></label>
+              <label id="benchmark-batch-field" hidden>Input rows
+                <select id="benchmark-batch">
+                  <option value="1">1 · decode</option><option>8</option><option>32</option><option>48</option><option>64</option><option>96</option>
+                </select>
+              </label>
+              <label id="benchmark-token-field">Max output tokens<input id="benchmark-tokens" type="number" min="1" max="512" value="8" required></label>
+              <label id="benchmark-precision-field">KV precision<select id="benchmark-precision"><option>FP32</option><option>FP16</option></select></label>
             </div>
-            <details>
+            <label class="inline"><input id="benchmark-profile" type="checkbox"> Profile GPU passes and host calls</label>
+            <p class="quiet" id="benchmark-profile-info" hidden>Profiling separates fused passes and can change throughput. Browsers without GPU timestamps still report host timings.</p>
+            <details id="benchmark-prompts">
               <summary>Prompts and exact token replay</summary>
               <div class="stack">
                 <label class="inline"><input id="benchmark-exact" type="checkbox"> Use complete prompt token IDs</label>
@@ -496,7 +532,7 @@
                 </div>
               </div>
             </details>
-            <p class="quiet">Greedy text generation. One cold default run and one warm-up per setting precede the measurements. The benchmark releases warm chat weights and leaves the conversation intact. All experiments can take a long time.</p>
+            <p class="quiet">One cold default run and one warm-up per setting precede the measurements. The benchmark releases warm chat weights and leaves the conversation intact. All experiments can take a long time.</p>
           </fieldset>
         </details>
         <div class="row">
@@ -510,12 +546,25 @@
         <section class="stack" id="benchmark-results" hidden>
           <div class="table-wrap" tabindex="0" role="region" aria-label="Measured medians">
             <table>
-              <thead><tr><th>Setting</th><th>Runs</th><th>Prefill<br>tok/s</th><th>Steady<br>tok/s</th><th>First<br>ms</th><th>Gap<br>ms</th><th>Max logit Δ</th><th>Greedy IDs</th></tr></thead>
+              <thead>
+                <tr id="benchmark-micro-head" hidden><th>Setting</th><th>Runs</th><th>Wall<br>ms</th><th>Rows/s</th><th>Submits</th><th>Windows</th><th>Slot wait<br>ms</th><th>Max Δ</th></tr>
+                <tr id="benchmark-chat-head"><th>Setting</th><th>Runs</th><th>Prefill<br>tok/s</th><th>Steady<br>tok/s</th><th>First<br>ms</th><th>Gap<br>ms</th><th>Max logit Δ</th><th>Greedy IDs</th></tr></thead>
               <tbody id="benchmark-body"></tbody>
             </table>
           </div>
-          <p class="quiet">Medians exclude startup and warm-up. Percentages show changes from the default for each turn. Higher tok/s and lower ms are better. Steady decode starts at token two. Gap measures the delay from token one to two. Logit differences use the first output distribution.</p>
+          <p class="quiet" id="benchmark-micro-help" hidden>Medians exclude startup and warm-up. Wall time includes transfers and output mapping. Max Δ compares every output value with the warmed default. Rows/s measures an isolated operation.</p>
+          <p class="quiet" id="benchmark-chat-help">Medians exclude startup and warm-up. Percentages show changes from the default for each turn. Higher tok/s and lower ms are better. Steady decode starts at token two. Gap measures the delay from token one to two. Logit differences use the first output distribution.</p>
           <div class="quiet" id="benchmark-notes"></div>
+          <details id="benchmark-breakdown" hidden open>
+            <summary>Timing breakdown</summary>
+            <div class="stack">
+              <label>Measured setting<select id="benchmark-sample"></select></label>
+              <div class="table-wrap" tabindex="0" role="region" aria-label="Profile medians in milliseconds">
+                <table id="benchmark-timings"></table>
+              </div>
+              <p class="quiet">Times are medians in milliseconds. Host waits can overlap GPU work. Gaps include transfers and other work outside compute passes. Incomplete GPU samples are excluded.</p>
+            </div>
+          </details>
         </section>
         <p class="quiet">JSON includes device, browser, prompt hashes, timings and counters. Prompt text, token IDs, model filenames and weights stay out of the report.</p>
       </form>
