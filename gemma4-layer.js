@@ -42,7 +42,7 @@ export function gemmaGreedyToken(row, { shape: { softcap }, suppressed }) {
     let best = -1, rawMax = -Infinity, cappedMax = -Infinity;
     for (let id = 0; id < row.length; id++) {
         const value = row[id];
-        if (!Number.isFinite(value)) throw new Error("Nonfinite Gemma resident decode result.");
+        if (!Number.isFinite(value)) throw new Error("Nonfinite Gemma output score.");
         if (value <= rawMax || mask.has(id)) continue;
         rawMax = value;
         // The cap is monotone, but rounding it to f32 can turn a higher raw logit into a tie.
@@ -198,6 +198,7 @@ export function createGemmaDecoder(kernels, model, targetHistory, half = false) 
         }
         return down.map((x, i) => add(residuals[i], rms(x, postFfn, epsilon)).map((value) => value * factor));
     }
+    const outputTensor = () => head.tensor(model.tied ? "token_embd" : "output");
     return {
         histories, block, prefillGroup: !targetHistory && kernels.gemmaPrefillLayers ? prefillGroup : null,
         async begin(id, media) {
@@ -211,8 +212,9 @@ export function createGemmaDecoder(kernels, model, targetHistory, half = false) 
             const norm = await head.vector("output_norm");
             return rows.map((row) => rms(row, norm, epsilon));
         },
+        greedy: kernels.gemmaGreedyHead ? (row) => kernels.gemmaGreedyHead(outputTensor(), row, model) : null,
         async logits(rows) {
-            const out = await kernels.gemmaMatvec(head.tensor(model.tied ? "token_embd" : "output"), rows);
+            const out = await kernels.gemmaMatvec(outputTensor(), rows);
             return out.map((row) => filterGemmaLogits(row, model));
         },
         commit(position) {

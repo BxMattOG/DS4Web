@@ -186,10 +186,9 @@ export async function generateGemma(kernels, model, {
         }
         return rows;
     }
-    async function output(rows, stage, current, count) {
+    function reportHead(stage, current, count) {
         signal?.throwIfAborted();
         onProgress?.({ stage, current, total: count, layer: model.layers.length, layers: model.layers.length });
-        return decoder.logits(rows);
     }
     const handoff = !draft && !gemmaMedia.length && maxTokens > 1 && Boolean(kernels.gemmaResident);
     let prefillKv, decodeKv, completed = false;
@@ -238,6 +237,16 @@ export async function generateGemma(kernels, model, {
     let generated = 0, residentSteps = 0, residentPairs = 0, residentKernel, reason = "length", pending, resident;
     let partialSteps = 0, partialLayers = 0;
     let chainGreedy = temperature === 0;
+    async function score(row, stage, current, count) {
+        reportHead(stage, current, count);
+        const capture = stage === "prefill" && onPromptLogits;
+        if (temperature === 0 && !capture && decoder.greedy) {
+            pending = await decoder.greedy(row);
+        } else {
+            [logits] = await decoder.logits([row]);
+            if (capture) capture(logits);
+        }
+    }
     function emit(id) {
         generated++;
         replyIds?.push(id);
@@ -258,8 +267,7 @@ export async function generateGemma(kernels, model, {
             if (saveEnd === position) await saveCheckpoint(hidden);
             else if (!saveEnd) onCheckpoint?.("Disk KV checkpoint skipped: this prefix exceeds the 256 MiB disk limit.");
         }
-        [logits] = await output([hidden], "prefill", ids.length, ids.length);
-        onPromptLogits?.(logits);
+        await score(hidden, "prefill", ids.length, ids.length);
         while (generated < maxTokens) {
             signal?.throwIfAborted();
             const id = pending ?? sample(logits);
@@ -315,7 +323,8 @@ export async function generateGemma(kernels, model, {
                             if (row !== null) {
                                 const layers = resident.prefixLayers;
                                 const rows = await evaluate([id], position, "decode", generated + 1, maxTokens, { row, layers });
-                                [logits] = await output(await decoder.features(rows), "decode", generated + 1, maxTokens);
+                                const [feature] = await decoder.features(rows);
+                                await score(feature, "decode", generated + 1, maxTokens);
                                 decoder.commit(++position);
                                 partialSteps++;
                                 partialLayers = layers;
@@ -366,13 +375,14 @@ export async function generateGemma(kernels, model, {
             const stage = draft ? "verify" : "decode";
             const rows = await evaluate(pair ? [id, proposal] : [id], position, stage, generated + 1, maxTokens);
             const features = await decoder.features(rows);
-            const next = await output(features, stage, generated + 1, maxTokens);
             if (!draft) {
                 [hidden] = features;
-                [logits] = next;
+                await score(hidden, stage, generated + 1, maxTokens);
                 decoder.commit(++position);
                 continue;
             }
+            reportHead(stage, generated + 1, maxTokens);
+            const next = await decoder.logits(features);
             const chosen = sample(next[0]);
             if (chosen === proposal) stats.accepted++;
             if (pair && chosen === proposal) {

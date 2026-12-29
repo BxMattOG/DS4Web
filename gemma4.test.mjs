@@ -210,7 +210,85 @@ test("Gemma resident capacity budgets the full global history but only the live 
     assert.equal(small.capacity * 4 * histories[0].stride, 4 * 1024 ** 2);
 });
 
-test("resident greedy Gemma preserves the full softcap ordering, suppression and rounded ties", () => {
+test("Gemma greedy scoring accepts ID zero, stops on EOS and preserves output progress", async () => {
+    const { file, shape } = makeGemmaFixture();
+    const model = await loadModel(file, shape), output = model.head.tensor("token_embd");
+    const emitted = [], stages = [], ids = [0, model.specialIds[1]];
+    const kernels = {
+        gemmaMatvec(tensor, rows) {
+            assert.notEqual(tensor, output);
+            return rows.map(() => new Float32Array(tensor.rows));
+        },
+        gemmaAttention: (queries) => queries,
+        gemmaGreedyHead(tensor, row, owner) {
+            assert.equal(tensor, output);
+            assert.equal(row.length, shape.embedding);
+            assert.equal(owner, model);
+            return ids.shift();
+        },
+    };
+    const options = { messages: [{ role: "user", content: "hello" }], maxTokens: 3, promptCache: {},
+        onToken({ id }) { emitted.push(id); },
+        onProgress({ stage, layer, layers }) { if (layer === layers) stages.push(stage); } };
+    const result = await generateGemma(kernels, model, options);
+    assert.deepEqual(emitted, [0]);
+    assert.deepEqual(stages, ["prefill", "decode"]);
+    assert.equal(result.reason, "eos");
+
+    ids.push(model.specialIds[1]);
+    const repeat = await generateGemma(kernels, model, options);
+    assert.equal(repeat.reusedPromptTokens, result.promptTokens);
+    assert.equal(repeat.generated, 0);
+    assert.equal(repeat.reason, "eos");
+
+    const controller = new AbortController();
+    kernels.gemmaGreedyHead = () => { controller.abort(); return 0; };
+    await assert.rejects(generateGemma(kernels, model, { ...options, signal: controller.signal }), { name: "AbortError" });
+    assert.deepEqual(emitted, [0]);
+});
+
+test("Gemma keeps full prompt logits on request and full sampled rows at positive temperature", async () => {
+    const { file, shape } = makeGemmaFixture();
+    const model = await loadModel(file, shape), output = model.head.tensor("token_embd");
+    const token = model.tokens.indexOf("!"), [suppressed] = model.suppressed;
+    const calls = [];
+    let draws = 0, captured;
+    const kernels = {
+        gemmaMatvec(tensor, rows) {
+            if (tensor !== output) return rows.map(() => new Float32Array(tensor.rows));
+            calls.push("full");
+            const row = new Float32Array(tensor.rows);
+            row[suppressed] = 100;
+            row[token] = 30;
+            return [row];
+        },
+        gemmaGreedyHead() { calls.push("greedy"); return token; },
+        gemmaAttention: (queries) => queries,
+    };
+    const options = { messages: [{ role: "user", content: "hello" }], maxTokens: 2,
+        random() { draws++; return 0.4; }, onToken({ id }) { assert.equal(id, token); } };
+    await generateGemma(kernels, model, { ...options, onPromptLogits(row) { captured = row; } });
+    assert.equal(captured.length, shape.vocab);
+    assert.equal(captured[suppressed], -Infinity);
+    assert.equal(captured[token], Math.fround(30 * Math.tanh(1)));
+    assert.deepEqual(calls, ["full", "greedy"]);
+    assert.equal(draws, 0);
+    calls.length = 0;
+    await generateGemma(kernels, model, { ...options, temperature: 0.7 });
+    assert.deepEqual(calls, ["full", "full"]);
+    assert.equal(draws, 2);
+});
+
+test("Gemma greedy scoring uses a separate output matrix when supplied", async () => {
+    const { file, shape } = makeGemmaFixture();
+    const model = await loadModel(file, shape);
+    const decoder = createGemmaDecoder({ gemmaGreedyHead: (tensor) => tensor }, {
+        ...model, tied: false, head: { tensor: (name) => name },
+    });
+    assert.equal(await decoder.greedy(new Float32Array(shape.embedding)), "output");
+});
+
+test("Gemma greedy scoring preserves the full softcap ordering, suppression and rounded ties", () => {
     for (const [raw, suppressed, softcap, expected] of [
         [[-8, 1, 2], [], 30, 2],
         [[9, 2, 2], [0], 30, 1],
