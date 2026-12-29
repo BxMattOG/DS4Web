@@ -194,6 +194,15 @@
             </div>
             <label class="inline"><input id="mistral-mtp" type="checkbox"> Mistral 5 speculative decoding (MTP)</label>
             <label>Gemma MTP assistant GGUF (optional) <input id="gemma-assistant" type="file" accept=".gguf"></label>
+            <label>Gemma reply KV (experimental)
+              <select id="gemma-reply-kv" aria-describedby="gemma-reply-hint">
+                <option value="off">Off (standard chat)</option>
+                <option value="exact">Reuse exact matches only</option>
+                <option value="markers">Keep markers and reuse matches</option>
+                <option value="markers-only">Keep markers without reuse (control)</option>
+              </select>
+            </label>
+            <p id="gemma-reply-hint">Text chat without an MTP assistant. Keeping empty thought markers changes the prompt and can change answers. It applies only with Thinking mode off. Check Diagnostics for reused reply tokens.</p>
             <label class="inline"><input id="gemma-half-kv" type="checkbox"> Use FP16 for Gemma KV memory and checkpoints</label>
             <p>Halves KV storage. Rounding can change generated text. Leave off for full precision.</p>
             <label class="inline"><input id="gemma-kv" type="checkbox"> Save and reuse a text prompt KV checkpoint on this device</label>

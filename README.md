@@ -33,6 +33,10 @@ Open [http://127.0.0.1:8767/](http://127.0.0.1:8767/). Use `npm start -- 9000` t
 
 The sun or moon in the top bar opens the theme menu. **System** follows your device. **Light** and **Dark** override it. The browser remembers the theme locally when storage is available.
 
+## Experimental reuse of Gemma replies
+
+In **Settings → Model-specific options → Gemma reply KV**, select a mode before starting a new text chat. **Off** preserves standard behavior. **Keep markers and reuse matches** can reduce follow-up work, but it changes the chat template and may change answers. Use **Diagnostics** after a follow-up to see how many generated tokens were reused. See [the controls, synthetic measurements and reproduction steps](docs/REPLY-KV.md).
+
 ## Choose compatible weights
 
 Bring your own model files under their applicable terms. DS4Web does not download weights. The [GGUF reader](gguf.js) expects little-endian v3 files. The [Gemma loader](gemma4-weights.js) checks the `gemma4` architecture, exact 48-layer configuration, mixed attention schedule, tensor shapes and tokenizer tables.

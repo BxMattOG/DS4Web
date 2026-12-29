@@ -58,14 +58,17 @@ export async function gemmaPrefillEmbeddings(decoder, tokens, positions, embeddi
 export async function generateGemma(kernels, model, {
     messages, thinking = false, maxTokens, temperature = 0, topP = 1, minP = 0.05, random = Math.random,
     gemmaMedia = [], assistant, checkpoint, promptCache, kvLimit = 1024 ** 3, signal, onProgress, onToken, onCheckpoint, onOptimization,
-    onPrefillStart, onPrefillEnd, onPromptLogits, gemmaHalfKv = false,
+    onPrefillStart, onPrefillEnd, onPromptLogits, gemmaHalfKv = false, gemmaReplyKv = "off",
 }) {
     if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) throw new Error("Set a positive generation length.");
     if (!(Number.isFinite(temperature) && temperature >= 0 && topP > 0 && topP <= 1 && minP >= 0 && minP <= 1)) {
         throw new Error("Invalid sampling settings.");
     }
     const tokenizer = promptCache ? (promptCache.tokenizer ??= createGemmaTokenizer(model)) : createGemmaTokenizer(model);
-    const { ids, embeddings, visionEnds, replyStart } = tokenizer.chat(messages, thinking, gemmaMedia);
+    const experiment = promptCache && !gemmaMedia.length && !assistant ? gemmaReplyKv : "off";
+    const keepEmptyThought = !thinking && (experiment === "markers" || experiment === "markers-only");
+    const replyIds = experiment === "exact" || experiment === "markers" ? [] : null;
+    const { ids, embeddings, visionEnds, replyStart } = tokenizer.chat(messages, thinking, gemmaMedia, { keepEmptyThought });
     const total = ids.length + maxTokens;
     const half = Boolean(gemmaHalfKv);
     const newDecoder = () => createGemmaDecoder(kernels, model, undefined, half);
@@ -86,18 +89,29 @@ export async function generateGemma(kernels, model, {
     }
     let previous = promptCache?.prefix;
     if (promptCache) promptCache.prefix = null;
-    let decoder, position = 0, hidden;
+    let decoder, position = 0, hidden, reusedReplyTokens = 0;
     if (previous && !gemmaMedia.length && previous.decoder.histories[0].half === half) {
         const length = Math.min(ids.length, previous.ids.length);
         let match = 0;
         while (match < length && ids[match] === previous.ids[match]) match++;
-        // Only the hidden row at the end of the old prompt is available for scoring.
+        const canRewind = (n) => previous.decoder.histories.every((history) => history.canRewind(n));
+        // Only the old prompt has a saved scoring row. If a new prompt ends
+        // inside the answer, evaluate its last token again to get that row.
         if (match === ids.length && match < previous.ids.length) match--;
-        if (match > 0 && previous.decoder.histories.every((history) => history.canRewind(match))) {
+        if (replyIds && previous.replyIds && match === previous.ids.length) {
+            let end = match;
+            const limit = Math.min(ids.length - 1, match + previous.replyIds.length);
+            while (end < limit && ids[end] === previous.replyIds[end - match]) end++;
+            // An edited reply can land in a gap between protected and live pages.
+            // Keep the original prompt match if that longer prefix was evicted.
+            if (end > match && canRewind(end)) match = end;
+        }
+        if (match > 0 && canRewind(match)) {
             decoder = previous.decoder;
             const restored = decoder.histories.some((history) => !history.canRewind(match, false));
             for (const history of decoder.histories) history.rewind(match);
             position = match;
+            reusedReplyTokens = Math.max(0, match - previous.ids.length);
             if (position === ids.length) hidden = previous.hidden;
             onCheckpoint?.(`Reused ${position} prompt tokens from in-memory KV.`);
             if (restored) onCheckpoint?.("Restored protected sliding KV pages for the matching prompt.");
@@ -226,6 +240,7 @@ export async function generateGemma(kernels, model, {
     let chainGreedy = temperature === 0;
     function emit(id) {
         generated++;
+        replyIds?.push(id);
         onToken?.({ text: text.decode(tokenizer.bytes(id), { stream: true }), id, generated });
     }
     async function startResident() {
@@ -381,11 +396,17 @@ export async function generateGemma(kernels, model, {
     if (tail) onToken?.({ text: tail, generated });
     signal?.throwIfAborted();
     if (promptCache && !gemmaMedia.length) {
-        // Decode may have appended rows, but reuse only tokens computed during prefill.
         promptCache.prefix = { ids, hidden: promptHidden, decoder };
+        if (replyIds) {
+            // A length stop usually leaves the last emitted token unevaluated.
+            // position counts committed rows, including both steps of a greedy pair.
+            replyIds.length = position - ids.length;
+            promptCache.prefix.replyIds = replyIds;
+        }
     }
     return { generated, reason, promptTokens: ids.length, ...(stats ? { mtp: stats } : {}),
         ...(reusedPromptTokens ? { reusedPromptTokens } : {}),
+        ...(replyIds || keepEmptyThought ? { reusedReplyTokens, keepEmptyThought } : {}),
         ...(prefillKv?.uploadedBytes || prefillKv?.reusedBytes ? { prefillKv } : {}),
         ...(decodeKv ? { decodeKv } : {}),
         ...(partialSteps ? { partialSteps, partialLayers, residentKernel } : {}),
