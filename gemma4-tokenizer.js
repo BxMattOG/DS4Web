@@ -31,10 +31,15 @@ export function createGemmaTokenizer({ tokens, merges, specialIds: [bos, eos, un
         }
         return output;
     }
-    function chat(messages, thinking, media = []) {
+    function chat(messages, thinking, media = [], { keepEmptyThought = false } = {}) {
         if (!Array.isArray(messages)) throw new Error("Expected Gemma chat messages.");
         const ids = [bos], embeddings = new Map(), visionEnds = new Map();
         const add = (text) => encode(text, ids);
+        function emptyThought() {
+            ids.push(channel);
+            add("thought\n");
+            ids.push(endChannel);
+        }
         const isSystem = (role) => role === "system" || role === "developer";
         const system = isSystem(messages[0]?.role) ? messages[0] : null;
         if (thinking || system) {
@@ -76,6 +81,8 @@ export function createGemmaTokenizer({ tokens, merges, specialIds: [bos, eos, un
             if (role !== "assistant" || turns[i - 1]?.role !== role) {
                 ids.push(start);
                 add((role === "assistant" ? "model" : role) + "\n");
+                // Recreate only the empty control sequence, never a previous thought.
+                if (keepEmptyThought && !thinking && role === "assistant") emptyThought();
             }
             const text = role === "assistant" ? content.replace(/<\|channel>[\s\S]*?<channel\|>/g, "").trim() : content.trim();
             add(text);
@@ -88,11 +95,7 @@ export function createGemmaTokenizer({ tokens, merges, specialIds: [bos, eos, un
         ids.push(start);
         add("model\n");
         const replyStart = ids.length;
-        if (!thinking) {
-            ids.push(channel);
-            add("thought\n");
-            ids.push(endChannel);
-        }
+        if (!thinking) emptyThought();
         return { ids, embeddings, visionEnds, replyStart };
     }
     return {

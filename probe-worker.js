@@ -472,6 +472,10 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
         }
         if (disabled) reports.push("GPU parameter caching was disabled after an allocation failure.");
     }
+    if (result.reusedReplyTokens !== undefined) {
+        const format = result.keepEmptyThought ? "Keeping empty thought markers can change answers." : "Standard chat template.";
+        reports.push(`Experimental Gemma reply KV reused ${result.reusedReplyTokens} generated token(s). ${format}`);
+    }
     if (result.prefillKv) {
         const { uploadedBytes, reusedBytes, peakBytes } = result.prefillKv;
         reports.push(`Fused prefill reused ${size(reusedBytes)} of KV on the GPU and uploaded ${size(uploadedBytes)} ` +

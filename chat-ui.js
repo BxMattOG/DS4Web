@@ -315,6 +315,9 @@ fileInput.addEventListener("change", () => {
 for (const id of ["gpu-weight-cache", "ram-weight-cache", "mistral-mtp", "gemma-assistant", "gemma-half-kv"]) {
     byId(id).addEventListener("change", releaseWarmChat);
 }
+byId("gemma-reply-kv").addEventListener("change", () => {
+    warmChat?.worker.postMessage({ resetChat: true });
+});
 function updateCheckpointOptions() {
     byId("gemma-prefix-kv").disabled = !byId("gemma-kv").checked;
 }
@@ -358,6 +361,7 @@ form.addEventListener("submit", (event) => {
         maxTokens: byId("max-tokens").valueAsNumber, temperature: byId("temperature").valueAsNumber,
         thinking: byId("thinking").checked, thinkLevel: byId("think-level").valueAsNumber,
         mistralEffort: byId("mistral-effort").value, mistralMtp: byId("mistral-mtp").checked,
+        gemmaReplyKv: byId("gemma-reply-kv").value,
         ...gemmaOptions(),
     } }, {
         chat: true,
