@@ -8,13 +8,15 @@ const args = process.argv.slice(2);
 const port = Number(args.find((arg) => arg !== "--gemma-api") ?? 8767);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Specify a valid TCP port.");
 const origin = `http://127.0.0.1:${port}`;
-const types = { html: "text/html", js: "text/javascript", wgsl: "text/plain", json: "application/json" };
+const types = { html: "text/html", js: "text/javascript", wgsl: "text/plain", json: "application/json", css: "text/css" };
+const artwork = new Set(["terminal.png", "model-folder.png", "night-sky.png", "night-sky-small.png"]);
 const token = args.includes("--gemma-api") ? randomBytes(24).toString("base64url") : null;
 const gemmaApi = token ? createGemmaApi(token) : null;
 
 const server = createServer(async (request, response) => {
     const send = (status, type, body) => {
-        response.writeHead(status, { "Content-Type": `${type}; charset=utf-8`, "Cache-Control": "no-store",
+        const contentType = type === "image/png" ? type : `${type}; charset=utf-8`;
+        response.writeHead(status, { "Content-Type": contentType, "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff" });
         response.end(request.method === "HEAD" ? undefined : body);
     };
@@ -39,8 +41,9 @@ const server = createServer(async (request, response) => {
             return;
         }
         const name = path === "/" ? "index.html" : path.slice(1);
-        const suffix = /^[a-z0-9][a-z0-9-]*\.(html|js|wgsl|json)$/.exec(name)?.[1];
-        if (!suffix) {
+        const suffix = /^[a-z0-9][a-z0-9-]*\.(html|js|wgsl|json|css)$/.exec(name)?.[1];
+        const type = artwork.has(name) ? "image/png" : types[suffix];
+        if (!type) {
             send(404, "text/plain", "Asset not found.");
             return;
         }
@@ -49,7 +52,7 @@ const server = createServer(async (request, response) => {
             send(404, "text/plain", "Asset not found.");
             return;
         }
-        send(200, types[suffix], await readFile(file));
+        send(200, type, await readFile(file));
     } catch (error) {
         if (error.code === "ENOENT") send(404, "text/plain", "Asset not found.");
         else {

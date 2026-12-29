@@ -6,6 +6,13 @@ Run **Gemma 4 12B Unified** from local GGUF files in a browser. DS4Web reads mod
 
 [Benchmark mode](docs/BENCHMARK.md) · [Performance review](docs/PERFORMANCE.md) · [Local text API](docs/API.md) · [Contributing and adding models](CONTRIBUTING.md)
 
+<details>
+<summary>Preview the chat interface</summary>
+
+![DS4Web with its local model picker, chat composer and top navigation](docs/chat.png)
+
+</details>
+
 ## Run locally
 
 Use Node.js 22 or 24 and a browser with WebGPU enabled. No build, package installation or weights are needed for the self-tests.
@@ -19,10 +26,12 @@ npm start
 Open [http://127.0.0.1:8767/](http://127.0.0.1:8767/). Use `npm start -- 9000` to change the port. Opening `index.html` as a file bypasses the server and can prevent worker and shader loading.
 
 1. Open **Diagnostics → Synthetic self-tests** and select **Run Gemma 4 self-test**. It compares a small generated model against reference calculations. The final checkpoint test also uses origin-private storage.
-2. Select **Choose model** and pick the language GGUF. For a sharded model, select all GGUF shards from the same export together. Keep optional projector and assistant files separate.
+2. Drop the language GGUF into the empty chat or use **Choose model**. For a sharded model, select all GGUF shards from the same export together. Keep optional projector and assistant files separate.
 3. Start with a short text prompt and the defaults of 128 new tokens and temperature 0. Press **Enter** to send or **Shift+Enter** for a newline.
 4. Open **Diagnostics** after generation for prefill rate, worker time to first token, decode rate, weight sources and the selected decode path. Try a follow-up to see how much of the prompt was reused.
-5. Open **Diagnostics → Benchmark Gemma 4** to [compare one optimization at a time](docs/BENCHMARK.md). Replay prompts or exact token IDs, check the medians and greedy output, and export JSON. Choose **12B projection test** to run [full-size layers with generated weights](docs/BENCHMARK.md#full-size-projection-tests) without a GGUF. For a separate diagnostic run, enable [GPU and host profiling](docs/BENCHMARK.md#gpu-and-host-profiling).
+5. Open **Benchmark** in the top bar or **Diagnostics → Benchmark Gemma 4** to [compare one optimization at a time](docs/BENCHMARK.md). Replay prompts or exact token IDs, check the medians and greedy output, and export JSON. Choose **12B projection test** to run [full-size layers with generated weights](docs/BENCHMARK.md#full-size-projection-tests) without a GGUF. For a separate diagnostic run, enable [GPU and host profiling](docs/BENCHMARK.md#gpu-and-host-profiling).
+
+The sun or moon in the top bar opens the theme menu. **System** follows your device. **Light** and **Dark** override it. The browser remembers the theme locally when storage is available.
 
 ## Choose compatible weights
 
