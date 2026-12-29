@@ -174,7 +174,7 @@ export function setupGemmaBenchmark(run, fileInput) {
         field("ids").hidden = !field("exact").checked;
         field("text").hidden = field("exact").checked;
     }
-    document.getElementById("open-benchmark").addEventListener("click", () => {
+    function openBenchmark() {
         if (!initialized) {
             initialized = true;
             if (!fileInput.files.length) field("source").value = "partial";
@@ -182,7 +182,8 @@ export function setupGemmaBenchmark(run, fileInput) {
         }
         refresh();
         dialog.showModal();
-    });
+    }
+    for (const button of document.querySelectorAll("[data-benchmark]")) button.addEventListener("click", openBenchmark);
     fileInput.addEventListener("change", () => {
         field("source").value = fileInput.files.length ? "model" : "partial";
     });

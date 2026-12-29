@@ -10,6 +10,7 @@ const mediaInputs = [imageInput, audioInput, videoInput];
 const stopButtons = [byId("stop-generation"), byId("stop-diagnostic")];
 const locked = document.querySelectorAll("[data-lock], [data-self-test]");
 const result = byId("result"), diagnosticReply = byId("reply"), chatStatus = byId("chat-status");
+const readyMessage = chatStatus.textContent;
 const history = [];
 let active, warmChat, disconnectApi, verifiedFiles, gemmaKvKey;
 
@@ -20,10 +21,6 @@ function releaseWarmChat() {
 
 function brief(text) {
     if (chatStatus.textContent !== text) chatStatus.textContent = text;
-}
-
-function readyMessage() {
-    return fileInput.files.length ? "Ready to chat." : "Choose a local model to start.";
 }
 
 function refreshControls() {
@@ -62,11 +59,14 @@ function refreshModel() {
     const files = [...fileInput.files], name = byId("model-name");
     name.textContent = files.length === 1 ? files[0].name : files.length ? `${files.length} model files selected` : "No model selected";
     name.title = files.map(({ name }) => name).join("\n");
+    byId("model-action").hidden = !files.length && !empty.hidden;
     byId("model-action").textContent = files.length ? "Change model" : "Choose model";
+    byId("choose-model").hidden = Boolean(files.length);
+    byId("empty-title").textContent = files.length ? "Ready to chat" : "Load a local model";
     fileInput.setAttribute("aria-label", files.length ? "Change model weights" : "Choose model weights");
     byId("empty-hint").textContent = files.length ? "Send a message to start the conversation." :
-        "Choose a GGUF file to start. For split models, select all parts together.";
-    brief(readyMessage());
+        "Drop a GGUF file here, or select all parts of a split model.";
+    brief(readyMessage);
     refreshControls();
 }
 
@@ -243,6 +243,65 @@ function validSettings() {
     return false;
 }
 
+const theme = byId("theme-picker");
+const root = document.documentElement;
+const choices = theme.querySelectorAll("[data-mode]");
+function markTheme() {
+    for (const button of choices) button.setAttribute("aria-pressed", String(button.dataset.mode === root.dataset.preference));
+}
+markTheme();
+function closeTheme() {
+    theme.open = false;
+    theme.querySelector("summary").focus();
+}
+for (const button of choices) button.addEventListener("click", () => {
+    root.dataset.preference = button.dataset.mode;
+    try { localStorage.setItem("ds4web-theme", button.dataset.mode); } catch {}
+    document.dispatchEvent(new Event("ds4theme"));
+    markTheme();
+    closeTheme();
+});
+document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && theme.open) closeTheme();
+});
+for (const event of ["pointerdown", "focusin"]) document.addEventListener(event, ({ target }) => {
+    if (!theme.contains(target)) theme.open = false;
+});
+const gpu = byId("gpu-status");
+gpu.textContent = navigator.gpu ? "WebGPU detected" : "WebGPU unavailable";
+gpu.classList.toggle("unavailable", !navigator.gpu);
+
+for (const button of [byId("choose-model"), byId("model-action")]) {
+    button.addEventListener("click", () => fileInput.click());
+}
+// File picks and drops use the same change handlers, including cache invalidation.
+function canDrop() {
+    return !active && !empty.hidden && !document.querySelector("dialog[open]");
+}
+document.addEventListener("dragover", (event) => {
+    if (!event.dataTransfer.types.includes("Files") || event.target.matches('input[type="file"]')) return;
+    event.preventDefault();
+    const allowed = canDrop() && conversation.contains(event.target);
+    event.dataTransfer.dropEffect = allowed ? "copy" : "none";
+    conversation.classList.toggle("drop-target", allowed);
+});
+conversation.addEventListener("dragleave", (event) => {
+    if (!conversation.contains(event.relatedTarget)) conversation.classList.remove("drop-target");
+});
+document.addEventListener("drop", (event) => {
+    conversation.classList.remove("drop-target");
+    const { files } = event.dataTransfer;
+    if (!files.length || event.target.matches('input[type="file"]')) return;
+    event.preventDefault();
+    if (!canDrop() || !conversation.contains(event.target)) return;
+    if (![...files].every((file) => /\.(gguf|part[12])$/i.test(file.name))) {
+        brief("Drop GGUF model files here. Use Attach for images, audio or video.");
+        return;
+    }
+    fileInput.files = files;
+    fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+});
+
 for (const button of document.querySelectorAll("[data-open]")) button.addEventListener("click", () => byId(button.dataset.open).showModal());
 for (const button of document.querySelectorAll("[data-close]")) button.addEventListener("click", () => button.closest("dialog").close());
 for (const stop of stopButtons) stop.addEventListener("click", () => active?.cancel());
@@ -251,6 +310,7 @@ fileInput.addEventListener("change", () => {
     releaseWarmChat();
     verifiedFiles = gemmaKvKey = null;
     refreshModel();
+    if (fileInput.files.length) prompt.focus();
 });
 for (const id of ["gpu-weight-cache", "ram-weight-cache", "mistral-mtp", "gemma-assistant", "gemma-half-kv"]) {
     byId(id).addEventListener("change", releaseWarmChat);
@@ -275,7 +335,7 @@ byId("new-chat").addEventListener("click", () => {
     empty.hidden = false;
     prompt.value = "";
     clearAttachments();
-    brief(readyMessage());
+    refreshModel();
     prompt.focus();
 });
 

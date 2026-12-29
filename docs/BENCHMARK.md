@@ -1,6 +1,6 @@
 # Benchmark Gemma 4
 
-Use **Diagnostics → Benchmark Gemma 4** to compare the current defaults with one change at a time. This measures the same browser build, model, prompts and weight cache throughout a run. Keep the Git commit and driver version alongside each exported file if comparing builds.
+Use **Benchmark** in the top bar or **Diagnostics → Benchmark Gemma 4** to compare the current defaults with one change at a time. This measures the same browser build, model, prompts and weight cache throughout a run. Keep the Git commit and driver version alongside each exported file if comparing builds.
 
 ## Run a comparison
 
@@ -28,7 +28,7 @@ Start with a single comparison. With three repetitions and two turns, the stream
 
 ## Full-size projection tests
 
-Under **Diagnostics → Benchmark Gemma 4**, set **Workload** to **12B projection test**. This mode generates deterministic Q4_0 or Q8_0 blocks as the cache requests rows. It uses the model's real matrix dimensions, tile keys, weight cache and projection shaders. Setup and cold generation are excluded from measured medians. A warm trial must obtain every weight byte from its chosen cache or the run stops with an explanation.
+In **Benchmark**, set **Workload** to **12B projection test**. This mode generates deterministic Q4_0 or Q8_0 blocks as the cache requests rows. It uses the model's real matrix dimensions, tile keys, weight cache and projection shaders. Setup and cold generation are excluded from measured medians. A warm trial must obtain every weight byte from its chosen cache or the run stops with an explanation.
 
 | Goal | Suggested settings | What to check |
 | --- | --- | --- |

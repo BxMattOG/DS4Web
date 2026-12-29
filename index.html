@@ -3,330 +3,168 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DS4 Chat</title>
+  <meta name="color-scheme" content="light dark">
+  <title>DS4Web · Local chat</title>
+  <link rel="icon" type="image/png" href="./terminal.png">
   <script>
+    // Apply the selected palette before first paint, even if storage is blocked.
     (() => {
-      const param = new URLSearchParams(window.location.search).get("scoutTheme");
-      const theme =
-        param || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-      document.documentElement.setAttribute("data-theme", theme);
+      const root = document.documentElement;
+      const system = matchMedia("(prefers-color-scheme: dark)");
+      const override = new URLSearchParams(location.search).get("scoutTheme");
+      let choice = override;
+      try { choice ||= localStorage.getItem("ds4web-theme"); } catch {}
+      root.dataset.preference = ["light", "dark"].includes(choice) ? choice : "system";
+      function paint() {
+        const mode = root.dataset.preference;
+        root.dataset.theme = mode === "system" ? (system.matches ? "dark" : "light") : mode;
+      }
+      paint();
+      system.addEventListener("change", paint);
+      document.addEventListener("ds4theme", paint);
     })();
   </script>
-  <style>
-    :root {
-      color-scheme: light;
-      --cp-bg: #f7f4ef;
-      --cp-bg-elevated: #fcfbf8;
-      --cp-surface: #ffffff;
-      --cp-surface-soft: #f5f5f5;
-      --cp-border: #dedede;
-      --cp-border-strong: #919191;
-      --cp-text: #242424;
-      --cp-text-muted: #5c5c5c;
-      --cp-text-soft: #6f6f6f;
-      --cp-accent: #b11f4b;
-      --cp-accent-hover: #9a1a41;
-      --cp-accent-soft: rgba(177, 31, 75, 0.08);
-      --cp-accent-fg: #ffffff;
-      --cp-success: #16a34a;
-      --cp-danger: #dc2626;
-      --cp-warning: #f59e0b;
-      --cp-link: #0078d4;
-      --cp-shadow: 0 18px 48px rgba(0, 0, 0, 0.12);
-      --cp-overlay: rgba(255, 255, 255, 0.8);
-      --cp-panel: rgba(255, 255, 255, 0.86);
-      --cp-panel-strong: rgba(255, 255, 255, 0.96);
-      --cp-sheen: rgba(255, 255, 255, 0.55);
-      --cp-highlight: rgba(177, 31, 75, 0.12);
-    }
-    html[data-theme="dark"] {
-      color-scheme: dark;
-      --cp-bg: #3d3b3a;
-      --cp-bg-elevated: #343231;
-      --cp-surface: #292929;
-      --cp-surface-soft: #2e2e2e;
-      --cp-border: #474747;
-      --cp-border-strong: #5f5f5f;
-      --cp-text: #dedede;
-      --cp-text-muted: #919191;
-      --cp-text-soft: #b0b0b0;
-      --cp-accent: #fd8ea1;
-      --cp-accent-hover: #fb7b91;
-      --cp-accent-soft: rgba(253, 142, 161, 0.14);
-      --cp-accent-fg: #1a1a1a;
-      --cp-success: #4ade80;
-      --cp-danger: #f87171;
-      --cp-warning: #fbbf24;
-      --cp-link: #4da6ff;
-      --cp-shadow: 0 18px 48px rgba(0, 0, 0, 0.32);
-      --cp-overlay: rgba(41, 41, 41, 0.88);
-      --cp-panel: rgba(41, 41, 41, 0.72);
-      --cp-panel-strong: rgba(41, 41, 41, 0.96);
-      --cp-sheen: rgba(255, 255, 255, 0.04);
-      --cp-highlight: rgba(253, 142, 161, 0.12);
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      background: var(--cp-bg);
-      color: var(--cp-text);
-      font: 1rem/1.5 "Segoe UI", Aptos, Calibri, -apple-system, BlinkMacSystemFont, sans-serif;
-    }
-    [hidden] { display: none !important; }
-    main {
-      display: flex;
-      flex-direction: column;
-      gap: 1rem;
-      width: min(100%, 60rem);
-      height: 100dvh;
-      min-height: 30rem;
-      margin: auto;
-      padding: 1.5rem 1rem 1rem;
-    }
-    h1, h2, p { margin: 0; }
-    h1 { font-size: 1.25rem; line-height: 1.2; }
-    h2 { font-size: 1.125rem; }
-    p { color: var(--cp-text-muted); }
-    label { display: grid; gap: 0.25rem; }
-    button, input, textarea, select, .model-picker {
-      min-width: 0;
-      font: inherit;
-      border: 1px solid var(--cp-border);
-      border-radius: 0.625rem;
-      padding: 0.5rem 0.75rem;
-    }
-    input, textarea, select { background: var(--cp-bg-elevated); color: var(--cp-text); }
-    input[type="file"], input[type="number"] { width: 100%; }
-    input[type="checkbox"] { accent-color: var(--cp-accent); }
-    textarea { width: 100%; resize: vertical; max-height: 30dvh; }
-    button, .model-picker {
-      display: inline-flex;
-      justify-content: center;
-      align-items: center;
-      gap: 0.5rem;
-      min-height: 2.5rem;
-      cursor: pointer;
-      color: var(--cp-accent-fg);
-      background: var(--cp-accent);
-      border-color: transparent;
-      font-weight: 600;
-    }
-    button:hover:enabled, .model-picker:not(:has(input:disabled)):hover { background: var(--cp-accent-hover); }
-    button:disabled, .model-picker:has(input:disabled) { cursor: default; opacity: 0.55; }
-    :focus-visible, .model-picker:focus-within { outline: 2px solid var(--cp-accent); outline-offset: 2px; }
-    .secondary {
-      color: var(--cp-text);
-      background: var(--cp-surface-soft);
-      border-color: var(--cp-border);
-    }
-    button.secondary:hover:enabled { background: var(--cp-bg-elevated); }
-    .sr-only {
-      position: absolute;
-      width: 1px !important;
-      height: 1px;
-      padding: 0;
-      border: 0;
-      overflow: hidden;
-      clip-path: inset(50%);
-      white-space: nowrap;
-    }
-    svg { width: 1rem; height: 1rem; flex: none; }
-    .row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
-    .topbar, .brand, .model-bar, .composer-actions, .dialog-header {
-      display: flex;
-      gap: 0.75rem;
-      align-items: center;
-    }
-    .topbar, .model-bar, .composer-actions, .dialog-header { justify-content: space-between; }
-    .brand { min-width: 0; }
-    .brand-mark, .empty-mark {
-      display: grid;
-      place-items: center;
-      flex: none;
-      color: var(--cp-accent);
-      background: var(--cp-accent-soft);
-      border-radius: 0.625rem;
-    }
-    .brand-mark { width: 2.5rem; height: 2.5rem; font-size: 0.875rem; font-weight: 750; }
-    .eyebrow { font-size: 0.75rem; font-weight: 600; color: var(--cp-text-muted); }
-    .chat {
-      display: flex;
-      flex: 1;
-      flex-direction: column;
-      min-height: 0;
-      background: var(--cp-surface);
-      border: 1px solid var(--cp-border);
-      border-radius: 16px;
-    }
-    .model-bar { padding: 0.75rem 1rem; border-bottom: 1px solid var(--cp-border); }
-    .model-info { min-width: 0; }
-    #model-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--cp-text); font-size: 0.9rem; font-weight: 600; }
-    .model-picker { position: relative; flex: none; font-size: 0.875rem; }
-    #conversation {
-      min-height: 0;
-      flex: 1;
-      overflow-y: auto;
-      overscroll-behavior: contain;
-      padding: 1rem clamp(1rem, 4vw, 2.5rem);
-    }
-    .empty {
-      display: grid;
-      justify-items: center;
-      align-content: center;
-      gap: 0.5rem;
-      min-height: 100%;
-      text-align: center;
-    }
-    .empty-mark { width: 3rem; height: 3rem; margin-bottom: 0.5rem; }
-    .empty-mark svg { width: 1.5rem; height: 1.5rem; }
-    .empty h2 { font-size: clamp(1.125rem, 3vw, 1.5rem); }
-    .empty p { max-width: 29rem; text-wrap: pretty; }
-    #chat-log { list-style: none; margin: 0; padding: 0.5rem 0; display: grid; gap: 1.25rem; }
-    .message { min-width: 0; max-width: min(100%, 43rem); display: grid; gap: 0.25rem; justify-items: start; }
-    .message.user { justify-self: end; justify-items: end; max-width: min(90%, 38rem); }
-    .sender { padding: 0 0.25rem; font-size: 0.75rem; color: var(--cp-text-muted); font-weight: 650; }
-    .bubble {
-      min-width: 0;
-      max-width: 100%;
-      padding: 0.625rem 0.875rem;
-      border-radius: 0.625rem;
-      background: var(--cp-surface-soft);
-      color: var(--cp-text);
-      overflow-wrap: anywhere;
-      white-space: pre-wrap;
-    }
-    .user .bubble { background: var(--cp-accent-soft); }
-    .bubble:empty { display: none; }
-    .message-note { font-size: 0.8rem; color: var(--cp-text-muted); overflow-wrap: anywhere; }
-    .message-note[data-state="fail"] { color: var(--cp-danger); }
-    .composer { display: grid; gap: 0.5rem; padding: 0.75rem 1rem; border-top: 1px solid var(--cp-border); }
-    #prompt { resize: none; min-height: 3.5rem; }
-    .composer-actions .row { min-width: 0; }
-    .quiet { font-size: 0.8rem; color: var(--cp-text-muted); }
-    #chat-status { min-height: 1.25rem; overflow-wrap: anywhere; }
-    #attachment-summary { max-height: 6rem; overflow-y: auto; }
-    .attachment-list { min-width: 0; max-width: 100%; display: flex; flex-wrap: wrap; gap: 0.25rem; overflow-wrap: anywhere; }
-    .attachment-list span { background: var(--cp-surface-soft); border-radius: 0.625rem; padding: 0.25rem 0.5rem; font-size: 0.8rem; }
-    footer { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
-    footer button { font-size: 0.8rem; min-height: 2rem; padding: 0.25rem 0.625rem; }
-    dialog {
-      width: min(35rem, calc(100% - 2rem));
-      max-height: calc(100dvh - 2rem);
-      padding: 1rem;
-      color: var(--cp-text);
-      background: var(--cp-surface);
-      border: 1px solid var(--cp-border);
-      border-radius: 16px;
-      overflow: auto;
-    }
-    dialog::backdrop { background: var(--cp-overlay); }
-    .dialog-header { margin-bottom: 0.75rem; }
-    .stack { display: grid; gap: 0.75rem; min-width: 0; }
-    .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem; }
-    .inline { display: flex; align-items: center; gap: 0.5rem; }
-    details { background: var(--cp-bg-elevated); border: 1px solid var(--cp-border); border-radius: 0.625rem; padding: 0.625rem 0.75rem; }
-    details[open] > summary { margin-bottom: 0.625rem; }
-    summary { cursor: pointer; font-weight: 600; }
-    #result, #reply {
-      margin: 0;
-      padding: 1rem;
-      background: var(--cp-surface-soft);
-      border: 1px solid var(--cp-border);
-      border-radius: 0.625rem;
-      overflow-wrap: anywhere;
-      white-space: pre-wrap;
-      font: 0.875rem/1.5 Consolas, "Courier New", Courier, monospace;
-    }
-    #result[data-state="pass"] { border-color: var(--cp-success); }
-    #result[data-state="fail"] { border-color: var(--cp-danger); }
-    #gemma-benchmark { width: min(52rem, calc(100% - 1rem)); }
-    #gemma-benchmark fieldset { margin: 0; padding: 0; border: 0; }
-    #gemma-benchmark label { font-size: 0.875rem; }
-    #gemma-benchmark .fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
-    #gemma-benchmark .table-wrap { min-width: 0; overflow-x: auto; }
-    #gemma-benchmark table { width: 100%; font-size: 0.85rem; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-    #gemma-benchmark th, #gemma-benchmark td { padding: 0.5rem; border-bottom: 1px solid var(--cp-border); text-align: right; }
-    #gemma-benchmark th:first-child, #gemma-benchmark td:first-child { text-align: left; }
-    #gemma-benchmark td { white-space: nowrap; }
-    #gemma-benchmark td small { display: block; color: var(--cp-text-muted); font-size: 0.75rem; }
-    #gemma-benchmark td:first-child small { max-width: 10rem; white-space: normal; }
-    #gemma-benchmark .baseline { background: var(--cp-highlight); }
-    #gemma-benchmark .warning { color: var(--cp-danger); }
-    #benchmark-status, #benchmark-device { overflow-wrap: anywhere; }
-    #benchmark-progress { width: 100%; accent-color: var(--cp-accent); }
-    @media (max-width: 32rem) {
-      main { gap: 0.5rem; padding: 0.75rem 0.5rem 0.5rem; }
-      .topbar { padding: 0 0.25rem; }
-      .topbar .secondary { font-size: 0.875rem; padding-inline: 0.625rem; }
-      .model-bar, .composer { padding-inline: 0.75rem; }
-      #conversation { padding-inline: 0.75rem; }
-      .desktop-hint { display: none; }
-    }
-    @media (max-width: 23rem) {
-      .brand-mark { display: none; }
-      .fields { grid-template-columns: minmax(0, 1fr); }
-    }
-  </style>
+  <link rel="stylesheet" href="./chat.css">
 </head>
 <body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="chat-icon" viewBox="0 0 16 16">
+      <path fill-rule="evenodd" d="M0 1h16v11H7l-4 3v-3H0zm2 2v7h12V3z"/><path d="M4 5h2v2H4zm3 0h2v2H7zm3 0h2v2h-2z"/>
+    </symbol>
+    <symbol id="gear" viewBox="0 0 16 16">
+      <path fill-rule="evenodd" d="M6 0h4v2h2V1h2v1h1v2h-1v2h2v4h-2v2h1v2h-1v1h-2v-1h-2v2H6v-2H4v1H2v-1H1v-2h1v-2H0V6h2V4H1V2h1V1h2v1h2zm0 4v1H5v1H4v4h1v1h1v1h4v-1h1v-1h1V6h-1V5h-1V4z"/><path d="M7 7h2v2H7z"/>
+    </symbol>
+    <symbol id="pulse" viewBox="0 0 16 16">
+      <path d="M0 8h3V5h1V2h2v3h1v3h1v3h1V9h1V6h2v2h4v2h-5v2h-1v2H7v-2H6V9H5V7H4v3H0z"/>
+    </symbol>
+    <symbol id="bars" viewBox="0 0 16 16">
+      <path d="M1 9h3v5H1zm5-4h3v9H6zm5-4h3v13h-3z"/>
+    </symbol>
+    <symbol id="sun" viewBox="0 0 16 16">
+      <path d="M7 0h2v3H7zm0 13h2v3H7zM0 7h3v2H0zm13 0h3v2h-3zM2 2h2v2H2zm10 0h2v2h-2zM2 12h2v2H2zm10 0h2v2h-2zM6 4h4v1h1v1h1v4h-1v1h-1v1H6v-1H5v-1H4V6h1V5h1z"/>
+    </symbol>
+    <symbol id="moon" viewBox="0 0 16 16">
+      <path d="M6 1h3v1H7v2H6v4h1v1h1v1h4V9h2V7h1v3h-1v2h-1v1h-1v1h-2v1H6v-1H4v-1H3v-1H2v-2H1V6h1V4h1V3h1V2h2zM11 1h1v2h2v1h-2v2h-1V4H9V3h2z"/>
+    </symbol>
+    <symbol id="display" viewBox="0 0 16 16">
+      <path fill-rule="evenodd" d="M0 1h16v11H9v1h3v2H4v-2h3v-1H0zm2 2v7h12V3z"/>
+    </symbol>
+    <symbol id="plus" viewBox="0 0 16 16"><path d="M7 1h2v6h6v2H9v6H7V9H1V7h6z"/></symbol>
+    <symbol id="chip" viewBox="0 0 16 16">
+      <path fill-rule="evenodd" d="M2 2h12v12H2zm2 2v8h8V4zM6 6h4v4H6z"/>
+      <path d="M4 0h2v2H4zm3 0h2v2H7zm3 0h2v2h-2zM4 14h2v2H4zm3 0h2v2H7zm3 0h2v2h-2zM0 4h2v2H0zm0 3h2v2H0zm0 3h2v2H0zm14-6h2v2h-2zm0 3h2v2h-2zm0 3h2v2h-2z"/>
+    </symbol>
+    <symbol id="folder" viewBox="0 0 16 16">
+      <path fill-rule="evenodd" d="M0 2h6v1h1v1h7v3h2v2h-1v2h-1v2h-1v1H0zm2 2v6h1V8h1V7h8V6H6V5H5V4zm3 5v1H4v2h8v-1h1V9z"/>
+    </symbol>
+    <symbol id="clip" viewBox="0 0 16 16">
+      <path fill="none" stroke="currentColor" stroke-width="1.5" d="M14.5 6L6 14.5H1.5V10l9-9H14v3L6 12H4v-2l6-6"/>
+    </symbol>
+    <symbol id="send" viewBox="0 0 16 16">
+      <path d="M1 1h2v1h2v1h2v1h2v1h2v1h2v1h2v2h-2v1h-2v1H9v1H7v1H5v1H3v1H1v-3h1V9h7V7H2V4H1z"/>
+    </symbol>
+    <symbol id="lock" viewBox="0 0 16 16">
+      <path fill-rule="evenodd" d="M5 0h6v1h1v2h1v3h2v9H1V6h2V3h1V1h1zm1 2v1H5v3h6V3h-1V2zm1 7v3h2V9z"/>
+    </symbol>
+    <symbol id="external" viewBox="0 0 16 16">
+      <path d="M4 2h10v10h-2V6h-1v1h-1v1H9v1H8v1H7v1H6v1H5v1H4v1H2v-2h1v-1h1v-1h1V9h1V8h1V7h1V6h1V5h1V4H4z"/>
+    </symbol>
+    <symbol id="stop" viewBox="0 0 16 16"><path d="M2 2h12v12H2z"/></symbol>
+  </svg>
   <main>
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true">DS</span>
-        <div><h1>DS4 Chat</h1><p class="eyebrow">Local WebGPU</p></div>
+    <header>
+      <div class="masthead">
+        <img src="./terminal.png" alt="" width="58" height="54">
+        <div>
+          <h1>
+            <span class="sr-only">DS4Web</span>
+            <svg class="wordmark" aria-hidden="true" viewBox="0 0 47 7" shape-rendering="crispEdges" fill-rule="evenodd">
+              <g fill="#fffdf4">
+                <path d="M0 0h6v1h1v5H6v1H0zm2 1v5h3V1z"/>
+                <path d="M9 0h6v1h-5v2h4v1h1v2h-1v1H8V6h5V4H9V3H8V1h1z"/>
+                <path d="M20 0h2v4h1v1h-1v2h-2V5h-4V3h1V2h1V1h2zm0 2h-1v1h-1v1h2z"/>
+              </g>
+              <g fill="#ffdc76">
+                <path d="M24 0h2v5h1V2h1v3h1V0h2v6h-1v1h-2V6h-1v1h-2V6h-1z"/>
+                <path d="M32 0h7v1h-5v2h4v1h-4v2h5v1h-7z"/>
+                <path d="M40 0h6v1h1v2h-1v1h1v2h-1v1h-6zm2 1v2h3V1zm0 3v2h3V4z"/>
+              </g>
+            </svg>
+          </h1>
+          <p>Local WebGPU inference<span class="cursor" aria-hidden="true"></span></p>
+        </div>
       </div>
-      <div class="row">
-        <button type="button" id="new-chat" class="secondary" disabled>New chat</button>
-        <button type="button" class="secondary" data-open="settings" data-lock>Settings</button>
-      </div>
+      <nav aria-label="Workspace">
+        <div class="tabs">
+          <a href="#prompt" title="Chat" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#chat-icon"/></svg>Chat</a>
+          <button type="button" data-open="settings" title="Settings" data-lock><svg class="icon" aria-hidden="true"><use href="#gear"/></svg>Settings</button>
+          <button type="button" data-open="diagnostics"><svg class="icon" aria-hidden="true"><use href="#pulse"/></svg>Diagnostics</button>
+          <button type="button" data-benchmark><svg class="icon" aria-hidden="true"><use href="#bars"/></svg>Benchmark</button>
+        </div>
+        <div class="tools">
+          <details id="theme-picker">
+            <summary title="Change theme" aria-label="Change theme">
+              <svg class="icon day" aria-hidden="true"><use href="#sun"/></svg>
+              <svg class="icon night" aria-hidden="true"><use href="#moon"/></svg>
+            </summary>
+            <div class="choices">
+              <button type="button" data-mode="system"><svg class="icon" aria-hidden="true"><use href="#display"/></svg>System</button>
+              <button type="button" data-mode="light"><svg class="icon" aria-hidden="true"><use href="#sun"/></svg>Light</button>
+              <button type="button" data-mode="dark"><svg class="icon" aria-hidden="true"><use href="#moon"/></svg>Dark</button>
+            </div>
+          </details>
+          <button type="button" id="new-chat" title="New chat" disabled><svg class="icon" aria-hidden="true"><use href="#plus"/></svg>New chat</button>
+        </div>
+      </nav>
     </header>
     <section class="chat" aria-label="Chat">
       <div class="model-bar">
-        <div class="model-info"><p class="eyebrow">Local model</p><p id="model-name">No model selected</p></div>
-        <label class="model-picker">
-          <span id="model-action" aria-hidden="true">Choose model</span>
-          <input id="weights" class="sr-only" type="file" aria-label="Choose model weights" aria-describedby="model-name"
-            accept=".gguf,.part1,.part2" multiple data-lock>
-        </label>
+        <div class="model-info">
+          <svg class="icon" aria-hidden="true"><use href="#chip"/></svg>
+          <strong>Model</strong>
+          <span id="model-name">No model selected</span>
+          <button type="button" class="link" id="model-action" data-lock hidden>Change model</button>
+          <input id="weights" type="file" aria-label="Choose model weights" aria-describedby="model-name"
+            accept=".gguf,.part1,.part2" multiple data-lock hidden>
+        </div>
+        <span class="gpu" id="gpu-status" title="Browser support for the WebGPU API"></span>
       </div>
       <div id="conversation" role="region" aria-label="Conversation" tabindex="0">
         <div id="empty-chat" class="empty">
-          <span class="empty-mark" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round">
-              <path d="M4 4h16v12H9l-5 4z"/><path d="M8 9h8m-8 3h5"/>
-            </svg>
-          </span>
-          <h2>Chat with your local model</h2>
-          <p id="empty-hint">Choose a GGUF file to start. For split models, select all parts together.</p>
+          <img src="./model-folder.png" alt="" width="148" height="108">
+          <h2 id="empty-title">Load a local model</h2>
+          <p id="empty-hint">Drop a GGUF file here, or select all parts of a split model.</p>
+          <button type="button" id="choose-model" data-lock>
+            <svg class="icon" aria-hidden="true"><use href="#folder"/></svg>Choose model
+          </button>
         </div>
         <ol id="chat-log" aria-label="Messages" hidden></ol>
       </div>
       <form id="generate" class="composer">
         <label class="sr-only" for="prompt">Message</label>
-        <textarea id="prompt" rows="2" placeholder="Message your local model" aria-describedby="composer-hint"></textarea>
+        <textarea id="prompt" rows="2" placeholder="Type a message…" aria-describedby="composer-hint"></textarea>
         <div id="attachment-summary" class="row" hidden>
           <div id="attachment-names" class="attachment-list"></div>
-          <button type="button" id="clear-attachments" class="secondary" data-lock>Clear attachments</button>
+          <button type="button" id="clear-attachments" class="link" data-lock>Clear attachments</button>
         </div>
         <div class="composer-actions">
-          <div class="row">
-            <button type="button" class="secondary" data-open="attachments" data-lock>Attach</button>
-            <span id="composer-hint" class="quiet desktop-hint">Enter to send. Shift+Enter for a new line.</span>
-          </div>
-          <button type="submit" id="start-generation" disabled>Send</button>
-          <button type="button" id="stop-generation" class="secondary" hidden>Stop</button>
+          <button type="button" class="link" data-open="attachments" data-lock>
+            <svg class="icon" aria-hidden="true"><use href="#clip"/></svg>Attach
+          </button>
+          <span id="composer-hint" class="quiet desktop-hint">Enter to send · Shift+Enter for a new line</span>
+          <button type="submit" id="start-generation" disabled>Send<svg class="icon" aria-hidden="true"><use href="#send"/></svg></button>
+          <button type="button" id="stop-generation" hidden>Stop<svg class="icon" aria-hidden="true"><use href="#stop"/></svg></button>
         </div>
-        <p id="chat-status" class="quiet" role="status">Choose a local model to start.</p>
       </form>
     </section>
     <footer>
-      <p class="quiet">Inference runs on this device. Chats reset on reload.</p>
-      <button type="button" class="secondary" data-open="diagnostics">Diagnostics</button>
+      <div><svg class="icon" aria-hidden="true"><use href="#lock"/></svg><span id="chat-status" role="status">Runs locally. Chats reset on reload.</span></div>
+      <a href="https://github.com/BxMattOG/DS4Web" target="_blank" rel="noopener noreferrer">GitHub<svg class="icon" aria-hidden="true"><use href="#external"/></svg></a>
     </footer>
     <dialog id="settings" aria-labelledby="settings-title">
       <div class="dialog-header">
         <h2 id="settings-title">Settings</h2>
-        <button type="button" class="secondary" data-close>Done</button>
+        <button type="button" data-close>Done</button>
       </div>
       <div class="stack">
         <label>System prompt (optional) <textarea id="system" rows="2"></textarea></label>
@@ -368,7 +206,7 @@
     <dialog id="attachments" aria-labelledby="attachments-title">
       <div class="dialog-header">
         <h2 id="attachments-title">Attachments</h2>
-        <button type="button" class="secondary" data-close>Done</button>
+        <button type="button" data-close>Done</button>
       </div>
       <div class="stack">
         <p>Attachments apply to the next message only. Reattach a file if you want the model to refer to it again.</p>
@@ -382,13 +220,13 @@
     <dialog id="diagnostics" aria-labelledby="diagnostics-title">
       <div class="dialog-header">
         <h2 id="diagnostics-title">Diagnostics</h2>
-        <button type="button" class="secondary" data-close>Done</button>
+        <button type="button" data-close>Done</button>
       </div>
       <div class="stack">
         <div id="result" role="status" data-state="idle">Ready.</div>
         <button type="button" id="stop-diagnostic" class="secondary" hidden>Stop</button>
         <pre id="reply" aria-label="Generated text from diagnostics or API" hidden></pre>
-        <button type="button" class="secondary" id="open-benchmark">Benchmark Gemma 4</button>
+        <button type="button" class="secondary" id="open-benchmark" data-benchmark>Benchmark Gemma 4</button>
         <details>
           <summary>Synthetic self-tests</summary>
           <div class="stack">
@@ -436,7 +274,7 @@
     <dialog id="gemma-benchmark" aria-labelledby="benchmark-title">
       <div class="dialog-header">
         <h2 id="benchmark-title">Gemma 4 benchmark</h2>
-        <button type="button" class="secondary" data-close>Done</button>
+        <button type="button" data-close>Done</button>
       </div>
       <form class="stack" id="benchmark-form">
         <details open id="benchmark-settings">
