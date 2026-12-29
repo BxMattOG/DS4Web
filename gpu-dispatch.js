@@ -101,7 +101,7 @@ export async function withStorageInputs(device, arrays, run) {
 }
 
 // This diagnostic path deliberately reads back each operation before releasing its buffers.
-export async function createVectorDispatch(device, module, entryPoint, constants) {
+export async function createVectorDispatch(device, module, entryPoint, constants, beginPass) {
     const pipeline = await device.createComputePipelineAsync({
         label: entryPoint,
         layout: "auto",
@@ -143,7 +143,7 @@ export async function createVectorDispatch(device, module, entryPoint, constants
                 entries: bindings.map((gpuBuffer, binding) => ({ binding, resource: { buffer: gpuBuffer } })),
             });
             const encoder = device.createCommandEncoder();
-            const pass = encoder.beginComputePass();
+            const pass = beginPass?.(encoder) ?? encoder.beginComputePass();
             pass.setPipeline(pipeline);
             pass.setBindGroup(0, bindGroup);
             if (Array.isArray(groups)) pass.dispatchWorkgroups(...groups);

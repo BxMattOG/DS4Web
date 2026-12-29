@@ -124,17 +124,18 @@ export function gemmaKvBytes(shape, tokens, batch, half = false) {
     }, 0);
 }
 
-export async function createGemmaAttention(device, signal) {
+export async function createGemmaAttention(device, signal, profiler) {
     const module = await gemmaShaders(device).module("attention");
     const formats = [];
+    const begin = profiler ? (encoder) => profiler.begin(encoder, "attentionKv") : undefined;
     return async (queries, history, ranges) => {
         const half = Boolean(history.half);
-        const run = formats[+half] ??= pagedAttention(device, module, signal, half);
+        const run = formats[+half] ??= pagedAttention(device, module, signal, half, begin);
         return run(queries, history, ranges);
     };
 }
 
-function pagedAttention(device, module, signal, half) {
+function pagedAttention(device, module, signal, half, begin) {
     const constants = { kv_half: +half };
     let dispatch;
     const bindingLimit = storageLimit(device.limits);
@@ -156,7 +157,7 @@ function pagedAttention(device, module, signal, half) {
         }
         const prefill = parallelPrefill && queries.length >= 8 && end - first >= kvPageRows;
         const wholeWindow = prefill && queries.length >= 16 && bindingLimit >= pageBatchBytes;
-        const runPrefill = () => dispatchPrefill ??= createVectorDispatch(device, module, "gemma_attend_prefill", pageRows);
+        const runPrefill = () => dispatchPrefill ??= createVectorDispatch(device, module, "gemma_attend_prefill", pageRows, begin);
         const merged = new Float32Array(slices * stride);
         const pageBytes = kvPageRows * gemmaKvRowBytes(history);
         const batchSize = () => wholeWindow
@@ -192,8 +193,8 @@ function pagedAttention(device, module, signal, half) {
                 let partials;
                 try {
                     const run = await (wholeWindow
-                        ? dispatchWindow ??= createVectorDispatch(device, module, "gemma_attend_prefill", { ...constants, attention_page_rows: 0 })
-                        : prefill ? runPrefill() : dispatchBatch ??= createVectorDispatch(device, module, "gemma_attend_batch", pageRows));
+                        ? dispatchWindow ??= createVectorDispatch(device, module, "gemma_attend_prefill", { ...constants, attention_page_rows: 0 }, begin)
+                        : prefill ? runPrefill() : dispatchBatch ??= createVectorDispatch(device, module, "gemma_attend_batch", pageRows, begin));
                     const start = pages[0][0];
                     signal?.throwIfAborted();
                     const summaries = wholeWindow ? 1 : pages.length;
@@ -212,7 +213,7 @@ function pagedAttention(device, module, signal, half) {
             }
             for (const [start, kv] of pages) {
                 signal?.throwIfAborted();
-                const run = await (prefill ? runPrefill() : dispatch ??= createVectorDispatch(device, module, "gemma_attend", constants));
+                const run = await (prefill ? runPrefill() : dispatch ??= createVectorDispatch(device, module, "gemma_attend", constants, begin));
                 merge(await run(kv, input, Uint32Array.of(width, qHeads, heads, start), [qHeads, queries.length], merged.length));
             }
         }
