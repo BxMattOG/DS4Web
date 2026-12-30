@@ -227,6 +227,7 @@ function gemmaOptions() {
     return {
         gemmaAssistantFile: byId("gemma-assistant").files[0],
         gemmaHalfKv: byId("gemma-half-kv").checked,
+        gemmaWidePrefill: byId("gemma-wide-prefill").checked,
         gemmaPagedFusion: byId("gemma-paged-fusion").checked,
         gemmaDiskKv: byId("gemma-kv").checked,
         gemmaPrefixKv: byId("gemma-prefix-kv").checked,

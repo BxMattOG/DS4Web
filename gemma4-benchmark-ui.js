@@ -2,6 +2,7 @@ import { benchmarkSummary } from "./gemma4-benchmark-report.js";
 
 const hints = {
     stream: "Compare the default 16 MiB stream window with 4 MiB, 8 MiB and streaming off. Use a GPU cache smaller than the model.",
+    wide: "Compare adaptive prefill with fixed caps of up to 128, 160 and 192 rows. Use a partial GPU cache and more than 96 new tokens. Peak shows the size of live GPU buffers during prefill.",
     batch: "Compare 32, 48, 64 and 96 rows where supported. Use at least 96 new tokens to exercise all sizes.",
     partial: "Disable partial GPU decode while keeping the weight cache. Full GPU decode stays enabled.",
     fusion: "Keep the attention output and feed-forward block on the GPU for paged layers. Compare prefill and decode readbacks with a partial or zero GPU weight cache.",
@@ -116,6 +117,11 @@ function render(report) {
         if (variant === "default") row.className = "baseline";
         const setting = row.insertCell();
         setting.textContent = label;
+        if (metrics.peakBufferBytes) {
+            const peak = document.createElement("small");
+            peak.textContent = bytes(metrics.peakBufferBytes.median) + " peak";
+            setting.append(peak);
+        }
         if (notes.length) {
             const caveat = document.createElement("small");
             caveat.textContent = notes.join(", ");

@@ -1,7 +1,8 @@
 import { sampleFlashToken } from "./flash-engine.js";
+import { flashRowBytes } from "./flash-kernels.js";
 import { gemmaKvBytes } from "./gemma4-attention.js";
-import { createGemmaDecoder, gemmaPrefillRows } from "./gemma4-layer.js";
-import { gemmaMinFusedRows } from "./gemma4-prefill.js";
+import { createGemmaDecoder, gemmaLayerTensors, gemmaPrefillRows } from "./gemma4-layer.js";
+import { gemmaMinFusedRows, gemmaTextBatch } from "./gemma4-prefill.js";
 import { createGemmaTokenizer } from "./gemma4-tokenizer.js";
 import { WebGpuMemoryError } from "./gpu-dispatch.js";
 
@@ -16,6 +17,30 @@ export function gemmaBatchEnd(start, total, visionEnds, batch = gemmaPrefillRows
     }
     for (let i = start + 1; i < end; i++) if (visionEnds.has(i)) return i;
     return end;
+}
+
+// Only count projections scanned once per batch. A vocabulary head that
+// spills on its own does not make wider prefill worthwhile.
+function hasPartialWeightBudget({ layers, shape }, limit) {
+    if (!(limit > 0)) return false;
+    let bytes = 0;
+    for (const [i, layer] of layers.entries()) {
+        for (const { type, columns, rows } of gemmaLayerTensors(layer, shape.sliding[i])) {
+            bytes += rows * flashRowBytes(type, columns);
+            if (bytes > limit) return true;
+        }
+    }
+    return false;
+}
+
+// Try caps in ascending order. Keep the smaller allocation on a tie.
+export function gemmaWideBatch(shape, fresh, total, half, kvLimit, choices) {
+    let best = gemmaTextBatch;
+    for (const rows of choices) {
+        if (Math.ceil(fresh / rows) < Math.ceil(fresh / best) &&
+            gemmaKvBytes(shape, total, rows, half) <= kvLimit) best = rows;
+    }
+    return best;
 }
 
 // Bound concurrent GGUF slices even on the wider text prefill path.
@@ -58,7 +83,8 @@ export async function gemmaPrefillEmbeddings(decoder, tokens, positions, embeddi
 export async function generateGemma(kernels, model, {
     messages, thinking = false, maxTokens, temperature = 0, topP = 1, minP = 0.05, random = Math.random,
     gemmaMedia = [], assistant, checkpoint, promptCache, kvLimit = 1024 ** 3, signal, onProgress, onToken, onCheckpoint, onOptimization,
-    onPrefillStart, onPrefillEnd, onPromptLogits, gemmaHalfKv = false, gemmaReplyKv = "off", gemmaPagedFusion = false,
+    onPrefillStart, onPrefillEnd, onPromptLogits, gemmaHalfKv = false, gemmaReplyKv = "off",
+    gemmaPagedFusion = false, gemmaWidePrefill = false,
 }) {
     if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) throw new Error("Set a positive generation length.");
     if (!(Number.isFinite(temperature) && temperature >= 0 && topP > 0 && topP <= 1 && minP >= 0 && minP <= 1)) {
@@ -84,9 +110,12 @@ export async function generateGemma(kernels, model, {
         throw new Error("Gemma KV memory budget exceeded. Shorten the prompt, media, or generation limit.");
     }
     let textBatch = gemmaPrefillRows;
-    if (!gemmaMedia.length && kernels.gemmaPrefillRows > textBatch &&
-        gemmaKvBytes(model.shape, total, kernels.gemmaPrefillRows, half) <= kvLimit) {
-        textBatch = kernels.gemmaPrefillRows;
+    if (!gemmaMedia.length && kernels.gemmaPrefillRows > textBatch) {
+        const rows = kernels.gemmaPrefillRows;
+        if (gemmaKvBytes(model.shape, total, rows, half) <= kvLimit) textBatch = rows;
+        else if (rows > gemmaTextBatch && gemmaKvBytes(model.shape, total, gemmaTextBatch, half) <= kvLimit) {
+            textBatch = gemmaTextBatch;
+        }
     }
     let previous = promptCache?.prefix;
     if (promptCache) promptCache.prefix = null;
@@ -139,8 +168,19 @@ export async function generateGemma(kernels, model, {
         const headroom = kvLimit - gemmaKvBytes(model.shape, total, Math.max(maxBatch, textBatch), half);
         const reserve = decoder.histories.reduce((bytes, history) => bytes + history.rewindReserveBytes(replyStart, ids.length, total), 0);
         if (reserve > 0 && reserve <= Math.min(headroom, maxRewindReserveBytes)) {
-            // Hold evicted pages by reference, and only through the evaluated prompt.
+            // Preserve a rewind reservation the default batch could afford.
             for (const history of decoder.histories) history.protectRewind(replyStart, ids.length);
+            kvLimit -= reserve;
+        }
+    }
+    // Both in-memory rewind and disk restore can change the best cap.
+    const fresh = ids.length - position;
+    if (gemmaWidePrefill && !assistant && !gemmaMedia.length && textBatch === gemmaTextBatch && fresh > textBatch) {
+        const choices = kernels.gemmaWideRows?.(model.shape.hidden) ?? [];
+        const rows = gemmaWideBatch(model.shape, fresh, total, half, kvLimit, choices);
+        if (rows > textBatch && hasPartialWeightBudget(model, kernels.gemmaWeightLimit?.())) {
+            textBatch = rows;
+            onOptimization?.(`Using up to ${rows} rows for ${fresh} new tokens in Gemma prefill.`);
         }
     }
     const resumed = position, priorFusions = decoder.pagedFusions;
@@ -217,8 +257,8 @@ export async function generateGemma(kernels, model, {
                 // ring, since its writes may already have wrapped over old KV.
                 kernels.releaseGemmaPrefillScratch?.();
                 for (const history of decoder.histories) history.discardUncommitted(position);
-                textBatch = gemmaPrefillRows;
-                onOptimization?.("Low WebGPU memory. Retrying Gemma prefill in 32-row batches.");
+                textBatch = end - position > gemmaTextBatch ? gemmaTextBatch : gemmaPrefillRows;
+                onOptimization?.(`Low WebGPU memory. Retrying Gemma prefill in ${textBatch}-row batches.`);
                 beginPrefill();
                 continue;
             }

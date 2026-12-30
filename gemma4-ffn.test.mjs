@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createFlashKernels, flashRowBytes, prepareGemmaHead, F16, Q4_0, Q8_0 } from "./flash-kernels.js";
-import { createGemmaAttention } from "./gemma4-attention.js";
+import { createGemmaAttention, createGemmaHistory } from "./gemma4-attention.js";
 import { createWeightCache } from "./weight-cache.js";
 import { computeShader } from "./gpu-dispatch.js";
 
@@ -148,19 +148,46 @@ test("shared pipelines keep profiling callbacks local to each dispatch", async (
 
 test("portable and tiled prefill allow 96 rows only within WebGPU limits", async (t) => {
     for (const tiled of [false, true]) {
-        assert.equal((await fixture(t, { tiled })).kernels.gemmaPrefillRows, 96);
+        const { kernels } = await fixture(t, { tiled });
+        assert.equal(kernels.gemmaPrefillRows, 96);
+        assert.deepEqual(kernels.gemmaWideRows(15360), [128, 160, 192]);
+        for (const [groups, caps] of [[15359, []], [15360, [128]], [23039, [128, 160]]]) {
+            const limits = { maxComputeWorkgroupsPerDimension: groups };
+            assert.deepEqual((await fixture(t, { tiled, limits })).kernels.gemmaWideRows(15360), caps);
+        }
         for (const limits of [{ maxBufferSize: 8 * 1024 ** 2 }, { maxStorageBufferBindingSize: 8 * 1024 ** 2 },
             { maxComputeWorkgroupsPerDimension: 8192 }, { maxComputeInvocationsPerWorkgroup: 64 },
             { maxComputeWorkgroupSizeX: 64 }]) {
-            assert.equal((await fixture(t, { tiled, limits })).kernels.gemmaPrefillRows, undefined);
+            const { kernels } = await fixture(t, { tiled, limits });
+            assert.equal(kernels.gemmaPrefillRows, undefined);
+            assert.deepEqual(kernels.gemmaWideRows(15360), []);
         }
     }
+});
+
+test("192 global queries can share an eight-page readback within device binding limits", async (t) => {
+    const { device, calls, buffers } = await fixture(t, { limits: { maxStorageBufferBindingSize: 16 * 1024 ** 2 } });
+    const create = device.createBuffer;
+    device.createBuffer = (options) => {
+        const buffer = create(options);
+        // Supply a nonzero softmax denominator for each simulated query.
+        if (options.usage & GPUBufferUsage.MAP_READ) new Float32Array(buffer.data).fill(1);
+        return buffer;
+    };
+    const history = createGemmaHistory(512, 1, 0);
+    history.restore(0, new Float32Array(1024 * history.stride), 1024);
+    const queries = Array(192).fill(new Float32Array(16 * 512));
+    const attention = await createGemmaAttention(device);
+    await attention(queries, history, queries.map((_, i) => [0, 833 + i]), true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].resources[0].buffer.size, 4 * 1024 ** 2);
+    assert.ok(buffers.every((b) => b.size <= device.limits.maxStorageBufferBindingSize && b.destroyed === 1));
 });
 
 test("portable projections select scalar, eight-token and tail kernels without over-dispatching", async (t) => {
     const { kernels, calls, buffers } = await fixture(t);
     for (const type of [Q4_0, Q8_0]) {
-        for (const batch of [1, 2, 4, 7, 8, 9, 15, 16, 31, 32, 33, 34, 35, 36, 37, 38, 39, 73, 95, 96]) {
+        for (const batch of [1, 2, 4, 7, 8, 9, 15, 16, 31, 32, 33, 34, 35, 36, 37, 38, 39, 73, 95, 96, 128, 156, 160, 191, 192]) {
             await kernels.gemmaMatvec(tensor(type), input(batch));
             const call = calls.pop();
             const eight = batch > 32 || batch % 8 === 0;

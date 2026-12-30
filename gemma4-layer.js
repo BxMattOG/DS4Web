@@ -1,6 +1,6 @@
 import { createGemmaRotations, gemmaRotationTable, rotateGemmaRow } from "./gemma4-rope.js";
 import { createGemmaHistory, gemmaAttentionBounds } from "./gemma4-attention.js";
-import { gemmaMinFusedRows } from "./gemma4-prefill.js";
+import { gemmaMinFusedRows, gemmaTextBatch } from "./gemma4-prefill.js";
 import { rms } from "./flash-layer.js";
 import { gelu } from "./numeric.js";
 
@@ -182,7 +182,7 @@ export function createGemmaDecoder(kernels, model, targetHistory, half = false, 
             const ranges = positions.map((pos) => targetHistory
                 ? [Math.max(0, local ? history.end - shape.window : 0), history.end]
                 : gemmaAttentionBounds(pos, history.window, visionEnds?.get(pos) ?? pos + 1));
-            mixed = await kernels.gemmaAttention(queries, history, ranges);
+            mixed = await kernels.gemmaAttention(queries, history, ranges, textPrefill && rows.length > gemmaTextBatch);
         }
         const [, , , postAttn, ffnScale, postFfn, [factor]] = await parameters;
         if (mixed && fusePaged && kernels.gemmaPagedFfn) {
@@ -198,9 +198,9 @@ export function createGemmaDecoder(kernels, model, targetHistory, half = false, 
         const residuals = attentionOutput.map((x, i) => add(rows[i], rms(x, postAttn, epsilon)));
         const ffn = residuals.map((x) => rms(x, ffnScale, epsilon));
         let down;
-        // An entire bidirectional image span can be larger than a text batch.
-        const maxFfnRows = visionEnds?.size ? gemmaPrefillRows : kernels.gemmaPrefillRows ?? gemmaPrefillRows;
-        if (kernels.gemmaFfn && rows.length <= maxFfnRows) {
+        // The text scheduler already checked the FFN limits. A bidirectional
+        // image span can exceed them, so keep its conservative cutoff.
+        if (kernels.gemmaFfn && (textPrefill || rows.length <= gemmaPrefillRows)) {
             down = await kernels.gemmaFfn(layer.tensor("ffn_gate"), layer.tensor("ffn_up"), layer.tensor("ffn_down"), ffn);
         } else {
             const gates = await project("ffn_gate", ffn), up = await project("ffn_up", ffn);

@@ -3,7 +3,7 @@ import { createGemmaRotationBuffers } from "./gemma4-rope.js";
 import { createGemmaParameters, gemmaShaders } from "./gemma4-setup.js";
 import { createGemmaProjectionCache } from "./gemma4-projection-cache.js";
 import { createGemmaWeightStream } from "./gemma4-stream.js";
-import { bindGemmaPrefillKv, createGemmaPrefillKv, gemmaMinFusedRows, gemmaPrefillSlabLimit } from "./gemma4-prefill.js";
+import { bindGemmaPrefillKv, createGemmaPrefillKv, gemmaMinFusedRows, gemmaPrefillSlabLimit, gemmaTextBatch } from "./gemma4-prefill.js";
 import { computeShader, createGpuScratchPool, storageLimit, WebGpuMemoryError, withGpuErrors, withStorageInputs } from "./gpu-dispatch.js";
 import { roundEven } from "./numeric.js";
 import { q8RowBytes } from "./q8-matvec.js";
@@ -258,6 +258,7 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
     const gemmaTileBytes = (weightCache?.stats().gpuLimit ?? 0) >= 4 * 1024 ** 3 ? 16 * 1024 ** 2 : 4 * 1024 ** 2;
     // Keep the shared-memory tile on the adapters already using it.
     const wideGroups = device.limits.maxComputeInvocationsPerWorkgroup >= 128 && device.limits.maxComputeWorkgroupSizeX >= 128;
+    const wideText = wideGroups && storageBytes >= 16 * 1024 ** 2 && workgroups >= 12288;
     const tiledPrefill = wideGroups && device.features.has("subgroups") && device.limits.maxComputeWorkgroupStorageSize >= 16 * 1024;
     const packedFfn = !tiledPrefill && device.adapterInfo?.vendor === "intel" && device.adapterInfo.architecture === "xe-lpg";
     const prefillScratch = weightCache ? createGpuScratchPool(device, 96 * 1024 ** 2) : null;
@@ -318,8 +319,14 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
             return releaseGemmaHandoff();
         },
         releaseGemmaHandoff,
-        // A 96-row 12B FFN needs 5.625 MiB and at most 11,520 activation groups.
-        gemmaPrefillRows: wideGroups && storageBytes >= 16 * 1024 ** 2 && workgroups >= 12288 ? 96 : undefined,
+        gemmaPrefillRows: wideText ? gemmaTextBatch : undefined,
+        // The largest 12B FFN activation at 192 rows needs 11.25 MiB and
+        // 23,040 groups. Check both even when a packed path skips GeGLU.
+        gemmaWideRows(hidden) {
+            return wideText ? [128, 160, 192].filter((rows) =>
+                rows * hidden * 4 <= storageBytes && Math.ceil(rows * hidden / 128) <= workgroups) : [];
+        },
+        gemmaWeightLimit: () => weightCache?.stats().gpuLimit,
         async gemmaMatvec(tensor, inputs) {
             gemmaProjection ??= createGemmaProjection(device, signal, weightCache, gemmaPipelines);
             return gemmaProjection.project([tensor], inputs);

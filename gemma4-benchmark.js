@@ -11,8 +11,8 @@ const MiB = 1024 ** 2;
 
 // Only the disposable worker instruments the device. Host timers observe
 // existing API calls. The optional query resolve runs outside these phases.
-export function benchmarkCounters(device, cache, profile = false, profiler = null) {
-    let current, before, started;
+export function benchmarkCounters(device, cache, profile = false, profiler = null, trackBuffers = false) {
+    let current, before, started, liveBytes = 0;
     const queue = device.queue;
     const submit = queue.submit.bind(queue), write = queue.writeBuffer.bind(queue), create = device.createBuffer.bind(device);
     queue.submit = (commands) => {
@@ -37,6 +37,19 @@ export function benchmarkCounters(device, cache, profile = false, profiler = nul
         const host = options.mappedAtCreation && current?.host;
         const start = host ? performance.now() : 0;
         const buffer = create(options);
+        if (trackBuffers) {
+            // Logical buffer sizes include cache entries and pooled scratch.
+            // Queued commands may keep physical allocations alive for longer.
+            const destroy = buffer.destroy.bind(buffer);
+            let bytes = buffer.size;
+            liveBytes += bytes;
+            if (current) current.peakBufferBytes = Math.max(current.peakBufferBytes, liveBytes);
+            buffer.destroy = () => {
+                liveBytes -= bytes;
+                bytes = 0;
+                destroy();
+            };
+        }
         if (current && options.mappedAtCreation) current.mappedUploadBytes += options.size;
         if (host) {
             // The ordinary tile upload allocates, copies and unmaps in one
@@ -87,6 +100,7 @@ export function benchmarkCounters(device, cache, profile = false, profiler = nul
             profiler?.phase(name);
             current = name ? (phases[name] = { submissions: 0, readbacks: 0, readbackBytes: 0,
                 writeBytes: 0, mappedUploadBytes: 0, projections: {} }) : null;
+            if (trackBuffers && current) current.peakBufferBytes = liveBytes;
             if (profile && current) {
                 started = performance.now();
                 current.host = { firstSubmitMs: null, writeMs: 0, mappedUploadMs: 0, submitMs: 0, mapWaitMs: 0, drainWaitMs: 0 };
@@ -149,7 +163,7 @@ async function measureTurn(runtime, entry, promptCache, turn, progress) {
     const t0 = performance.now();
     const result = await generateGemma(active, model, {
         messages: [], signal, promptCache, kvLimit, maxTokens: options.maxTokens, gemmaHalfKv: options.half,
-        gemmaPagedFusion: variant.pagedFusion,
+        gemmaPagedFusion: variant.pagedFusion, gemmaWidePrefill: variant.widePrefill,
         onOptimization(note) { optimizations.push(note); },
         onPrefillStart(position) {
             reused = position;
@@ -211,7 +225,7 @@ export async function runGemmaBenchmark(device, files, options, signal, send) {
         maxPassesPerPhase: profiler?.capacity ?? null, defaultStreamWindowBytes: weightUploadWindow / 2,
     };
     const prepare = async (cache, gemmaTileLimit) => {
-        const counters = benchmarkCounters(device, cache, profile, profiler);
+        const counters = benchmarkCounters(device, cache, profile, profiler, experiment === "wide");
         const kernels = await createFlashKernels(device, signal, cache, { gemmaBenchmark: counters, gemmaTileLimit });
         return { kernels, counters };
     };
@@ -244,7 +258,8 @@ async function runGenerationBenchmark(device, files, options, signal, send, comm
     const { kernels, counters } = await prepare(cache, synthetic ? 512 : Infinity);
     kernels.gemmaAttention = await createGemmaAttention(device, signal, counters.profiler);
     const rowLimit = kernels.gemmaPrefillRows ?? 32;
-    const { variants, skipped } = benchmarkVariants(experiment, rowLimit, counters.paths.packedFfn);
+    const wideRows = kernels.gemmaWideRows(model.shape.hidden);
+    const { variants, skipped } = benchmarkVariants(experiment, rowLimit, counters.paths.packedFfn, wideRows);
     const schedule = [...benchmarkSchedule(variants, repeats)];
     const turns = await Promise.all(prompts.map(async ({ turn, chat }) => ({
         turn, tokens: chat.ids.length, sha256: await promptHash(chat.ids),
@@ -255,7 +270,7 @@ async function runGenerationBenchmark(device, files, options, signal, send, comm
         quantization: model.quantization, context: model.context,
         ffnGgmlTypes: [...new Set(model.layers.map((l) => l.tensor("ffn_gate").type))],
         precision: options.half ? "FP16" : "FP32", maxTokens, exact: options.exact,
-        requestedCache: synthetic ? null : options.weightCache, budget, kvLimit, rowLimit,
+        requestedCache: synthetic ? null : options.weightCache, budget, kvLimit, rowLimit, wideRows,
         variants, skipped, turns, total,
     };
     send({ benchmarkHeader: header });

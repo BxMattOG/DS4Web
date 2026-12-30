@@ -127,10 +127,10 @@ export async function createGemmaAttention(device, signal, profiler) {
     const { lazyVector } = computeShader(device, "gemma4-attention");
     const formats = [];
     const begin = profiler ? (encoder) => profiler.begin(encoder, "attentionKv") : undefined;
-    return async (queries, history, ranges) => {
+    return async (queries, history, ranges, wideText = false) => {
         const half = Boolean(history.half);
         const run = formats[+half] ??= pagedAttention(device, lazyVector, signal, half, begin);
-        return run(queries, history, ranges);
+        return run(queries, history, ranges, wideText);
     };
 }
 
@@ -144,7 +144,7 @@ function pagedAttention(device, lazyVector, signal, half, begin) {
     const runWindow = lazyVector("gemma_attend_prefill", { ...constants, attention_page_rows: 0 }, begin);
     const runBatch = lazyVector("gemma_attend_batch", pageRows, begin);
     let batchLimit = Math.min(8, device.limits.maxComputeWorkgroupsPerDimension);
-    return async function attention(queries, history, ranges) {
+    return async function attention(queries, history, ranges, wideText) {
         const { width, heads } = history, queryWidth = queries[0].length, qHeads = queryWidth / width;
         const stride = width + 2, slices = queries.length * qHeads;
         if (!Number.isInteger(qHeads) || qHeads % heads || width > 512) throw new Error("Invalid Gemma attention shape.");
@@ -161,8 +161,12 @@ function pagedAttention(device, lazyVector, signal, half, begin) {
         const wholeWindow = prefill && queries.length >= 16 && bindingLimit >= pageBatchBytes;
         const merged = new Float32Array(slices * stride);
         const pageBytes = kvPageRows * gemmaKvRowBytes(history);
+        // With 192 global queries, input and both result buffers alone take
+        // 18 MiB. Keep up to eight pages per readback on the wider text path.
+        const windowBudget = wideText ? 2 * pageBatchBytes : pageBatchBytes;
         const batchSize = () => wholeWindow
-            ? Math.max(1, Math.min(batchLimit, Math.floor((pageBatchBytes - input.byteLength - 2 * merged.byteLength) / pageBytes)))
+            ? Math.max(1, Math.min(batchLimit, Math.floor(bindingLimit / pageBytes),
+                Math.floor((windowBudget - input.byteLength - 2 * merged.byteLength) / pageBytes)))
             : Math.max(1, Math.min(batchLimit, Math.floor(bindingLimit / Math.max(pageBytes, merged.byteLength)),
                 Math.floor((pageBatchBytes - input.byteLength) / (pageBytes + 2 * merged.byteLength))));
         function merge(partial) {

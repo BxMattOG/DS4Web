@@ -1,7 +1,7 @@
 // Shared by the worker, the diagnostics view and model-free tests.
 const MiB = 1024 ** 2;
 
-export function benchmarkVariants(experiment, rowLimit, intelFfn) {
+export function benchmarkVariants(experiment, rowLimit, intelFfn, wideRows = []) {
     const variants = [{ id: "default", label: "Default" }], skipped = [];
     const include = (name) => experiment === name || experiment === "all";
     if (include("stream")) {
@@ -15,6 +15,12 @@ export function benchmarkVariants(experiment, rowLimit, intelFfn) {
             if (rows > rowLimit) skipped.push(`${rows} rows exceed the device limit.`);
             else if (rows !== rowLimit) variants.push({ id: "batch-" + rows, label: rows + " rows", rows });
         }
+    }
+    if (include("wide")) {
+        if (wideRows.length) {
+            variants.push({ id: "wide-auto", label: "Adaptive", widePrefill: true });
+            for (const rows of wideRows) variants.push({ id: "batch-" + rows, label: rows + " rows", rows });
+        } else skipped.push("Wide prefill exceeds the device limit.");
     }
     if (include("partial")) variants.push({ id: "partial-off", label: "Partial off", partial: false });
     if (include("fusion")) variants.push({ id: "fusion-on", label: "Paged fusion", pagedFusion: true });
@@ -108,7 +114,7 @@ function caveats(variant, trials, baseline) {
         Object.keys(t.phases).every((key) => t.phases[key].streamWindows === b.phases[key].streamWindows)))) {
         notes.push("Same stream window count");
     }
-    if (variant.rows && trials.every((t) => baseline.some((b) => b.batches.join() === t.batches.join()))) {
+    if ((variant.rows || variant.widePrefill) && trials.every((t) => baseline.some((b) => b.batches.join() === t.batches.join()))) {
         notes.push("Same batches");
     }
     if (variant.partial === false && !baseline.some((t) => t.result.partialSteps)) notes.push("No partial decode");
@@ -217,7 +223,10 @@ export function benchmarkSummary(report) {
         for (const variant of variants) {
             const group = measured.filter((t) => t.variant === variant.id);
             if (!group.length) continue;
-            const metrics = relativeMetrics(group.map((t) => t.rates), defaults);
+            const metrics = relativeMetrics(group.map((t) => {
+                const { peakBufferBytes } = t.phases.prefill;
+                return peakBufferBytes === undefined ? t.rates : { ...t.rates, peakBufferBytes };
+            }), defaults);
             if (variant.id === "default") defaults = metrics;
             const notes = caveats(variant, group, baseline);
             rows.push({ turn, variant: variant.id, label: variant.label, runs: group.length, metrics,

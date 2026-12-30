@@ -1,6 +1,6 @@
 # Gemma 4 12B performance review
 
-Use [Benchmark Gemma 4](BENCHMARK.md) in Diagnostics to investigate hardware differences. For a partially cached model, start with weight streaming and partial decode. For a fully cached model, start with prefill batch size and the packed projection path. Repeat interesting cases with [GPU timestamps](BENCHMARK.md#gpu-and-host-profiling) to break down the cost by operation. [Full-size projection tests](BENCHMARK.md#full-size-projection-tests) can isolate streaming and kernel behavior without the full GGUF.
+Use [Benchmark Gemma 4](BENCHMARK.md) in Diagnostics to investigate hardware differences. For a partially cached model, start with weight streaming, [wide prefill](#experimental-wide-prefill) and partial decode. For a fully cached model, start with prefill batch size and the packed projection path. Repeat interesting cases with [GPU timestamps](BENCHMARK.md#gpu-and-host-profiling) to break down the cost by operation. [Full-size projection tests](BENCHMARK.md#full-size-projection-tests) can isolate streaming and kernel behavior without the full GGUF.
 
 The review of [5957ee0](https://github.com/BxMattOG/DS4Web/tree/5957ee051190beaf80affe7edfb8e92c390aac03) identified a gap between the automatic GPU weight cache ceiling of 2 GiB and the 6.24 GiB needed for full Q4_0 residency. **Partial GPU decoding now runs automatically** when at least the first layer fits. At 2 GiB, up to 16 of 48 uniform Q4_0 layers can keep their intermediate results and KV on the GPU across decode steps. The remaining layers and output head still account for most of the weight traffic. [Packed projections](#4-packed-feed-forward-projections) now share weights across eight prompt tokens and fuse the feed-forward activation on the portable path. [Fused text prefill](#1-reuse-kv-across-text-batches) keeps eligible layers’ KV on the GPU between prompt batches and [passes it directly into decoding](#gpu-kv-handoff).
 
@@ -78,7 +78,7 @@ The default FP32 KV payload per new token is `2 × head width × KV heads × 4 b
 | 12,288 | 1,024 MiB | 1,184 MiB |
 | 262,144 | 8,832 MiB | 8,992 MiB |
 
-[Host history](../gemma4-attention.js) rounds to 128-row pages and allows sliding overlap during a batch. For 32- and 96-row text batches the sliding allowance rounds to the same 1,280 rows at long contexts. The [engine](../gemma4-engine.js) checks prompt plus maximum generation length. Protected rewind pages can take up to 512 MiB of remaining budget.
+[Host history](../gemma4-attention.js) rounds to 128-row pages and allows sliding overlap during a batch. For 32 through 128 rows the sliding allowance rounds to 1,280 rows at long contexts. At 160 or 192 rows it rounds to 1,408, adding up to 80 MiB for FP32 or 40 MiB for FP16. The [engine](../gemma4-engine.js) checks prompt plus maximum generation length. Protected rewind pages can take up to 512 MiB of remaining budget.
 
 - In FP32, the [worker](../probe-worker.js) budgets up to a quarter of reported free RAM for host KV, capped at 4 GiB. Without the probe the engine defaults to 1 GiB. These budgets admit up to 105,472 and 7,168 text tokens respectively under the current formula. Actual available memory can be lower.
 - [Resident GPU KV](../gemma4-resident.js) has a separate 1 GiB limit. With 128 MiB storage bindings, 256 MiB buffers and 256-byte alignment the planner returns 12,288 tokens and 512-row global pages for all 48 layers. A shorter resident prefix can support more positions within the same budget. At capacity, generation can continue on the paged path. This limit excludes weight buffers and scratch.
@@ -485,6 +485,51 @@ const { traceGemmaFfn } = await import("./gemma4-ffn-trace.js")
 for (const batch of [73, 96]) {
     console.table(await traceGemmaFfn({ control, batches: [batch], chunked: true, streamed: true, runs: 4 }))
 }
+```
+
+#### Experimental wide prefill
+
+**Widen Gemma prefill** is off by default. In text chat without an assistant, the [scheduler](../gemma4-engine.js) first restores any matching prompt prefix. It considers the remaining tokens only when the GPU weight budget is positive and smaller than the combined layer projections. It uses each tensor's actual type and excludes the vocabulary head, which runs just once at the end of prefill. The budget is an estimate of residency. It cannot tell which tiles are already warm.
+
+Starting at 96 rows, the scheduler tries 128, 160 and 192 in order. A cap must save at least one pass over the current best and fit both the device and host KV budgets. The smallest cap with the fewest passes wins. Protected rewind pages keep priority. A WebGPU allocation failure rolls back only uncommitted rows and retries at 96 and then 32 if needed. The 1 GiB GPU KV limit and decode policy stay unchanged.
+
+| Fresh tokens | Chosen cap with headroom | Passes, default → adaptive | Estimated reduction in layer uploads |
+| ---: | ---: | ---: | ---: |
+| 76 | 96 | 1 → 1 | 0 GiB |
+| 156 | 160 | 2 → 1 | 3.71 GiB |
+| 193 | 128 | 3 → 2 | 3.71 GiB |
+| 615 | 160 | 7 → 4 | 11.13 GiB |
+| 4,096 | 192 | 43 → 22 | 77.91 GiB |
+
+These estimates assume uniform Q4_0 and 2 GiB of useful layer cache hits on every pass through 5.710 GiB of projections. Actual traffic depends on the GGUF, cache contents and driver. No 12B throughput was measured here.
+
+One FP32 FFN activation at 96, 128, 160 or 192 rows takes 5.625, 7.5, 9.375 or 11.25 MiB respectively. The 192-row path needs up to 23,040 workgroups per dimension. For global [paged attention](../gemma4-attention.js), 192 queries plus the result and readback buffers already need about 18 MiB. Wide text batches allow up to 32 MiB for that operation so it can still process eight KV pages at once. Each binding must fit the device limit. The regular 16 MiB path remains in use for smaller batches and media.
+
+**Synthetic results.** Chromium 156 on Linux, SwiftShader pinned to two logical CPUs, portable kernels, a two-layer synthetic GGUF, 6 KiB GPU weight cache (one layer), 4 MiB RAM cache, 512-byte weight tiles and 1 KiB stream windows. The [control](https://github.com/BxMattOG/DS4Web/tree/9bff048) and candidate alternated order on one device with separate warm caches. The table excludes the cold run and first warm-up per setting. Each turn emitted four greedy tokens. Times are median milliseconds from prefill start to its end. Live buffer peaks include persistent GPU buffers and exclude browser and driver overhead.
+
+| Case | Pairs | Actual batches | Prefill ms | Readbacks | Peak live buffer bytes | Faster pairs |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| FP32 opening | 6 | 76 → 76 | 697.45 → 718.80 | 5 → 5 | 207,688 → 207,656 | 2/6 |
+| FP32 follow-up | 6 | 96 + 60 → 156 | 2,803.60 → 2,666.15 | 10 → 5 | 333,000 → 421,288 | 5/6 |
+| FP16 follow-up | 2 | 96 + 60 → 156 | 2,646.40 → 2,633.55 | 10 → 5 | 301,832 → 386,280 | 1/2 |
+| FP32 longer prompt | 4 | 96 + 88 + 9 → 128 + 65 | 2,553.85 → 2,511.65 | 15 → 10 | 391,432 → 390,360 | 4/4 |
+| FP32 with paged fusion | 2 | 96 + 93 → 189 | 2,597.50 → 2,573.55 | 8 → 4 | 403,480 → 511,264 | 1/2 |
+
+The follow-up reused 72 of 228 tokens. FP32 prefill time fell **4.9%** while peak live buffer bytes rose **26.5%**. Streamed projection weights fell from 10,224 to 5,112 bytes, with zero weight-cache file reads. Both precisions produced identical follow-up logits, final hidden rows, visible KV and greedy IDs against their respective warm controls. Across these measured rows the largest absolute prompt logit difference was 8.94e-8 on the 193-token case. Greedy IDs always matched.
+
+In a separate four-round cap sweep the 156-token follow-up took 2,838.70, 2,867.25, 2,651.85 and 2,615.55 ms at caps of 96, 128, 160 and 192. The last two execute the same 156-row batch. Timing differences with identical work illustrate run-to-run noise. A fully cached control kept 96 + 60 and took 2,101.10 → 2,265.80 ms in two pairs. With **zero GPU weight cache**, widening 96 + 91 to 187 in an early experiment slowed prefill from 2,070.05 to 2,331.25 ms across two pairs despite halving streamed bytes. Adaptive chat keeps the usual cap with either zero or full caching.
+
+The [streamed FFN trace](../gemma4-ffn-trace.js) also tested 156 inputs at the 12B embedding width of 3,840 with the hidden width reduced to 512. A single batch cut Q4_0 uploads from 6,635,520 to 3,317,760 bytes and submissions from six to three. Every output element matched. Median block time fell **5.8%**, from 8,408.05 to 7,920.45 ms, with three wins in four alternating warm pairs.
+
+A separate attention check used 16 query heads, 1,024 FP32 KV rows and the 12B head widths. Each query could see one known value at a different position. For 192 queries, increasing the temporary window budget from 16 to 32 MiB reduced global attention submissions from eight to one and sliding-layout submissions from three to one. All returned values matched. This checks page handling at the full widths. It does not time the cost of a long causal softmax.
+
+To reproduce the prompt lengths in [Benchmark → Wide prefill](BENCHMARK.md#testing-wide-prefill), use **Synthetic · partial**, FP32, four outputs and complete token replay. Generate the two JSON arrays in a JavaScript console. The dialog shares warm weights across variants and uses production stream windows, so submission counts and timings can differ. Repeat on the target GPU with real model weights and prompts before enabling this in chat.
+
+```js
+const ids = (n, seed) => Array.from({ length: n }, (_, i) => 275 + (seed + i * 47 + (i % 13) ** 2) % 90)
+const opening = [2, ...ids(75, 0)]
+JSON.stringify(opening)
+JSON.stringify([...opening.slice(0, 72), ...ids(156, 17)])
 ```
 
 ### 7. Further prefill work
