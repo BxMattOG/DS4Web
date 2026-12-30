@@ -9,7 +9,7 @@ test("the sweep changes one option at a time and skips unsupported comparisons",
     const { variants, skipped } = benchmarkVariants("all", 96, true);
     assert.deepEqual(skipped, []);
     assert.deepEqual(variants.map((v) => v.id), ["default", "stream-0", "stream-4", "stream-8", "batch-32",
-        "batch-48", "batch-64", "partial-off", "packed-4", "packed-8", "kv-off", "intel-off"]);
+        "batch-48", "batch-64", "partial-off", "fusion-on", "packed-4", "packed-8", "kv-off", "intel-off"]);
     for (const variant of variants.slice(1)) assert.equal(Object.keys(variant).length, 3);
     const limited = benchmarkVariants("all", 32, false);
     assert.equal(limited.skipped.length, 4);
@@ -86,9 +86,10 @@ test("summary excludes warm-ups and flags inactive controls, mismatches and file
     });
     const trials = [{ ...trial("default", 100), stage: "cold", comparison: null },
         { ...trial("default", 100), stage: "warmup" }, trial("default", 3), trial("default", 5),
-        trial("partial-off", 1, true), trial("batch-32", 4), trial("packed-4", 9), trial("stream-0", 5)];
+        trial("partial-off", 1, true), trial("batch-32", 4), trial("packed-4", 9), trial("stream-0", 5),
+        trial("fusion-on", 6)];
     const rows = benchmarkSummary({ variants, turns: [{ turn: "opening" }], trials });
-    assert.equal(rows.length, 5);
+    assert.equal(rows.length, 6);
     assert.deepEqual(rows[0].metrics.prefillTps, { n: 2, min: 3, median: 4, max: 5 });
     assert.equal(rows[0].metrics.steadyTps, null);
     assert.equal(rows[1].metrics.prefillTps.changePct, 25);
@@ -96,7 +97,10 @@ test("summary excludes warm-ups and flags inactive controls, mismatches and file
     assert.deepEqual(rows[2].notes, ["Same batches"]);
     assert.deepEqual(rows[3].notes, ["No partial decode", "File reads", "Token mismatch"]);
     assert.equal(rows[3].maxAbsLogitDiff, 1);
-    assert.deepEqual(rows[4].notes, ["Same packed kernel"]);
+    assert.deepEqual(rows[4].notes, ["No paged layers fused"]);
+    assert.deepEqual(rows[5].notes, ["Same packed kernel"]);
+    trials.at(-1).phases.prefill.projections.pagedFfn = 1;
+    assert.deepEqual(benchmarkSummary({ variants, turns: [{ turn: "opening" }], trials })[4].notes, []);
 });
 
 test("device counters separate submissions, typed writes, mapped bytes, readbacks and staging waits", async () => {

@@ -58,7 +58,7 @@ export async function gemmaPrefillEmbeddings(decoder, tokens, positions, embeddi
 export async function generateGemma(kernels, model, {
     messages, thinking = false, maxTokens, temperature = 0, topP = 1, minP = 0.05, random = Math.random,
     gemmaMedia = [], assistant, checkpoint, promptCache, kvLimit = 1024 ** 3, signal, onProgress, onToken, onCheckpoint, onOptimization,
-    onPrefillStart, onPrefillEnd, onPromptLogits, gemmaHalfKv = false, gemmaReplyKv = "off",
+    onPrefillStart, onPrefillEnd, onPromptLogits, gemmaHalfKv = false, gemmaReplyKv = "off", gemmaPagedFusion = false,
 }) {
     if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) throw new Error("Set a positive generation length.");
     if (!(Number.isFinite(temperature) && temperature >= 0 && topP > 0 && topP <= 1 && minP >= 0 && minP <= 1)) {
@@ -71,7 +71,8 @@ export async function generateGemma(kernels, model, {
     const { ids, embeddings, visionEnds, replyStart } = tokenizer.chat(messages, thinking, gemmaMedia, { keepEmptyThought });
     const total = ids.length + maxTokens;
     const half = Boolean(gemmaHalfKv);
-    const newDecoder = () => createGemmaDecoder(kernels, model, undefined, half);
+    const fusePaged = Boolean(gemmaPagedFusion && !gemmaMedia.length && !assistant);
+    const newDecoder = () => createGemmaDecoder(kernels, model, undefined, half, fusePaged);
     if (total > model.context) throw new Error(`Prompt and generation exceed Gemma's ${model.context}-token context.`);
     let maxBatch = gemmaPrefillRows;
     const vision = new Map();
@@ -90,7 +91,7 @@ export async function generateGemma(kernels, model, {
     let previous = promptCache?.prefix;
     if (promptCache) promptCache.prefix = null;
     let decoder, position = 0, hidden, reusedReplyTokens = 0;
-    if (previous && !gemmaMedia.length && previous.decoder.histories[0].half === half) {
+    if (previous && !gemmaMedia.length && previous.decoder.histories[0].half === half && previous.decoder.fusePaged === fusePaged) {
         const length = Math.min(ids.length, previous.ids.length);
         let match = 0;
         while (match < length && ids[match] === previous.ids[match]) match++;
@@ -142,7 +143,7 @@ export async function generateGemma(kernels, model, {
             for (const history of decoder.histories) history.protectRewind(replyStart, ids.length);
         }
     }
-    const resumed = position;
+    const resumed = position, priorFusions = decoder.pagedFusions;
     const saveEnd = checkpoint && !gemmaMedia.length
         ? checkpoint.saveLength?.(model, ids.length, half) ?? ids.length : 0;
     async function saveCheckpoint(row) {
@@ -409,6 +410,7 @@ export async function generateGemma(kernels, model, {
     }
     return { generated, reason, promptTokens: ids.length, ...(stats ? { mtp: stats } : {}),
         ...(reusedPromptTokens ? { reusedPromptTokens } : {}),
+        ...(fusePaged ? { pagedFusions: decoder.pagedFusions - priorFusions } : {}),
         ...(replyIds || keepEmptyThought ? { reusedReplyTokens, keepEmptyThought } : {}),
         ...(prefillKv?.uploadedBytes || prefillKv?.reusedBytes ? { prefillKv } : {}),
         ...(decodeKv ? { decodeKv } : {}),

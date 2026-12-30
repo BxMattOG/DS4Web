@@ -498,9 +498,53 @@ for (const batch of [73, 96]) {
 
 ### Paged baseline
 
-One ordinary text step on the [host-coordinated decoder](../gemma4-layer.js) maps grouped QKV, one or more attention results, the output projection and the gated feed-forward result for each layer. It then maps the vocabulary head. That is **at least 193 readback mappings per step** for 48 layers under the current implementation. CPU normalization, RoPE, residuals and page merging interleave with these calls. The [vector dispatcher](../gpu-dispatch.js) also allocates and retires buffers per call.
+With the default settings, one ordinary text step on the [host-coordinated decoder](../gemma4-layer.js) maps grouped QKV, one or more attention results, the output projection and the gated feed-forward result for each layer. It then maps the vocabulary head. That is **at least 193 readback mappings per step** for 48 layers under the current implementation. CPU normalization, RoPE, residuals and page merging interleave with these calls. The [vector dispatcher](../gpu-dispatch.js) also allocates and retires buffers per call.
 
 Even with some weights cached, [paged attention](../gemma4-attention.js) packs and uploads the visible history to answer the next query. At a 4,096-token visible context that payload is about 768 MiB across layers per step, in addition to the weight traffic. Page batching limits each individual allocation. It does not remove the repeated transfers.
+
+### Experimental paged layer fusion
+
+**Off by default.** Choose **Settings → Model-specific options → Fuse paged Gemma layers** for a text turn without an MTP assistant. Try [the paired benchmark](BENCHMARK.md#choosing-an-experiment) first. Use the same switch setting to reuse an in-memory or disk KV prefix. The default disk format is unchanged. The experimental mode marks its checkpoints separately because moving RMS normalization to the GPU can change rounding and generated text.
+
+After paged attention, the [decoder](../gemma4-layer.js) normally reads the output projection back to the CPU, adds the normalized result to the layer input, normalizes again and uploads the FFN input. With fusion, [the projection loop](../flash-kernels.js) appends the two normalization dispatches to the last attention output tile. It keeps the residual on the GPU through gate, up and down, applies the final normalization, residual and scale on the last down tile, then maps the finished layer once. Weights can still stream from RAM or the GGUF. The weight budget and number of projection dispatches are unchanged.
+
+- The four matrices must use Q4_0 or Q8_0. Fully resident steps and existing fused prefill passes take precedence. Diagnostics counts successful paged fusions across prefill and decode. A fully cached model can use the experiment on its first load before the cache fills.
+- Unsupported layers keep the host path. On a recoverable WebGPU allocation failure the engine retires the scratch pool, disables fusion on those kernels and retries from the current attention result. It never appends the layer's KV twice. Cancellation, validation errors and failed reads propagate.
+- Each eligible layer saves one readback per batch or decode step. With one attention mapping per layer, the 48-layer lower bound moves from 193 to 145 for fully paged decode and from 130 to 98 for 16 resident layers. More attention pages can still require extra mappings. At a 2 GiB weight budget the uniform Q4_0 model still needs at least 4.24 GiB of weight traffic per ordinary step from outside the GPU cache.
+
+#### Paired measurements
+
+Compared with [f145ec7](https://github.com/BxMattOG/DS4Web/tree/f145ec7) on Chromium 156, Linux, **SwiftShader**. The [trace](../gemma4-reuse-trace.js) alternated the order of the two builds on one device with separate weight caches. Each case excluded a cold pair and a warm-up pair. All prompts were recomputed. Times are medians, with decode measured from the second token to the last. The fixtures use reduced matrix widths. Only the 48-layer fixture has the full attention schedule. All rows use FP32 KV except the FP16 check.
+
+| Layers / GPU weight cache | Prompt / output tokens | Warm pairs | Prefill ms | Steady ms/token | Mappings/step |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 48 / 16 resident layers | 27 / 3 | 3 | 5,246.70 → 5,172.10 | 757.10 → 694.30 | 130 → 98 |
+| 2 / paged | 27 / 9 | 12 | 205.95 → 218.25 | 74.72 → 72.95 | 9 → 7 |
+| 2 / one resident | 27 / 9 | 12 | 242.45 → 240.75 | 53.58 → 53.50 | 6 → 5 |
+| 2 / both resident | 27 / 9 | 6 | 282.15 → 307.25 | 28.07 → 28.13 | 1 → 1 |
+| 2 / one resident, FP16 | 27 / 9 | 4 | 232.45 → 257.40 | 58.30 → 65.65 | 6 → 5 |
+| 2 / one resident | 153 / 5 | 4 | 1,692.00 → 1,669.35 | 65.90 → 67.50 | 6 → 5 |
+
+All 335 greedy IDs matched. Across 287 vocabulary rows returned to the host, maximum absolute logit difference was 1.05 × 10⁻⁷ or less. All warm pairs matched in weight traffic. The 48-layer case saved 32 mappings and 4,096 readback bytes per step with the same 253 submissions. Its 8.3% lower median decode latency covers just three single-step samples per build. The two-layer cases show substantial timing variation, including slower prefill on the fully resident control where neither warm path used paged fusion.
+
+The [12B projection test](BENCHMARK.md#full-size-projection-tests) used the actual sliding output and FFN matrix dimensions, streamed Q4_0 weights from RAM and compared every output against the warmed default. Both versions streamed 108,380,160 bytes and submitted seven times per call. Mappings dropped from two to one. The fused block uploaded 46,112 additional bytes for scales and parameters.
+
+| Rows | Warm pairs | Median ms per block | Maximum absolute difference |
+| ---: | ---: | ---: | ---: |
+| 1 | 6 | 2,700.15 → 2,779.60 | 9.54 × 10⁻⁷ |
+| 8 | 3 | 8,354.50 → 8,359.00 | 1.44 × 10⁻⁶ |
+
+**Fewer readbacks did not consistently improve speed.** Measure warm prefill, steady throughput and first-token latency on the target hardware before enabling this in chat.
+
+To repeat the 48-layer comparison on an idle app page, run the following in DevTools. Omitting `control` compares the two paths in the current build. To compare checkouts instead, supply the baseline's `createFlashKernels` and `generateGemma` as `control` using the [two-checkout instructions](#reproduce-the-comparison).
+
+```js
+const { traceGemmaReuse } = await import("./gemma4-reuse-trace.js")
+const report = await traceGemmaReuse({ fusion: true, fullDepth: true, gpuLimit: 84672,
+    maxTokens: 3, runs: 3, tileBytes: 4194304, windowBytes: 16777216 })
+console.table(report.trials.filter(t => t.stage === "warm").map(t =>
+    [t.version, t.prefillMs, t.stepMs, t.decode.maps, t.maxDiff]))
+```
 
 ### Reusing paged projection buffers
 

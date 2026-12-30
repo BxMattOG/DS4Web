@@ -11,7 +11,7 @@ globalThis.GPUMapMode ??= { READ: 1 };
 // Record actual dispatches, resources and aligned span offsets. Numerical
 // validation of WGSL lives in the browser's Gemma self-test.
 async function fixture(t, { tiled = false, gemmaTileLimit, limits, gemmaBenchmark } = {}) {
-    const calls = [], buffers = [], modules = [], builds = [];
+    const calls = [], buffers = [], modules = [], builds = [], copies = [];
     t.mock.method(globalThis, "fetch", async (url) => {
         modules.push(url.pathname.split("/").at(-1));
         return { ok: true, text: async () => "" };
@@ -43,7 +43,7 @@ async function fixture(t, { tiled = false, gemmaTileLimit, limits, gemmaBenchmar
         createBindGroup: ({ entries }) => entries.map(({ resource }) => resource),
         createCommandEncoder() {
             return {
-                copyBufferToBuffer() {}, finish() {},
+                copyBufferToBuffer(from, offset, to) { copies.push({ from, to }); }, finish() {},
                 beginComputePass() {
                     let name, resources;
                     return {
@@ -52,7 +52,7 @@ async function fixture(t, { tiled = false, gemmaTileLimit, limits, gemmaBenchmar
                         dispatchWorkgroups(x, y = 1) {
                             const last = resources.at(-1);
                             const span = last.size === 16 ? [...new Uint32Array(last.buffer.data, last.offset, 4)] : null;
-                            calls.push({ name, x, y, span, input: resources[1].buffer, output: resources[2]?.buffer });
+                            calls.push({ name, x, y, span, resources, input: resources[1].buffer, output: resources[2]?.buffer });
                         },
                         end() {},
                     };
@@ -61,7 +61,7 @@ async function fixture(t, { tiled = false, gemmaTileLimit, limits, gemmaBenchmar
         },
     };
     const kernels = await createFlashKernels(device, undefined, null, { gemmaTileLimit, gemmaBenchmark });
-    return { device, kernels, calls, buffers, modules, builds };
+    return { device, kernels, calls, buffers, modules, builds, copies };
 }
 
 function tensor(type, columns = 96, rows = 160) {
@@ -230,14 +230,14 @@ test("benchmark portable rows override a tiled adapter and reset between turns",
 });
 
 async function streamingFixture(t) {
-    const { device, calls, buffers } = await fixture(t, { limits: { minStorageBufferOffsetAlignment: 256 } });
+    const { device, calls, buffers, copies } = await fixture(t, { limits: { minStorageBufferOffsetAlignment: 256 } });
     device.queue.onSubmittedWorkDone = async () => {};
     const controller = new AbortController();
     const { signal } = controller;
     const cache = createWeightCache(device, { gpuLimit: 0, ramLimit: 65536 }, { signal, streamWindowBytes: 1024 });
     const kernels = await createFlashKernels(device, signal, cache, { gemmaTileLimit: 1024 });
     kernels.beginGemmaProjections();
-    return { device, calls, buffers, controller, cache, kernels };
+    return { device, calls, buffers, controller, cache, kernels, copies };
 }
 
 test("streamed projections refresh activations, reuse groups and release scratch at phase end", async (t) => {
@@ -313,6 +313,93 @@ test("projection validation failures destroy cached resources and propagate", as
     await assert.rejects(kernels.gemmaMatvec(tensor(Q4_0), input(1)), /invalid binding/);
     assert.equal(popped, 2);
     assert.ok(submit.mock.callCount() > 0);
+    assert.ok(buffers.every((b) => b.destroyed === 1));
+    kernels.endGemmaProjections();
+});
+
+function pagedLayer(batch = 1) {
+    const matrices = [tensor(Q8_0, 64, 96), tensor(Q4_0), tensor(Q8_0), tensor(Q4_0, 160, 96)];
+    const mixed = Array.from({ length: batch }, () => new Float32Array(64));
+    const vector = (n) => new Float32Array(96).fill(n);
+    const options = { rows: input(batch), postAttn: vector(1), ffnScale: vector(2), postFfn: vector(3), factor: 0.75, epsilon: 1e-6 };
+    return [matrices, mixed, options];
+}
+
+test("paged fusion dispatches residuals only on final tiles and reads back the scaled result once", async (t) => {
+    const { kernels, calls, copies, device, buffers } = await streamingFixture(t);
+    const [matrices, mixed, options] = pagedLayer();
+    const bind = t.mock.method(device, "createBindGroup");
+    await kernels.gemmaPagedFfn(matrices, mixed, options);
+    const steps = calls.filter((c) => c.name !== "gemma_packed_decode");
+    assert.deepEqual(steps.map((c) => c.name), ["gemma_prefill_residual", "gemma_prefill_norm", "gemma_prefill_residual"]);
+    const [post, norm, final] = steps;
+    assert.equal(post.resources[0].buffer, calls[0].output);
+    assert.equal(norm.resources[0].buffer, post.output);
+    assert.equal(calls[calls.indexOf(norm) + 1].input, norm.output);
+    assert.equal(final.output, post.output);
+    assert.equal(copies.length, 1);
+    assert.equal(copies[0].from, final.output);
+    const allocations = buffers.length, groups = bind.mock.callCount();
+    options.rows[0][0] = 9;
+    options.postAttn.fill(4);
+    options.ffnScale.fill(5);
+    options.postFfn.fill(6);
+    options.factor = 0.25;
+    await kernels.gemmaPagedFfn(matrices, mixed, options);
+    assert.equal(bind.mock.callCount(), groups);
+    assert.equal(buffers.length, allocations);
+    assert.equal(new Float32Array(final.output.data)[0], 9);
+    assert.deepEqual(steps.map((c) => new Float32Array(c.input.data)[0]), [4, 5, 6]);
+    assert.equal(new Float32Array(final.resources[3].buffer.data)[1], 0.25);
+    assert.equal(copies.length, 2);
+    kernels.endGemmaProjections();
+    assert.ok(buffers.every((b) => b.destroyed === 1));
+});
+
+test("tiled paged fusion preserves separate GeGLU and handles different attention and residual widths", async (t) => {
+    const { kernels, calls, copies, buffers } = await fixture(t, { tiled: true });
+    const output = await kernels.gemmaPagedFfn(...pagedLayer(9));
+    assert.equal(output.length, 9);
+    assert.equal(output[0].length, 96);
+    assert.deepEqual(calls.map((c) => c.name), ["gemma_packed_prefill", "gemma_prefill_residual", "gemma_prefill_norm",
+        "gemma_packed_prefill", "gemma_packed_prefill", "gemma_geglu", "gemma_packed_prefill", "gemma_prefill_residual"]);
+    assert.equal(calls.at(-1).x, 9);
+    assert.equal(copies.length, 1);
+    assert.ok(buffers.every((b) => b.destroyed === 1));
+});
+
+test("unsupported paged layers bypass fusion before allocating or dispatching", async (t) => {
+    const { kernels, calls, buffers, modules } = await fixture(t);
+    const [matrices, mixed, options] = pagedLayer();
+    matrices[2].type = F16;
+    assert.equal(await kernels.gemmaPagedFfn(matrices, mixed, options), null);
+    matrices[2].type = Q4_0;
+    options.ffnScale = new Float32Array(32);
+    assert.equal(await kernels.gemmaPagedFfn(matrices, mixed, options), null);
+    assert.equal(calls.length + buffers.length + modules.length, 0);
+});
+
+test("paged fusion OOM retires scratch and returns control before reducing streaming or evicting weights", async (t) => {
+    const { device, kernels, cache, buffers, calls } = await streamingFixture(t);
+    let popped = 0;
+    device.popErrorScope = async () => ++popped === 2 ? { message: "injected OOM" } : null;
+    const args = pagedLayer();
+    assert.equal(await kernels.gemmaPagedFfn(...args), null);
+    assert.equal(cache.stats().streamReduced, false);
+    assert.ok(buffers.every((b) => b.destroyed === 1));
+    const count = calls.length;
+    assert.equal(await kernels.gemmaPagedFfn(...args), null);
+    assert.equal(calls.length, count);
+    await kernels.gemmaMatvec(args[0][0], args[1]);
+    assert.ok(calls.length > count);
+    kernels.endGemmaProjections();
+});
+
+test("paged fusion does not retry cancellation as an unfused layer", async (t) => {
+    const { device, controller, kernels, buffers } = await streamingFixture(t);
+    const submit = t.mock.method(device.queue, "submit", () => controller.abort());
+    await assert.rejects(kernels.gemmaPagedFfn(...pagedLayer()), { name: "AbortError" });
+    assert.equal(submit.mock.callCount(), 1);
     assert.ok(buffers.every((b) => b.destroyed === 1));
     kernels.endGemmaProjections();
 });

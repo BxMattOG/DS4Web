@@ -1,3 +1,4 @@
+import { rms } from "./flash-layer.js";
 import { flashRowBytes, Q4_0, Q8_0 } from "./flash-kernels.js";
 import { benchmarkSchedule, benchmarkVariants } from "./gemma4-benchmark-report.js";
 import { gemmaLayouts, gemmaShape } from "./gemma4-weights.js";
@@ -25,7 +26,8 @@ export function packedRows({ columns, type, seed }, start, count) {
 export function projectionPlan({ operation, format, batch, location, experiment }) {
     if (!["Q4_0", "Q8_0"].includes(format) || !["gpu", "ram"].includes(location) ||
         !Number.isInteger(batch) || batch < 1 || batch > 96) throw new Error("Invalid projection settings.");
-    if (!["default", "stream", "packed"].includes(experiment)) throw new Error("Choose a projection experiment.");
+    if (experiment === "fusion" && operation !== "pagedFfn") throw new Error("Choose Sliding output + FFN for paged fusion.");
+    if (!["default", "stream", "packed", "fusion"].includes(experiment)) throw new Error("Choose a projection experiment.");
     if (location === "gpu" && experiment === "stream") throw new Error("Use RAM weights to compare streaming.");
     if (experiment === "packed" && batch < 8) throw new Error("Use at least eight input rows to compare packed kernels.");
     if (operation === "vocabulary" && batch !== 1) throw new Error("Vocabulary scoring uses one row.");
@@ -34,6 +36,7 @@ export function projectionPlan({ operation, format, batch, location, experiment 
     const layer = layers[gemmaShape.sliding.indexOf(!global)];
     let ids;
     switch (operation) {
+        case "pagedFfn": ids = ["attn_output", "ffn_gate", "ffn_up", "ffn_down"]; break;
         case "ffn": ids = ["ffn_gate", "ffn_up", "ffn_down"]; break;
         case "gate": ids = ["ffn_gate"]; break;
         case "down": ids = ["ffn_down"]; break;
@@ -46,11 +49,33 @@ export function projectionPlan({ operation, format, batch, location, experiment 
     const type = format === "Q4_0" ? Q4_0 : Q8_0;
     const matrices = ids.map((id, i) => {
         const { name, dims: [columns, rows] } = (id === "output" ? head : layer).find((def) => def.id === id);
-        return { name, columns, rows, type, seed: [31, 71, 83][i], bytes: rows * flashRowBytes(type, columns) };
+        return { name, columns, rows, type, seed: [31, 71, 83, 97][i], bytes: rows * flashRowBytes(type, columns) };
     });
     const weightBytes = matrices.reduce((sum, matrix) => sum + matrix.bytes, 0);
     const budget = location === "gpu" ? { gpuLimit: weightBytes, ramLimit: 0 } : { gpuLimit: 0, ramLimit: weightBytes };
     return { operation, format, batch, location, matrices, weightBytes, budget };
+}
+
+// Include the CPU residual and normalization work in the unfused timing.
+// Use distinct, nonuniform scales to catch swapped or stale bindings.
+function pagedBlock(kernels, tensors, inputs) {
+    const { embedding: length, epsilon } = gemmaShape;
+    const scale = (offset) => Float32Array.from({ length }, (_, i) => 1 + 0.1 * Math.sin(i + offset));
+    const rows = inputs.map((_, j) => Float32Array.from({ length }, (_, i) => Math.cos(i * 0.23 + j)));
+    const options = { rows, epsilon, factor: 0.875, postAttn: scale(1), ffnScale: scale(2), postFfn: scale(3) };
+    const add = (a, b) => a.map((x, i) => x + b[i]);
+    return async (fuse) => {
+        if (fuse) {
+            const output = await kernels.gemmaPagedFfn(tensors, inputs, options);
+            if (!output) throw new Error("Paged fusion unavailable. Try a smaller batch or free GPU memory.");
+            return output;
+        }
+        const projected = await kernels.gemmaMatvec(tensors[0], inputs);
+        const residual = projected.map((x, i) => add(rows[i], rms(x, options.postAttn, epsilon)));
+        const normalized = residual.map((x) => rms(x, options.ffnScale, epsilon));
+        const down = await kernels.gemmaFfn(...tensors.slice(1), normalized);
+        return down.map((x, i) => add(residual[i], rms(x, options.postFfn, epsilon)).map((v) => v * options.factor));
+    };
 }
 
 function outputError(reference, output) {
@@ -90,8 +115,15 @@ export async function runGemmaMicrobenchmark(device, _files, options, signal, se
         Float32Array.from({ length: matrices[0].columns }, (_, i) => Math.sin(i * 0.27 + j)));
     send({ benchmarkHeader: { ...common, ...plan, schema: "ds4web-gemma-projection/1", paths: counters.paths,
         variants, skipped: [], total: schedule.length } });
+    const block = operation === "pagedFfn" && pagedBlock(kernels, tensors, inputs);
     let reference;
-    for (const [index, { stage, round, variant }] of schedule.entries()) {
+    if (block && batch === 1) kernels.beginGemmaProjections();
+    try {
+        for (const [index, entry] of schedule.entries()) await measure(index, entry);
+    } finally {
+        if (block && batch === 1) kernels.endGemmaProjections();
+    }
+    async function measure(index, { stage, round, variant }) {
         signal.throwIfAborted();
         send({ progress: `${index + 1}/${schedule.length} · ${variant.label} · ${stage} ${round || ""}` });
         counters.variant = variant;
@@ -99,7 +131,8 @@ export async function runGemmaMicrobenchmark(device, _files, options, signal, se
         const phases = {};
         counters.phase(phases, "projection");
         const start = performance.now();
-        const output = operation === "ffn" ? await kernels.gemmaFfn(...tensors, inputs) :
+        const output = block ? await block(variant.pagedFusion) :
+            operation === "ffn" ? await kernels.gemmaFfn(...tensors, inputs) :
             tensors.length > 1 ? await kernels.gemmaQkv(tensors, inputs) : await kernels.gemmaMatvec(tensors[0], inputs);
         const elapsedMs = performance.now() - start;
         counters.phase(phases);
@@ -111,7 +144,7 @@ export async function runGemmaMicrobenchmark(device, _files, options, signal, se
         if (stage !== "cold" && (stats.fileBytes || (location === "gpu" ? stats.gpuHits : stats.ramHits) !== weightBytes)) {
             throw new Error("The requested weight cache did not stay warm. Try RAM or a smaller projection.");
         }
-        const rows = operation !== "ffn" && tensors.length > 1 ? output.flat() : output;
+        const rows = !block && operation !== "ffn" && tensors.length > 1 ? output.flat() : output;
         if (stage === "warmup" && variant.id === "default") reference = rows;
         const maxAbsDiff = reference ? outputError(reference, rows) : null;
         send({ benchmarkTrial: { stage, round, variant: variant.id, elapsedMs, maxAbsDiff, phases, profileError,

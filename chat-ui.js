@@ -227,6 +227,7 @@ function gemmaOptions() {
     return {
         gemmaAssistantFile: byId("gemma-assistant").files[0],
         gemmaHalfKv: byId("gemma-half-kv").checked,
+        gemmaPagedFusion: byId("gemma-paged-fusion").checked,
         gemmaDiskKv: byId("gemma-kv").checked,
         gemmaPrefixKv: byId("gemma-prefix-kv").checked,
         weightCache: { gpuGiB: limit("gpu-weight-cache"), ramGiB: limit("ram-weight-cache") },
@@ -315,9 +316,9 @@ fileInput.addEventListener("change", () => {
 for (const id of ["gpu-weight-cache", "ram-weight-cache", "mistral-mtp", "gemma-assistant", "gemma-half-kv"]) {
     byId(id).addEventListener("change", releaseWarmChat);
 }
-byId("gemma-reply-kv").addEventListener("change", () => {
-    warmChat?.worker.postMessage({ resetChat: true });
-});
+for (const id of ["gemma-reply-kv", "gemma-paged-fusion"]) {
+    byId(id).addEventListener("change", () => warmChat?.worker.postMessage({ resetChat: true }));
+}
 function updateCheckpointOptions() {
     byId("gemma-prefix-kv").disabled = !byId("gemma-kv").checked;
 }

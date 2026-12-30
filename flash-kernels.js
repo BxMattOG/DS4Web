@@ -343,6 +343,10 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
             gemmaProjection ??= createGemmaProjection(device, signal, weightCache, gemmaPipelines);
             return gemmaProjection.prefillLayers(layers, inputs);
         },
+        async gemmaPagedFfn(tensors, inputs, options) {
+            gemmaProjection ??= createGemmaProjection(device, signal, weightCache, gemmaPipelines);
+            return gemmaProjection.pagedFfn(tensors, inputs, options);
+        },
         async gemmaFfn(gate, up, down, inputs) {
             gemmaProjection ??= createGemmaProjection(device, signal, weightCache, gemmaPipelines);
             return gemmaProjection.project([gate, up, down], inputs, "ffn");
@@ -589,10 +593,55 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
     }
 }
 
+// Both projections write the same scratch buffer. Keep the residual on the
+// GPU until the down projection has finished and the layer scale is applied.
+function pagedFfnBuffers(device, make, scratch, options, projected, batch, width) {
+    const { rows, norm, residual, epsilon, factor, postAttn, ffnScale, postFfn } = options;
+    const { STORAGE, COPY_DST, COPY_SRC, UNIFORM } = GPUBufferUsage;
+    const values = new Float32Array(batch * width);
+    rows.forEach((row, i) => values.set(row, i * width));
+    // The scratch layout can outlive a layer. Refresh every layer's scales
+    // and residuals even when its dimensions match the previous layer.
+    function upload(data, usage = STORAGE) {
+        const buffer = make(data.byteLength, usage | COPY_DST);
+        device.queue.writeBuffer(buffer, 0, data);
+        return buffer;
+    }
+    const act = upload(values, STORAGE | COPY_SRC);
+    const normalized = make(values.byteLength, STORAGE);
+    const params = upload(Float32Array.of(epsilon, 1, 0, 0), UNIFORM);
+    const final = upload(Float32Array.of(epsilon, factor, 0, 0), UNIFORM);
+    function dispatch(shader, from, scale, to, uniform) {
+        // Each scale buffer is unique to this dispatch within a layout.
+        const weights = upload(scale);
+        const create = () => {
+            const entries = [from, weights, to, uniform].map((buffer, binding) => ({ binding, resource: { buffer } }));
+            return device.createBindGroup({ layout: shader.getBindGroupLayout(0), entries });
+        };
+        const group = scratch ? scratch.bind(shader, weights, 0, from, create) : create();
+        return (pass) => {
+            pass.setPipeline(shader);
+            pass.setBindGroup(0, group);
+            pass.dispatchWorkgroups(batch);
+            return to;
+        };
+    }
+    const addAttention = dispatch(residual, projected, postAttn, act, params);
+    const normalize = dispatch(norm, act, ffnScale, normalized, params);
+    return {
+        normalized,
+        afterAttention(pass) {
+            addAttention(pass);
+            return normalize(pass);
+        },
+        afterFfn: dispatch(residual, projected, postFfn, act, final),
+    };
+}
+
 function createGemmaProjection(device, signal, cache, gemmaPipelines) {
     const { benchmark } = gemmaPipelines;
     const { pipeline } = gemmaShaders(device);
-    let fusedUnavailable = false, layerUnavailable = false, groupUnavailable = false;
+    let fusedUnavailable = false, layerUnavailable = false, groupUnavailable = false, pagedUnavailable = false;
     const storage = GPUBufferUsage.STORAGE;
     const max = storageLimit(device.limits), groups = device.limits.maxComputeWorkgroupsPerDimension;
     const offsetStride = Math.max(16, device.limits.minUniformBufferOffsetAlignment);
@@ -733,25 +782,51 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
         }
     }
 
+    async function pagedFfn(tensors, inputs, options) {
+        const [out, gate, up, down] = tensors;
+        const batch = inputs.length, width = out.rows;
+        if (pagedUnavailable || !tensors.every((tensor) => isPacked(tensor.type)) ||
+            gate.columns !== width || up.columns !== width || up.rows !== gate.rows ||
+            down.columns !== gate.rows || down.rows !== width || options.rows.length !== batch ||
+            options.rows.some((row) => row.length !== width) ||
+            [options.postAttn, options.ffnScale, options.postFfn].some((v) => v.length !== width)) return null;
+        try {
+            const [norm, residual] = await Promise.all([
+                pipeline("resident", "gemma_prefill_norm"),
+                pipeline("resident", "gemma_prefill_residual"),
+            ]);
+            const result = await project(tensors, inputs, "pagedFfn", { ...options, norm, residual });
+            benchmark?.projection("pagedFfn", 1);
+            return result;
+        } catch (error) {
+            if (!(error instanceof WebGpuMemoryError)) throw error;
+            signal?.throwIfAborted();
+            gemmaPipelines.projectionCache?.close();
+            pagedUnavailable = true;
+            return null;
+        }
+    }
+
     async function project(tensors, inputs, mode, options) {
         const batch = inputs.length, columns = tensors[0].columns, rows = tensors.at(-1).rows;
-        const ffn = mode === "ffn", parallel = mode === "parallel", fullLayer = mode === "layer";
+        const paged = mode === "pagedFfn", ffn = paged || mode === "ffn";
+        const parallel = mode === "parallel", fullLayer = mode === "layer";
         const attention = mode === "attention" || fullLayer;
-        const elements = ffn ? tensors[0].rows * batch : 0;
+        const elements = ffn ? tensors.at(-3).rows * batch : 0;
         const results = parallel ? tensors.map((tensor) => tensor.rows) : [rows];
         const bytes = batch * 4 * results.reduce((sum, width) => sum + width, 0);
         const geometry = attention ? residentGeometry(tensors, batch, options.history, fullLayer) : null;
         if (attention && !geometry) return null;
         if (!batch || batch > groups || Math.max(bytes, columns * batch * 4, elements * 4) > max ||
-            inputs.some((input) => input.length !== columns) || (parallel && tensors.some((tensor) => tensor.columns !== columns)) || (ffn &&
-                (tensors[1].columns !== columns || tensors[1].rows !== tensors[0].rows ||
-                tensors[2].columns !== tensors[0].rows || Math.ceil(elements / 128) > groups))) {
+            inputs.some((input) => input.length !== columns) || (parallel && tensors.some((tensor) => tensor.columns !== columns)) ||
+            (ffn && Math.ceil(elements / 128) > groups) || (mode === "ffn" && (tensors[1].columns !== columns ||
+                tensors[1].rows !== tensors[0].rows || tensors[2].columns !== tensors[0].rows))) {
             throw new Error("Gemma projection exceeds WebGPU limits or has an unsupported weight layout.");
         }
         const tilesToRead = weightTiles(tensors);
         if (attention && (tilesToRead.some(({ tile }) => tile < 1) || !await cache.useResidentBatch(tilesToRead))) return null;
         const plans = await projectionPlans(tilesToRead, batch, ffn || fullLayer);
-        const geluPipeline = ffn && !plans[1].gated ? await gemmaPipelines.gelu() : null;
+        const geluPipeline = ffn && !plans.at(-2).gated ? await gemmaPipelines.gelu() : null;
         const a = packInput(inputs, columns);
 
         if (attention) {
@@ -792,7 +867,7 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
                     let nextRead, allowReadAhead = true;
                     const windowEnd = ({ tile, stride, tiles }, first, pendingBytes) =>
                         Math.min(first + Math.max(1, Math.floor((weightUploadWindow - pendingBytes) / (tile * stride))), tiles);
-                    async function project(plan, from, to, copyOffset) {
+                    async function project(plan, from, to, copyOffset, finish) {
                         const { tensor, rows, stride, tile, tiles, spans, shape } = plan;
                         const copyResult = copyOffset !== undefined, resultBytes = batch * rows * 4;
                         const params = make(shape.byteLength, uniform, shape);
@@ -802,8 +877,10 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
                             const pass = benchmark?.profiler?.begin(encoder, tensor) ?? encoder.beginComputePass();
                             encodeGemmaProjection(device, pass, plan, from, to, params, offsets, batch,
                                 offsetStride, first, last, weightAt, grid, scratch);
+                            // Append the dependent dispatches to the final tile's pass.
+                            const result = last === tiles && finish ? finish(pass) : to;
                             pass.end();
-                            if (copyResult && last === tiles) encoder.copyBufferToBuffer(to, 0, readback, copyOffset, resultBytes);
+                            if (copyResult && last === tiles) encoder.copyBufferToBuffer(result, 0, readback, copyOffset, resultBytes);
                             device.queue.submit([encoder.finish()]);
                         };
                         const submitted = await cache?.useResident(tensor, rows, tile, stride, (weights) => {
@@ -865,11 +942,14 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
                         }
                     }
                     if (ffn) {
-                        const output = make(bytes, storage | GPUBufferUsage.COPY_SRC);
+                        const output = make(bytes, paged ? storage : storage | GPUBufferUsage.COPY_SRC);
                         const gate = make(elements * 4, storage);
-                        const up = plans[1].gated ? gate : make(elements * 4, storage);
-                        await project(plans[0], input, gate);
-                        await project(plans[1], input, up);
+                        const up = plans.at(-2).gated ? gate : make(elements * 4, storage);
+                        const bridge = paged ? pagedFfnBuffers(device, make, scratch, options, output, batch, rows) : null;
+                        if (bridge) await project(plans[0], input, output, undefined, bridge.afterAttention);
+                        const normalized = bridge ? bridge.normalized : input;
+                        await project(plans.at(-3), normalized, gate);
+                        await project(plans.at(-2), normalized, up);
                         signal?.throwIfAborted();
                         if (geluPipeline) {
                             const encoder = device.createCommandEncoder();
@@ -882,7 +962,7 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
                             pass.end();
                             device.queue.submit([encoder.finish()]);
                         }
-                        await project(plans[2], gate, output, 0);
+                        await project(plans.at(-1), gate, output, 0, bridge?.afterFfn);
                     } else {
                         let offset = 0;
                         for (const plan of plans) {
@@ -920,6 +1000,8 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
             return await forward();
         } catch (error) {
             if (!(error instanceof WebGpuMemoryError)) throw error;
+            // The unfused path is cheaper to retry than abandoning KV or weights.
+            if (paged) throw error;
             if (usedScratch || pool?.idle) {
                 // An unpacked head can also need space held by earlier packed layers.
                 pool.close();
@@ -949,5 +1031,5 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
         }
     }
 
-    return { project, prefillLayers };
+    return { project, prefillLayers, pagedFfn };
 }
