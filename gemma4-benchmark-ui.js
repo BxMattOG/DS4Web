@@ -2,6 +2,7 @@ import { benchmarkSummary } from "./gemma4-benchmark-report.js";
 
 const hints = {
     stream: "Compare the default 16 MiB stream window with 4 MiB, 8 MiB and streaming off. Use a GPU cache smaller than the model.",
+    queue: "Compare 2, 4 and 6 weight windows in flight using two buffers. Use RAM weights or a partial GPU cache. Peak counts live GPU buffers. Check elapsed time as well as waits.",
     wide: "Compare adaptive prefill with fixed caps of up to 128, 160 and 192 rows. Use a partial GPU cache and more than 96 new tokens. Peak shows the size of live GPU buffers during prefill.",
     batch: "Compare 32, 48, 64 and 96 rows where supported. Use at least 96 new tokens to exercise all sizes.",
     partial: "Disable partial GPU decode while keeping the weight cache. Full GPU decode stays enabled.",
@@ -122,6 +123,12 @@ function render(report) {
             peak.textContent = bytes(metrics.peakBufferBytes.median) + " peak";
             setting.append(peak);
         }
+        if (report.experiment === "queue") {
+            const counts = document.createElement("small");
+            const count = (n, name) => n + " " + name + (n === 1 ? "" : "s");
+            counts.textContent = count(metrics.streamFences.median, "fence") + ", " + count(metrics.streamWaits.median, "wait");
+            setting.append(counts);
+        }
         if (notes.length) {
             const caveat = document.createElement("small");
             caveat.textContent = notes.join(", ");
@@ -163,7 +170,9 @@ export function setupGemmaBenchmark(run, fileInput) {
             if (field("batch").disabled) field("batch").value = "1";
             const sweep = field("sweep");
             sweep.querySelector('[value="fusion"]').disabled = value("operation") !== "pagedFfn";
-            sweep.querySelector('[value="stream"]').disabled = value("location") === "gpu";
+            for (const name of ["stream", "queue"]) {
+                sweep.querySelector(`[value="${name}"]`).disabled = value("location") === "gpu";
+            }
             sweep.querySelector('[value="packed"]').disabled = Number(value("batch")) < 8;
             if (sweep.selectedOptions[0]?.disabled) sweep.value = "default";
             field("size").textContent = "Generating dimensions…";
@@ -239,6 +248,7 @@ export function setupGemmaBenchmark(run, fileInput) {
                             header.batch + (header.batch === 1 ? " input row" : " input rows"),
                             bytes(header.weightBytes) + " " + header.location.toUpperCase()]
                         : [weights, precision + " KV", bytes(budget.gpuLimit) + " GPU", bytes(budget.ramLimit) + " RAM", "default up to " + rowLimit + " rows"];
+                    if (header.experiment === "queue") workload.push(bytes(header.defaultStreamWindowBytes) + " stream windows");
                     if (header.profiling === "gpu") workload.push("GPU timestamps enabled");
                     if (header.profiling === "host") workload.push("GPU timestamps unavailable, host timings only");
                     field("device").textContent = [gpu, ...workload].join(" · ");

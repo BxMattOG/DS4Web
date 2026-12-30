@@ -27,8 +27,8 @@ export function projectionPlan({ operation, format, batch, location, experiment 
     if (!["Q4_0", "Q8_0"].includes(format) || !["gpu", "ram"].includes(location) ||
         !Number.isInteger(batch) || batch < 1 || batch > 96) throw new Error("Invalid projection settings.");
     if (experiment === "fusion" && operation !== "pagedFfn") throw new Error("Choose Sliding output + FFN for paged fusion.");
-    if (!["default", "stream", "packed", "fusion"].includes(experiment)) throw new Error("Choose a projection experiment.");
-    if (location === "gpu" && experiment === "stream") throw new Error("Use RAM weights to compare streaming.");
+    if (!["default", "stream", "queue", "packed", "fusion"].includes(experiment)) throw new Error("Choose a projection experiment.");
+    if (location === "gpu" && (experiment === "stream" || experiment === "queue")) throw new Error("Use RAM weights to compare streaming.");
     if (experiment === "packed" && batch < 8) throw new Error("Use at least eight input rows to compare packed kernels.");
     if (operation === "vocabulary" && batch !== 1) throw new Error("Vocabulary scoring uses one row.");
     const { layers, head } = gemmaLayouts(gemmaShape);

@@ -91,7 +91,7 @@ export function benchmarkCounters(device, cache, profile = false, profiler = nul
         phase(phases, name) {
             const after = cache.stats();
             if (current) {
-                for (const key of ["gpuHits", "ramHits", "fileBytes", "streamBytes", "streamWindows", "streamWaits", "streamWaitMs"]) {
+                for (const key of ["gpuHits", "ramHits", "fileBytes", "streamBytes", "streamWindows", "streamFences", "streamWaits", "streamWaitMs"]) {
                     current[key] = after[key] - before[key];
                 }
                 current.uploadBytes = current.writeBytes + current.mappedUploadBytes;
@@ -225,7 +225,7 @@ export async function runGemmaBenchmark(device, files, options, signal, send) {
         maxPassesPerPhase: profiler?.capacity ?? null, defaultStreamWindowBytes: weightUploadWindow / 2,
     };
     const prepare = async (cache, gemmaTileLimit) => {
-        const counters = benchmarkCounters(device, cache, profile, profiler, experiment === "wide");
+        const counters = benchmarkCounters(device, cache, profile, profiler, experiment === "wide" || experiment === "queue");
         const kernels = await createFlashKernels(device, signal, cache, { gemmaBenchmark: counters, gemmaTileLimit });
         return { kernels, counters };
     };
@@ -252,8 +252,12 @@ async function runGenerationBenchmark(device, files, options, signal, send, comm
     const fileBytes = synthetic ? fixture.file.size : files.reduce((total, file) => total + file.size, 0);
     const budget = synthetic ? { gpuLimit: source === "full" ? 4 * MiB : source === "paged" ? 0 : 6144, ramLimit: 4 * MiB }
         : planWeightCache(fileBytes, available === null ? null : available - kvLimit, options.weightCache);
+    // Tiny synthetic matrices otherwise fit in one upload each. Scale the
+    // window for all variants in the dedicated queue comparison only.
+    if (synthetic && experiment === "queue") common.defaultStreamWindowBytes = 1024;
     const cache = createWeightCache(device, budget, {
-        signal, measureRam: available === null ? undefined : () => availableLocalRam(signal),
+        signal, streamWindowBytes: common.defaultStreamWindowBytes,
+        measureRam: available === null ? undefined : () => availableLocalRam(signal),
     });
     const { kernels, counters } = await prepare(cache, synthetic ? 512 : Infinity);
     kernels.gemmaAttention = await createGemmaAttention(device, signal, counters.profiler);

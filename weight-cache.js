@@ -105,7 +105,7 @@ export function createWeightCache(device, { gpuLimit, ramLimit, reserve = 0 }, {
     let nextId = 0, nextCheck = performance.now() + 2000, gpuHits = 0, ramHits = 0, fileBytes = 0;
     let gpuReduced = false, ramReduced = false, monitorUnavailable = false;
     const windowBytes = Math.floor(Math.min(weightUploadWindow / 2, streamWindowBytes) / 4) * 4;
-    let streamBytes = 0, streamWindows = 0, streamWaits = 0, streamWaitMs = 0, streamReduced = false;
+    let streamBytes = 0, streamWindows = 0, streamFences = 0, streamWaits = 0, streamWaitMs = 0, streamReduced = false;
 
     async function checkMemory() {
         if (!measureRam || performance.now() < nextCheck || (!gpu.limit && !ram.limit)) return;
@@ -240,9 +240,10 @@ export function createWeightCache(device, { gpuLimit, ramLimit, reserve = 0 }, {
             }
             return true;
         },
-        submitted(bytes, waitMs) {
+        submitted(bytes, waitMs, checkpoint) {
             streamBytes += bytes;
             streamWindows++;
+            if (checkpoint) streamFences++;
             if (waitMs !== undefined) {
                 streamWaits++;
                 streamWaitMs += waitMs;
@@ -380,7 +381,7 @@ export function createWeightCache(device, { gpuLimit, ramLimit, reserve = 0 }, {
         stats() {
             return { gpuBytes: gpu.bytes, ramBytes: ram.bytes, gpuHits, ramHits, fileBytes,
                 gpuLimit: gpu.limit, ramLimit: ram.limit, gpuReduced, ramReduced, monitorUnavailable,
-                streamBytes, streamWindows, streamWaits, streamWaitMs, streamReduced };
+                streamBytes, streamWindows, streamFences, streamWaits, streamWaitMs, streamReduced };
         },
     };
 }

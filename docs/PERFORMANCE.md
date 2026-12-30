@@ -248,6 +248,23 @@ The [projection loop](../flash-kernels.js) still uses cached weights first. Whil
 3. Alternate between two temporary GPU buffers. Each stores up to 16 MiB, separate from persistent weights. Mark each submission’s completion and wait only if the next buffer is still busy. The final output mapping completes the projection. Current and future file windows can also occupy up to 32 MiB of host memory together. RAM cache entries, browser upload copies and other scratch space are separate.
 4. If the memory monitor lowers a cache limit or becomes unavailable, the stream falls back to individual tiles. After an allocation failure, paged decode first releases any [retained projection buffers](#reusing-paged-projection-buffers) and retries without reuse. A streaming allocation failure with temporary buffers falls back to individual tiles before giving up persistent KV or cached weights. Read errors, cancellation and validation failures still propagate.
 
+#### Queue depth experiment
+
+The [stream queue depth benchmark](BENCHMARK.md#testing-stream-queue-depth) groups submissions in pairs or triples before requesting a completion notification. Chat still uses one notification per intermediate window. The final output mapping covers the last group.
+
+On Chromium 156 with SwiftShader, the following medians cover four warm trials per setting with generated Q4_0 weights and a RAM cache. Each trial streamed the same 99,532,800 bytes through the full 3,840 × 15,360 FFN. The control used `c8cb111`. The order rotated each round and all output elements matched exactly.
+
+| Maximum queued windows | Window size | Submissions | Stream fences | One row, ms | Eight rows, ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 16 MiB | 6 | 5 | 2,575.10 | 7,186.00 |
+| 4 | 16 MiB | 6 | 2 | 2,618.00 | 7,041.15 |
+| 6 | 16 MiB | 6 | 1 | 2,743.80 | 7,120.40 |
+| 4 | 8 MiB | 12 | 5 | 2,699.15 | 7,138.25 |
+
+At four windows of 16 MiB, median one-row stream wait fell from 1,735 to 806 ms, yet total time rose 1.7%. A second one-row run in the benchmark UI measured a 0.6% reduction. The eight-row gain was 2.0% in the initial sweep. The smaller 8 MiB windows halved staging space and doubled submissions. These software-adapter timings give no consistent reason to change the default. Measure both turn latency and throughput on physical GPUs with partially cached weights.
+
+The two-layer **Synthetic · partial** comparison stresses queue overhead with 1 KiB windows. Four measured FP32 runs per depth used eight greedy outputs, a 76-token opening and a 228-token follow-up with 72 reused tokens. All greedy IDs, first-token logits and final prefill hidden rows matched. On the follow-up, steady decode rose from 16.30 tokens/s to 18.56 at depth four and 20.84 at depth six. At depth six, the first-to-second-token gap also grew from 60.50 to 91.35 ms. This fixture overemphasizes synchronization costs compared with full-size projections.
+
 #### Measured feed-forward traffic
 
 These results predate [packed activation fusion](#4-packed-feed-forward-projections), which removes one submission per portable block. The [streaming trace](../gemma4-stream-trace.js) runs one synthetic Q4_0 Gemma 4 12B feed-forward block with the production dimensions (3,840 embedding, 15,360 hidden) and 4 MiB tiles. Each configuration runs eight input rows from a memory-backed File, then one row from RAM. The GPU weight cache is disabled. The control uses the previous per-tile uploads. The three matrices total **99,532,800 bytes per call** in every case. The outputs matched element for element.

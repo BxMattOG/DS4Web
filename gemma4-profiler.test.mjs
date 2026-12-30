@@ -29,6 +29,8 @@ test("projection shapes, block quantization and cache budgets match Gemma 4 12B"
     assert.equal(plan("vocabulary").matrices[0].rows, 262144);
     assert.throws(() => plan("vocabulary", { batch: 8 }), /one row/);
     assert.throws(() => plan("gate", { location: "gpu" }), /RAM/);
+    assert.deepEqual(plan("ffn", { experiment: "queue" }), ffn);
+    assert.throws(() => plan("ffn", { location: "gpu", experiment: "queue" }), /RAM/);
     assert.throws(() => plan("down", { experiment: "packed" }), /eight/);
     assert.throws(() => plan("down", { batch: 97 }), /Invalid/);
     assert.throws(() => plan("other"), /Unknown/);

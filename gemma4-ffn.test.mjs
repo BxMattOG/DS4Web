@@ -256,16 +256,34 @@ test("benchmark portable rows override a tiled adapter and reset between turns",
     assert.deepEqual(seen, ["packed4", "packed8", "packed4", "single", "tiled"]);
 });
 
-async function streamingFixture(t) {
+async function streamingFixture(t, gemmaBenchmark) {
     const { device, calls, buffers, copies } = await fixture(t, { limits: { minStorageBufferOffsetAlignment: 256 } });
     device.queue.onSubmittedWorkDone = async () => {};
     const controller = new AbortController();
     const { signal } = controller;
     const cache = createWeightCache(device, { gpuLimit: 0, ramLimit: 65536 }, { signal, streamWindowBytes: 1024 });
-    const kernels = await createFlashKernels(device, signal, cache, { gemmaTileLimit: 1024 });
+    const kernels = await createFlashKernels(device, signal, cache, { gemmaTileLimit: 1024, gemmaBenchmark });
     kernels.beginGemmaProjections();
     return { device, calls, buffers, controller, cache, kernels, copies };
 }
+
+test("benchmark queue settings change fences without changing projection uploads or later defaults", async (t) => {
+    const benchmark = { variant: {}, projection() {} };
+    const { cache, kernels } = await streamingFixture(t, benchmark);
+    const matrix = tensor(Q4_0);
+    for (const [streamDepth, fences] of [[undefined, 8], [4, 4], [6, 2], [undefined, 8]]) {
+        benchmark.variant = { streamDepth };
+        const before = cache.stats();
+        await kernels.gemmaMatvec(matrix, input(1));
+        const after = cache.stats();
+        // Nine windows per projection, with output mapping covering the last one.
+        assert.equal(after.streamWindows - before.streamWindows, 9);
+        assert.equal(after.streamBytes - before.streamBytes, matrix.rows * flashRowBytes(Q4_0, matrix.columns));
+        assert.equal(after.streamFences - before.streamFences, fences);
+        if (before.streamWindows) assert.equal(after.fileBytes, before.fileBytes);
+    }
+    kernels.endGemmaProjections();
+});
 
 test("streamed projections refresh activations, reuse groups and release scratch at phase end", async (t) => {
     const { device, calls, buffers, cache, kernels } = await streamingFixture(t);
