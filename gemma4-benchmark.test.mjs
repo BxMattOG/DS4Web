@@ -8,7 +8,7 @@ import {
 test("the sweep changes one option at a time and skips unsupported comparisons", () => {
     const { variants, skipped } = benchmarkVariants("all", 96, true, [128, 160, 192]);
     assert.deepEqual(skipped, []);
-    assert.deepEqual(variants.map((v) => v.id), ["default", "stream-0", "stream-4", "stream-8", "batch-32",
+    assert.deepEqual(variants.map((v) => v.id), ["default", "stream-0", "stream-4", "stream-8", "queue-4", "queue-6", "batch-32",
         "batch-48", "batch-64", "wide-auto", "batch-128", "batch-160", "batch-192",
         "partial-off", "fusion-on", "packed-4", "packed-8", "kv-off", "intel-off"]);
     for (const variant of variants.slice(1)) assert.equal(Object.keys(variant).length, 3);
@@ -17,6 +17,32 @@ test("the sweep changes one option at a time and skips unsupported comparisons",
     assert.ok(limited.variants.every((v) => !v.rows && v.intelFfn === undefined));
     assert.throws(() => benchmarkVariants("intel", 96, false), /Xe-LPG/);
     assert.throws(() => benchmarkVariants("batch", 32, false), /device limit/);
+});
+
+test("queue sweep compares identical windows, aggregates phase peaks and warns about inactive controls", () => {
+    const { variants } = benchmarkVariants("queue");
+    assert.deepEqual(variants.map((v) => v.streamDepth), [undefined, 4, 6]);
+    assert.ok(variants.every((v) => v.streamWindowBytes === undefined));
+    const phase = (fences, waits, peak) => ({ streamBytes: 1024, streamFences: fences, streamWaits: waits,
+        streamWaitMs: waits * 2, peakBufferBytes: peak });
+    const trials = variants.map(({ id }, index) => ({
+        variant: id, turn: "opening", stage: "measured", rates: { prefillTps: 5 },
+        comparison: { idsMatch: true, maxAbsLogitDiff: 0, maxAbsHiddenDiff: 0 },
+        fresh: 48, cache: {}, optimizations: [], result: { generated: 8 },
+        phases: { prefill: phase(3 - index, 2 - index, 512), decode: phase(1, 0, 768) },
+    }));
+    const rows = () => benchmarkSummary({ experiment: "queue", variants, turns: [{ turn: "opening" }], trials });
+    assert.deepEqual(rows().map((r) => r.metrics.streamFences.median), [4, 3, 2]);
+    assert.equal(rows()[1].metrics.peakBufferBytes.median, 768);
+    assert.equal(rows()[1].metrics.streamWaitMs.median, 2);
+    assert.deepEqual(rows()[1].notes, []);
+    const baseline = trials[0].phases;
+    baseline.prefill.streamWaits = 0;
+    assert.deepEqual(rows()[1].notes, ["No baseline waits"]);
+    baseline.prefill.streamFences = baseline.decode.streamFences = 0;
+    assert.deepEqual(rows()[1].notes, ["No baseline fences"]);
+    baseline.prefill.streamBytes = baseline.decode.streamBytes = 0;
+    assert.deepEqual(rows()[1].notes, ["No baseline streaming"]);
 });
 
 test("wide sweep includes only supported caps and identifies unchanged batches", () => {
@@ -143,7 +169,7 @@ test("summary excludes warm-ups and flags inactive controls, mismatches and file
 test("device counters separate submissions, typed writes, mapped bytes, readbacks and staging waits", async () => {
     globalThis.GPUBufferUsage ??= { MAP_READ: 1 };
     globalThis.GPUMapMode ??= { READ: 1 };
-    const stats = { gpuHits: 0, ramHits: 0, fileBytes: 0, streamWindows: 0, streamBytes: 0, streamWaits: 0, streamWaitMs: 0 };
+    const stats = { gpuHits: 0, ramHits: 0, fileBytes: 0, streamWindows: 0, streamBytes: 0, streamFences: 0, streamWaits: 0, streamWaitMs: 0 };
     const device = { queue: { submit() {}, writeBuffer() {} }, createBuffer: ({ size }) => ({ size, async mapAsync() {} }) };
     const counters = benchmarkCounters(device, { stats: () => ({ ...stats }) });
     const phases = {};
@@ -153,6 +179,7 @@ test("device counters separate submissions, typed writes, mapped bytes, readback
     device.queue.writeBuffer({}, 0, new ArrayBuffer(16), 4);
     device.createBuffer({ mappedAtCreation: true, size: 12 });
     const out = device.createBuffer({ usage: GPUBufferUsage.MAP_READ, size: 64 });
+    stats.streamFences = 5;
     stats.streamWaits = 2;
     stats.streamWaitMs = 3.5;
     counters.projection("packed8", 5);
@@ -164,6 +191,8 @@ test("device counters separate submissions, typed writes, mapped bytes, readback
     assert.equal(phases.prefill.projections.packed8, 5);
     assert.equal(phases.prefill.submissions, 1);
     assert.equal(phases.prefill.streamWaitMs, 3.5);
+    assert.equal(phases.prefill.streamFences, 5);
+    assert.equal(phases.head.streamFences, 0);
     assert.equal(phases.head.streamWaits, 0);
     assert.equal(phases.head.readbackBytes, 72);
     assert.equal(phases.head.readbacks, 2);

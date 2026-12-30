@@ -2,7 +2,9 @@ import { wordBytes } from "./gpu-dispatch.js";
 
 // One stream spans a projection, a QKV group or an entire gated FFN. The
 // caller owns both storage buffers and maps its final output before cleanup.
-export function createGemmaWeightStream(device, cache, plans, signal, make, limit = Infinity) {
+export function createGemmaWeightStream(device, cache, plans, signal, make, limit = Infinity, depth = 2) {
+    if (depth !== 2 && depth !== 4 && depth !== 6) throw new RangeError("Invalid Gemma stream depth.");
+    const group = depth / 2;
     const source = cache?.stream;
     if (!limit || !source?.windowBytes || !plans.some(({ tiles }) => tiles > 1)) return null;
     const alignment = device.limits.minStorageBufferOffsetAlignment;
@@ -11,7 +13,7 @@ export function createGemmaWeightStream(device, cache, plans, signal, make, limi
         return (tiles - 1) * pitch + wordBytes((rows - (tiles - 1) * tile) * stride);
     }
     const slotBytes = Math.min(limit, source.windowBytes, device.limits.maxBufferSize, Math.max(...plans.map(planBytes)));
-    const slots = [{}, {}];
+    const buffers = [], fences = [];
     let cursor = 0, next;
     const prefetch = (plan, first) => plan && source.prefetch(plan, first, slotBytes, alignment);
 
@@ -39,24 +41,30 @@ export function createGemmaWeightStream(device, cache, plans, signal, make, limi
             const { last, slices, bytes } = ticket;
             // Start the next read before waiting for a slot or issuing this upload.
             next = last < plan.tiles ? prefetch(plan, last) : prefetch(plans[plans.indexOf(plan) + 1], 0);
-            const slot = slots[cursor++ % slots.length];
+            // writeBuffer and command submission share one FIFO queue. Reuse
+            // two physical buffers even when the benchmark allows two groups
+            // of 2 or 3 windows in flight. Throttle before starting group N+2.
+            const slot = cursor % 2, fence = Math.floor(cursor / group) % 2;
             let waitMs;
-            if (slot.done) {
+            if (cursor % group === 0 && fences[fence]) {
                 const start = performance.now();
-                const error = await slot.done;
+                const error = await fences[fence];
                 if (error) throw error;
                 waitMs = performance.now() - start;
             }
             signal?.throwIfAborted();
-            slot.buffer ??= make(slotBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
-            const bindings = slices.map((slice) => upload(slot.buffer, slice));
+            // Mark the stream as used before allocating, so a first-buffer
+            // failure can retry through ordinary tile uploads.
+            cursor++;
+            const buffer = buffers[slot] ??= make(slotBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+            const bindings = slices.map((slice) => upload(buffer, slice));
             command(first, last, (i) => bindings[i - first]);
-            source.submitted(bytes, waitMs);
-            // Capture completion now, while later submissions are still outside
-            // this fence. The other slot can be uploaded and dispatched immediately.
-            if (last < plan.tiles || plan !== plans.at(-1)) {
-                slot.done = device.queue.onSubmittedWorkDone().then(
-                    () => { slot.done = null; }, (error) => error);
+            // The final output mapping already waits for the last group.
+            const checkpoint = cursor % group === 0 && (last < plan.tiles || plan !== plans.at(-1));
+            source.submitted(bytes, waitMs, checkpoint);
+            if (checkpoint) {
+                fences[fence] = device.queue.onSubmittedWorkDone().then(
+                    () => { fences[fence] = null; }, (error) => error);
             }
             return last;
         },

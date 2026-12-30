@@ -869,7 +869,8 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
                 const run = async (input, grid) => {
                     const readback = make(bytes, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
                     const uniform = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
-                    stream = createGemmaWeightStream(device, cache, plans, signal, scratch?.stage ?? make, benchmark?.variant.streamWindowBytes);
+                    stream = createGemmaWeightStream(device, cache, plans, signal, scratch?.stage ?? make,
+                        benchmark?.variant.streamWindowBytes, benchmark?.variant.streamDepth);
                     let queued = 0;
                     let nextRead, allowReadAhead = true;
                     const windowEnd = ({ tile, stride, tiles }, first, pendingBytes) =>

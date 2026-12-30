@@ -38,7 +38,7 @@ function fixture({ gpuLimit = 0, ramLimit = 0, signal, measureRam, streamWindowB
         } },
     };
     const cache = createWeightCache(device, { gpuLimit, ramLimit, reserve: 10 }, { signal, measureRam, streamWindowBytes });
-    const create = (plans = [plan], limit) => createGemmaWeightStream(device, cache, plans, signal, make, limit);
+    const create = (plans = [plan], limit, depth) => createGemmaWeightStream(device, cache, plans, signal, make, limit, depth);
     function command(first, last, binding) {
         for (let i = first; i < last; i++) {
             const { buffer, offset, size } = binding(i);
@@ -50,7 +50,7 @@ function fixture({ gpuLimit = 0, ramLimit = 0, signal, measureRam, streamWindowB
         }
         submissions.push([first, last]);
     }
-    return { create, cache, plan, command, buffers, reads, submissions, fences };
+    return { create, cache, device, plan, command, buffers, reads, submissions, fences };
 }
 
 test("two bounded slots overlap reads and submissions without overwriting an in-flight buffer", async () => {
@@ -78,6 +78,66 @@ test("two bounded slots overlap reads and submissions without overwriting an in-
     assert.deepEqual(submissions, [[0, 2], [2, 4], [4, 6], [6, 7]]);
     const { streamBytes, streamWindows, streamWaits, fileBytes, gpuBytes } = cache.stats();
     assert.deepEqual([streamBytes, streamWindows, streamWaits, fileBytes, gpuBytes], [39, 4, 1, 39, 0]);
+});
+
+test("grouped uploads keep two buffers and wait before exceeding the selected depth", async () => {
+    for (const depth of [2, 4, 6]) {
+        const { create, cache, plan, command, buffers, submissions, fences } = fixture({ streamWindowBytes: 8 });
+        const stream = create([plan], 8, depth);
+        for (let i = 0; i < depth; i++) assert.equal(await stream.submit(plan, i, command), i + 1);
+        assert.equal(fences.length, 2);
+        for (let i = depth; i < plan.tiles; i++) {
+            const pending = stream.submit(plan, i, command);
+            const group = depth / 2;
+            if (i % group === 0) {
+                await new Promise(setImmediate);
+                assert.equal(submissions.length, i);
+                fences[i / group - 2].resolve();
+            }
+            assert.equal(await pending, i + 1);
+        }
+        for (const fence of fences) fence.resolve();
+        const { streamFences, streamWindows, streamWaits, streamBytes } = cache.stats();
+        const checkpoints = Math.floor((plan.tiles - 1) / (depth / 2));
+        assert.equal(streamFences, fences.length);
+        assert.deepEqual([streamWindows, streamBytes, streamFences, streamWaits], [7, 39, checkpoints, checkpoints - 1]);
+        assert.deepEqual(buffers.map((b) => b.data.length), [8, 8]);
+    }
+    const { create } = fixture();
+    for (const depth of [0, 3, 5, 8, Infinity, NaN]) assert.throws(() => create(undefined, 8, depth), /stream depth/);
+});
+
+test("a failed first staging allocation is eligible for the tile fallback", async () => {
+    const { device, cache, plan, command } = fixture();
+    const fail = () => { throw new Error("allocation failed"); };
+    for (const depth of [2, 4, 6]) {
+        const stream = createGemmaWeightStream(device, cache, [plan], undefined, fail, 8, depth);
+        assert.equal(stream.used, false);
+        await assert.rejects(stream.submit(plan, 0, command), /allocation failed/);
+        assert.equal(stream.used, true);
+        assert.equal(cache.stats().streamWindows, 0);
+    }
+});
+
+test("a grouped fence rejection or abort prevents submitting the next group", async () => {
+    for (const abort of [true, false]) {
+        const controller = new AbortController();
+        const { create, plan, command, fences, submissions } = fixture({ signal: controller.signal, streamWindowBytes: 8 });
+        const stream = create([plan], 8, 4);
+        for (let i = 0; i < 4; i++) await stream.submit(plan, i, command);
+        const waiting = stream.submit(plan, 4, command);
+        await new Promise(setImmediate);
+        if (abort) {
+            controller.abort();
+            fences[0].resolve();
+            await assert.rejects(waiting, { name: "AbortError" });
+        } else {
+            fences[0].reject(new Error("lost device"));
+            await assert.rejects(waiting, /lost device/);
+        }
+        fences[1].resolve();
+        assert.equal(submissions.length, 4);
+    }
 });
 
 test("GPU admission, dense hits and a small cacheable tail take precedence over streaming", async () => {

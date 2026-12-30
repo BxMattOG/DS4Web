@@ -18,6 +18,7 @@ Start with a single comparison. With three repetitions and two turns, the stream
 | Question | Suggested comparison | Evidence in the report |
 | --- | --- | --- |
 | Why does a discrete GPU slow down at 2 GiB with 8 GiB of RAM cache? | **Weight streaming** compares two staging buffers of up to 16 MiB each by default with 8 MiB, 4 MiB and streaming off. | Compare queue submissions, streamed bytes, window counts and slot waits. Verify that measured weight-cache file reads are zero. |
+| Is the CPU waiting too often for the GPU? | **[Stream queue depth](#testing-stream-queue-depth)** allows up to 2, 4 or 6 uploads in flight at a fixed window size. | Check elapsed time, fences, waits, peak buffer sizes and output agreement. |
 | Does the resident prefix help at the same budget? | **Partial GPU decode** disables the resident prefix. Fully resident decode stays enabled. | Check resident layers, readbacks per decode step, second-token gap and steady throughput. |
 | Does removing a readback per paged layer help? | **Paged layer fusion** compares the default with [experimental GPU normalization and residuals](PERFORMANCE.md#experimental-paged-layer-fusion). Use synthetic partial or a GGUF with a limited GPU cache. | Compare prefill and decode readbacks, throughput, greedy IDs and logit differences. A fully resident warm turn may have no eligible layers. |
 | Why does prefill slow down on a fully cached integrated GPU? | **Prefill batch size** compares 32, 48, 64 and 96 rows within device limits. Try at least 96 fresh tokens and a longer prompt. | Check actual batches, prefill uploads, submissions and throughput. Short suffixes can produce identical batches. |
@@ -28,13 +29,25 @@ Start with a single comparison. With three repetitions and two turns, the stream
 
 **Default only** measures the automatic path. **All experiments** shares one default across comparisons and lists unsupported settings. The default uses the 16 MiB stream and up to 96 rows on eligible devices. A change to a limit can leave actual work unchanged. Inspect fallback warnings and effective counters before attributing a speedup.
 
+### Testing stream queue depth
+
+Chat allows two weight windows in flight. **Stream queue depth** compares this default with four and six in the benchmark worker. The comparison keeps two staging buffers and one future file read. At depth four, for example, the worker can submit four windows before it has to check whether the GPU has finished the first two. Each write and the commands that consume it stay ordered on the same WebGPU queue.
+
+1. Choose **12B projection test → Full FFN block → Stream from RAM**, Q4_0, one row. Repeat with eight rows. Check Max Δ, elapsed time and the number of waits. A single projection may be too short to exercise the limit.
+2. Repeat with **Selected GGUF**, FP32 KV, a 2 GiB GPU cache and an 8 GiB RAM cache if available. Use the same prompts on each adapter. Check measured file reads, fresh tokens, greedy IDs and logits. Compare prefill and steady decode separately. A fully resident model should show **No baseline streaming**.
+3. For a small functional test, choose **Synthetic · partial**. The dedicated queue experiment scales the window to 1 KiB for all three settings so the tiny matrices need multiple uploads. **All experiments**, full-size projections and real models keep the usual 16 MiB limit. The export records `defaultStreamWindowBytes`.
+
+The table reports median counts for each turn or projection. A **fence** requests notification when the GPU has finished the work submitted so far. A **wait** occurs only when the worker reaches the limit while a fence is still pending. Fewer waits can shift the delay to the final readback. Inspect wall time before drawing conclusions.
+
+**Peak** is the median peak size of live GPU buffers across the whole turn or projection. Queued browser copies and driver memory are outside this count. With 16 MiB windows, two buffers hold up to 32 MiB at every depth, while pending uploads in a stream can represent up to 32, 64 or 96 MiB of data. Stop if memory pressure changes the cache budget.
+
 ### Testing wide prefill
 
 Start with the same FP32 prompts, GPU preference and RAM budget as your baseline. Choose **Wide prefill** with a 2 GiB GPU cache and an 8 GiB RAM cache if the machine can accommodate both. Repeat with the whole model cached. Benchmark settings are independent of chat. The adaptive option targets partial GPU caching. Fixed caps also run with zero or full caching, subject to device and host KV limits.
 
 For an opening of 76 tokens and a 228-token follow-up with 72 reused tokens, expect one opening batch for every setting. On the follow-up, expect 96 + 60 by default, 128 + 28 at 128 and a single 156-row pass at either larger cap. Adaptive should pick 160 with enough memory and a partial cache. Try a longer prompt as well. Watch for **Batch retry**, **Memory fallback**, **File reads** and **Different prefix reuse** before comparing timings.
 
-The dedicated **Wide prefill** comparison reports the median of each trial's peak live GPU buffer size during prefill. The JSON includes `phases.prefill.peakBufferBytes` and supported `wideRows`. This counts buffers created in the worker and still awaiting explicit destruction, including resident weights, KV and pooled scratch. Actual VRAM use can differ due to queued operations, browser allocations and driver behavior. Other comparisons skip this instrumentation.
+The dedicated **Wide prefill** comparison reports the median of each trial's peak live GPU buffer size during prefill. The JSON includes `phases.prefill.peakBufferBytes` and supported `wideRows`. This counts buffers created in the worker and still awaiting explicit destruction, including resident weights, KV and pooled scratch. Actual VRAM use can differ due to queued operations, browser allocations and driver behavior. Only the dedicated **Wide prefill** and **Stream queue depth** experiments track live buffer sizes.
 
 ## Full-size projection tests
 
@@ -84,7 +97,7 @@ Each trial records `fresh`, `reused`, attempted `batches`, token arrival times i
 
 - `submissions` counts queue submissions. `readbacks` counts read mappings. `uploadBytes` sums queue writes and the allocated size of buffers mapped at creation. These are API-level estimates of traffic. Use pass timestamps for GPU compute intervals. Measuring physical bus traffic requires a hardware profiler.
 - `gpuHits`, `ramHits` and `fileBytes` count bytes handled by the projection weight cache. Separate embedding reads and operating system file caching are outside these counters.
-- `streamBytes` is a subset of uploads. `streamWaitMs` measures wall time waiting to reuse a staging buffer. It can overlap other work. Projection counters count encoded tiles, including retries. The separate `projections.pagedFfn` entry counts completed fused layer calls per phase. Generation also reports the total as `result.pagedFusions` when requested. Resident decode steps and KV transfers appear under `result`.
+- `streamBytes` is a subset of uploads. `streamFences` counts completion requests from the weight stream. `streamWaits` counts waits on pending requests and `streamWaitMs` measures their elapsed time. It can overlap other work. Projection counters count encoded tiles, including retries. The separate `projections.pagedFfn` entry counts completed fused layer calls per phase. Generation also reports the total as `result.pagedFusions` when requested. Resident decode steps and KV transfers appear under `result`.
 
 ## Reproducing the synthetic check
 

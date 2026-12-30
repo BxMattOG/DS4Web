@@ -10,6 +10,12 @@ export function benchmarkVariants(experiment, rowLimit, intelFfn, wideRows = [])
             id: "stream-" + size, label: size ? `Stream ${size} MiB` : "Stream off", streamWindowBytes: size * MiB,
         });
     }
+    if (include("queue")) {
+        if (experiment === "queue") variants[0].label = "Default (2)";
+        for (const streamDepth of [4, 6]) variants.push({
+            id: "queue-" + streamDepth, label: "Depth " + streamDepth, streamDepth,
+        });
+    }
     if (include("batch")) {
         for (const rows of [32, 48, 64, 96]) {
             if (rows > rowLimit) skipped.push(`${rows} rows exceed the device limit.`);
@@ -103,10 +109,20 @@ function stats(values) {
     return { n, min: sorted[0], median: (sorted[(n - 1) >> 1] + sorted[n >> 1]) / 2, max: sorted[n - 1] };
 }
 
+function queueNotes(variant, trials, baseline) {
+    if (!variant.streamDepth) return [];
+    const active = (group, key) => group.some((t) => Object.values(t.phases).some((p) => p[key] > 0));
+    if (!active(baseline, "streamBytes")) return ["No baseline streaming"];
+    if (!active(trials, "streamBytes")) return ["No streaming"];
+    if (!active(baseline, "streamFences")) return ["No baseline fences"];
+    if (!active(baseline, "streamWaits")) return ["No baseline waits"];
+    return [];
+}
+
 // Compare actual activity. A requested optimization can be bypassed by device
 // limits, short suffixes, complete weight residency or an allocation fallback.
 function caveats(variant, trials, baseline) {
-    const notes = [];
+    const notes = queueNotes(variant, trials, baseline);
     const anyStream = (trial) => Object.values(trial.phases).some((p) => p.streamBytes > 0);
     if (variant.streamWindowBytes !== undefined && !baseline.some(anyStream)) notes.push("No baseline streaming");
     if (variant.streamWindowBytes > 0 && !trials.some(anyStream)) notes.push("No streaming");
@@ -186,10 +202,11 @@ function projectionSummary({ variants, trials }) {
     for (const variant of variants) {
         const group = measured.filter((t) => t.variant === variant.id);
         if (!group.length) continue;
-        const notes = [];
+        const notes = queueNotes(variant, group, baseline);
         const metrics = relativeMetrics(group.map(({ elapsedMs, rowsPerSecond, phases: { projection: p } }) => ({
             elapsedMs, rowsPerSecond, submissions: p.submissions, streamWindows: p.streamWindows,
             streamWaitMs: p.streamWaitMs, uploadBytes: p.uploadBytes, readbacks: p.readbacks,
+            streamFences: p.streamFences, streamWaits: p.streamWaits, peakBufferBytes: p.peakBufferBytes,
         })), defaults);
         if (variant.id === "default") defaults = metrics;
         if (variant.streamWindowBytes !== undefined && !baseline.some((t) => t.phases.projection.streamBytes)) {
@@ -224,6 +241,12 @@ export function benchmarkSummary(report) {
             const group = measured.filter((t) => t.variant === variant.id);
             if (!group.length) continue;
             const metrics = relativeMetrics(group.map((t) => {
+                if (report.experiment === "queue") {
+                    const phases = Object.values(t.phases);
+                    const total = (key) => phases.reduce((sum, p) => sum + p[key], 0);
+                    return { ...t.rates, streamFences: total("streamFences"), streamWaits: total("streamWaits"),
+                        streamWaitMs: total("streamWaitMs"), peakBufferBytes: Math.max(...phases.map((p) => p.peakBufferBytes)) };
+                }
                 const { peakBufferBytes } = t.phases.prefill;
                 return peakBufferBytes === undefined ? t.rates : { ...t.rates, peakBufferBytes };
             }), defaults);

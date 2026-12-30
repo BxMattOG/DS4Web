@@ -312,6 +312,7 @@
               <label id="benchmark-generation-sweep">Compare with default
                 <select id="benchmark-experiment">
                   <option value="stream">Weight streaming</option>
+                  <option value="queue">Stream queue depth</option>
                   <option value="batch">Prefill batch size</option>
                   <option value="wide">Wide prefill</option>
                   <option value="partial">Partial GPU decode</option>
@@ -326,6 +327,7 @@
               <label id="benchmark-micro-sweep" hidden>Compare with default
                 <select id="benchmark-sweep">
                   <option value="stream">Weight streaming</option>
+                  <option value="queue">Stream queue depth</option>
                   <option value="fusion" disabled>Paged layer fusion</option>
                   <option value="packed">Packed projections</option>
                   <option value="default">Default only</option>
