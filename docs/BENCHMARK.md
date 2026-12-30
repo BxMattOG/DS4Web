@@ -54,6 +54,8 @@ Measure throughput with profiling off first. Then repeat a comparison with **Pro
 
 ## Reading the results
 
+To measure initialization from model load through the first token, use the [startup trace](PERFORMANCE.md#compiling-webgpu-pipelines-on-demand). The benchmark dialog times generation after model setup, including pipelines first used during that generation.
+
 The worker loads the model and prepares fixed prompts once. It runs one cold default pass, warms each setting once, then alternates forward and reverse order, rotating the starting point after each pair of rounds. Weights and compiled pipelines stay warm. Each opening starts with an empty prompt cache. Only its follow-up can reuse that opening's prefix. Greedy generation excludes media, speculative assistants and disk checkpoints.
 
 - **Prefill tok/s** divides fresh prompt tokens by prefill time. Time to first token starts at generation entry with IDs prepared. It includes prefix handling, prefill and first-token scoring. Model loading, tokenization and rendering are excluded.

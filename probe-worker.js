@@ -4,7 +4,7 @@ import { makeDeepSeekVisionFixture, makeGenerationFixture, makeGlmFixture, makeG
     makeQwenFixture, makeQwenVisionFixture } from "./flash-fixture.js";
 import { encodeDeepSeekImage, loadDeepSeekVision, v41ImageMarker } from "./deepseek-vision.js";
 import { engramColumns } from "./deepseek41-engram.js";
-import { createFlashKernels } from "./flash-kernels.js";
+import { createFlashKernels, prepareGemmaHead } from "./flash-kernels.js";
 import { runFlashProbe } from "./flash-probe.js";
 import { loadModel } from "./flash-weights.js";
 import { createGemmaAttention } from "./gemma4-attention.js";
@@ -247,6 +247,9 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
     }
     if (options?.mistralMtp && !model.mtp) throw new Error("MTP requires Mistral 5 weights with a built-in draft block.");
     signal.throwIfAborted();
+    // Only the early start is optional. A failed build is evicted and the
+    // normal projection will retry it and report any persistent error.
+    if (gemma && !cached) void prepareGemmaHead(device, model).catch(() => {});
     const reports = [];
     if (session?.deviceLost) {
         reports.push("The previous WebGPU device was lost; the model was reloaded.");

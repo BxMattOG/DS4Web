@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createFlashKernels, flashRowBytes, F16, Q4_0, Q8_0 } from "./flash-kernels.js";
+import { createFlashKernels, flashRowBytes, prepareGemmaHead, F16, Q4_0, Q8_0 } from "./flash-kernels.js";
+import { createGemmaAttention } from "./gemma4-attention.js";
+import { computeShader } from "./gpu-dispatch.js";
 
 globalThis.GPUBufferUsage ??= { STORAGE: 128, UNIFORM: 64, COPY_DST: 8, COPY_SRC: 4, MAP_READ: 1 };
 globalThis.GPUMapMode ??= { READ: 1 };
@@ -8,15 +10,21 @@ globalThis.GPUMapMode ??= { READ: 1 };
 // Record actual dispatches, resources and aligned span offsets. Numerical
 // validation of WGSL lives in the browser's Gemma self-test.
 async function fixture(t, { tiled = false, gemmaTileLimit, limits, gemmaBenchmark } = {}) {
-    t.mock.method(globalThis, "fetch", async () => ({ ok: true, text: async () => "" }));
-    const calls = [], buffers = [];
+    const calls = [], buffers = [], modules = [], builds = [];
+    t.mock.method(globalThis, "fetch", async (url) => {
+        modules.push(url.pathname.split("/").at(-1));
+        return { ok: true, text: async () => "" };
+    });
     const device = {
         features: new Set(tiled ? ["subgroups"] : []),
         limits: { maxComputeWorkgroupsPerDimension: 65535, maxStorageBufferBindingSize: 128 * 1024 ** 2,
             maxBufferSize: 256 * 1024 ** 2, minUniformBufferOffsetAlignment: 256,
             maxComputeWorkgroupStorageSize: 16384, maxComputeInvocationsPerWorkgroup: 256, maxComputeWorkgroupSizeX: 256, ...limits },
         createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
-        createComputePipelineAsync: async ({ compute }) => ({ name: compute.entryPoint, getBindGroupLayout: () => ({}) }),
+        async createComputePipelineAsync({ compute }) {
+            builds.push(compute.entryPoint);
+            return { name: compute.entryPoint, getBindGroupLayout: () => ({}) };
+        },
         pushErrorScope() {}, async popErrorScope() { return null; },
         createBuffer(options) {
             const data = new ArrayBuffer(options.size);
@@ -52,7 +60,7 @@ async function fixture(t, { tiled = false, gemmaTileLimit, limits, gemmaBenchmar
         },
     };
     const kernels = await createFlashKernels(device, undefined, null, { gemmaTileLimit, gemmaBenchmark });
-    return { kernels, calls, buffers };
+    return { device, kernels, calls, buffers, modules, builds };
 }
 
 function tensor(type, columns = 96, rows = 160) {
@@ -60,6 +68,82 @@ function tensor(type, columns = 96, rows = 160) {
 }
 
 const input = (batch) => Array.from({ length: batch }, () => new Float32Array(96));
+
+test("kernel construction is idle and a packed Gemma turn skips general pipelines", async (t) => {
+    const { device, kernels, modules, builds } = await fixture(t);
+    await createGemmaAttention(device);
+    assert.deepEqual(modules, []);
+    assert.deepEqual(builds, []);
+    const model = { tied: true, head: { tensor(name) {
+        assert.equal(name, "token_embd");
+        return tensor(Q8_0);
+    } } };
+    const pending = prepareGemmaHead(device, model);
+    assert.equal(pending, prepareGemmaHead(device, model));
+    await Promise.all([pending, kernels.gemmaMatvec(tensor(Q8_0), input(1))]);
+    const next = await createFlashKernels(device);
+    await next.gemmaMatvec(tensor(Q4_0), input(1));
+    assert.deepEqual(modules, ["gemma4-packed.wgsl"]);
+    assert.deepEqual(builds, ["gemma_packed_decode"]);
+});
+
+test("floating Gemma and general vector paths request only the entries they use", async (t) => {
+    const { device, kernels, modules, builds } = await fixture(t);
+    const head = tensor(F16);
+    await prepareGemmaHead(device, { tied: false, head: { tensor(name) {
+        assert.equal(name, "output");
+        return head;
+    } } });
+    await kernels.gemmaMatvec(head, input(1));
+    assert.deepEqual(builds, ["expert_project"]);
+    const [row] = input(1);
+    for (const runtime of [kernels, await createFlashKernels(device)]) {
+        await runtime.matvec(head, row);
+        await runtime.attention(row, row, null, row.length);
+        await runtime.indexScores(row, row, Float32Array.of(1), row.length);
+    }
+    assert.deepEqual(modules, ["flash-kernels.wgsl"]);
+    assert.deepEqual(builds, ["expert_project", "project", "attend", "index_scores"]);
+});
+
+test("a failed lazy build is retryable and cancellation during compilation prevents submission", async (t) => {
+    const { device, kernels, modules, calls } = await fixture(t);
+    const controller = new AbortController();
+    const cancelled = await createFlashKernels(device, controller.signal);
+    const compile = device.createComputePipelineAsync;
+    let attempts = 0;
+    device.createComputePipelineAsync = (options) => {
+        if (++attempts === 1) return Promise.reject(new Error("pipeline failed"));
+        controller.abort();
+        return compile(options);
+    };
+    const [row] = input(1);
+    const run = (runtime) => runtime.attention(row, row, null, row.length);
+    await assert.rejects(run(kernels), /pipeline failed/);
+    await assert.rejects(run(cancelled), { name: "AbortError" });
+    assert.equal(calls.length, 0);
+    await run(kernels);
+    assert.equal(calls.length, 1);
+    assert.equal(attempts, 2);
+    assert.equal(modules.length, 1);
+});
+
+test("shared pipelines keep profiling callbacks local to each dispatch", async (t) => {
+    const { device, builds } = await fixture(t);
+    const shader = computeShader(device, "gemma4-attention");
+    const seen = [];
+    const load = (owner) => shader.lazyVector("gemma_attend", { kv_half: 0 }, (encoder) => {
+        seen.push(owner);
+        return encoder.beginComputePass();
+    });
+    const first = load(1), second = load(2);
+    const [a, b, same] = await Promise.all([first(), second(), first()]);
+    assert.equal(a, same);
+    const [row] = input(1);
+    for (const run of [a, b, same]) await run(row, row, new Uint32Array(4), 1, 4);
+    assert.deepEqual(seen, [1, 2, 1]);
+    assert.deepEqual(builds, ["gemma_attend"]);
+});
 
 test("portable and tiled prefill allow 96 rows only within WebGPU limits", async (t) => {
     for (const tiled of [false, true]) {
@@ -121,8 +205,9 @@ test("an unpacked up projection keeps the intermediate buffer and separate GeGLU
 });
 
 test("shared-memory tiled prefill keeps its own projection and activation path", async (t) => {
-    const { kernels, calls } = await fixture(t, { tiled: true });
+    const { kernels, calls, modules } = await fixture(t, { tiled: true });
     await kernels.gemmaFfn(tensor(Q4_0), tensor(Q8_0), tensor(Q4_0, 160, 96), input(32));
+    assert.deepEqual(modules, ["gemma4-packed.wgsl"]);
     assert.deepEqual(calls.map((call) => call.name),
         ["gemma_packed_prefill", "gemma_packed_prefill", "gemma_geglu", "gemma_packed_prefill"]);
     assert.equal(calls[1].y, 2);

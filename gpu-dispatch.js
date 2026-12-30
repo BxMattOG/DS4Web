@@ -61,6 +61,47 @@ export async function loadComputeShader(device, url) {
     return module;
 }
 
+// Cache immutable builds per device, never per chat or weight file. A failed
+// fetch or compile leaves other successful builds available for the next turn.
+const libraries = new WeakMap();
+export function computeShader(device, name) {
+    if (!libraries.has(device)) libraries.set(device, new Map());
+    const library = libraries.get(device);
+    if (library.has(name)) return library.get(name);
+    const builds = new Map();
+    function once(key, build) {
+        if (!builds.has(key)) {
+            const promise = build().catch((error) => {
+                builds.delete(key);
+                throw error;
+            });
+            builds.set(key, promise);
+        }
+        return builds.get(key);
+    }
+    const module = () => once(null, () => loadComputeShader(device, new URL(`./${name}.wgsl`, import.meta.url)));
+    function pipeline(entryPoint, constants) {
+        const key = constants ? JSON.stringify([entryPoint, Object.entries(constants).sort()]) : entryPoint;
+        return once(key, async () => device.createComputePipelineAsync({
+            label: entryPoint, layout: "auto", compute: { module: await module(), entryPoint, constants },
+        }));
+    }
+    // A dispatch can close over a per-run profiler. Only share its pipeline.
+    function lazyVector(entryPoint, constants, beginPass) {
+        let dispatch;
+        return async () => {
+            if (!dispatch) {
+                const compiled = await pipeline(entryPoint, constants);
+                dispatch ??= bindVectorDispatch(device, compiled, entryPoint, beginPass);
+            }
+            return dispatch;
+        };
+    }
+    const shader = { module, pipeline, lazyVector };
+    library.set(name, shader);
+    return shader;
+}
+
 export async function uploadStorageInputs(device, arrays) {
     const buffers = [];
     try {
@@ -107,6 +148,10 @@ export async function createVectorDispatch(device, module, entryPoint, constants
         layout: "auto",
         compute: { module, entryPoint, constants },
     });
+    return bindVectorDispatch(device, pipeline, entryPoint, beginPass);
+}
+
+function bindVectorDispatch(device, pipeline, entryPoint, beginPass) {
     const layout = pipeline.getBindGroupLayout(0);
     return async (a, b, params, groups, outputLength, extra) => {
         const buffers = [];

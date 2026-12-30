@@ -3,7 +3,7 @@ import { generateGemma } from "./gemma4-engine.js";
 import { makeGemmaFixture, gemmaScalarProjection } from "./gemma4-fixture.js";
 import { bindGemmaCheckpoint, gemmaCheckpointLayout } from "./gemma4-kv.js";
 import { encodeGemmaAudio, encodeGemmaImage, loadGemmaMedia } from "./gemma4-media.js";
-import { createFlashKernels, flashRowBytes, Q4_0, Q8_0 } from "./flash-kernels.js";
+import { BF16, createFlashKernels, flashRowBytes, Q4_0, Q8_0 } from "./flash-kernels.js";
 import { fixtureRandom, packedWeights } from "./flash-fixture.js";
 import { loadModel } from "./flash-weights.js";
 import { loadGemmaAssistant } from "./gemma4-weights.js";
@@ -52,7 +52,8 @@ async function checkPackedFfn(device, signal) {
     }
     const inputs = Array.from({ length: 95 }, (_, r) => Float32Array.from({ length: 96 }, (_, i) => Math.cos(i * 0.3 + r)));
     let error = 0;
-    for (const [gateType, upType] of [[Q4_0, Q4_0], [Q8_0, Q8_0], [Q4_0, Q8_0]]) {
+    // A BF16 up projection forces separate GeGLU even on portable adapters.
+    for (const [gateType, upType] of [[Q4_0, Q4_0], [Q8_0, Q8_0], [Q4_0, Q8_0], [Q4_0, BF16]]) {
         const gate = tensor("ffn_gate", gateType, 96, 160), up = tensor("ffn_up", upType, 96, 160);
         const down = tensor("ffn_down", gateType, 160, 96);
         const g = await gemmaScalarProjection(gate, inputs), u = await gemmaScalarProjection(up, inputs);
@@ -64,7 +65,7 @@ async function checkPackedFfn(device, signal) {
     }
     const { streamBytes, ramHits } = cache.stats();
     if (!(error < 1e-6) || !streamBytes || !ramHits) throw new Error(`Gemma packed FFN failed streaming or scalar comparison: ${error}.`);
-    return `Streamed Q4_0, Q8_0 and mixed FFNs matched scalar results for aligned and uneven batches from 1 to 95 rows (max error ${error.toExponential(2)}).`;
+    return `Streamed Q4_0, Q8_0 and mixed BF16 FFNs matched scalar results for aligned and uneven batches from 1 to 95 rows (max error ${error.toExponential(2)}).`;
 }
 
 export async function runGemmaProbe(device, signal) {

@@ -602,7 +602,49 @@ The optional assistant shares target histories and proposes one token. The targe
 
 ## Startup, reuse and portability
 
-- On **first load**, [`createFlashKernels`](../flash-kernels.js) eagerly compiles three general pipelines before the Gemma-specific path. Lazy-load unrelated kernels and measure the extra compile time of the first packed projection. Keep diagnostics and alternate backends out of the critical import path where possible.
+### Compiling WebGPU pipelines on demand
+
+The [kernel factory](../flash-kernels.js) used to wait for the general projection, attention and index scoring pipelines on every new device. Packed Gemma uses its own projection and attention shaders. It now skips all three builds and the general shader file. The separate GeGLU activation for tiled and subgroup paths uses the existing function in [the packed shader](../gemma4-packed.wgsl). Mixed or floating-point models still load the general projection code when needed.
+
+After reading the GGUF directory, the [worker](../probe-worker.js) knows which output head the model needs, including on an exact prompt hit. It starts building that one pipeline while preparing the cache and prompt. The first projection that needs it awaits the same build. [The shader cache](../gpu-dispatch.js) shares in-flight and completed builds on a single device, keyed by shader, entry point and specialization constants. A failure clears that entry so the next request can retry. Profiling callbacks belong to each dispatch and a new device starts cold.
+
+#### Startup measurements
+
+The [startup trace](../gemma4-startup-trace.js) compared [006fff5](https://github.com/BxMattOG/DS4Web/tree/006fff5) with lazy compilation in Chromium 156.0.8078.79 on Linux using SwiftShader. Each version of each pair used a fresh browser process, profile and GPU device. Four pairs per cache mode alternated which build ran first. The two-layer fixture used Q4_0 projections, a tied Q8_0 head, FP32 KV, 4 MiB RAM cache, 27 prompt tokens and four greedy output tokens.
+
+Cold time starts before the synthetic model loads and ends at the first token. It includes kernel setup, prefill, first-use compilation and output scoring. It excludes JavaScript imports, device acquisition, fixture creation and UI. Each device ran one separate warm-up because newly cached weights can enable fused prefill, then two warm generations with no prompt reuse. Times are medians and ranges in milliseconds.
+
+| Cache | Cold first token, base | Cold first token, lazy | Change | Warm first token, base | Warm first token, lazy |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full · 4 MiB | 1534.5 (1188.8–2537.2) | 805.6 (671.5–837.0) | −47.5% | 282.2 (222.1–317.8) | 272.1 (198.9–305.3) |
+| Partial · 6 KiB | 1564.4 (1539.8–1762.2) | 844.9 (784.6–951.8) | −46.0% | 238.7 (204.2–288.7) | 222.2 (210.8–266.4) |
+| Paged · 0 B | 1481.8 (1369.5–1618.5) | 840.2 (808.0–1408.7) | −43.3% | 211.7 (179.1–230.2) | 209.2 (180.5–244.8) |
+
+The first QKV call includes the first packed prefill pipeline, weight reads and dispatch. Its cost rose with partial and zero weight residency. The time saved before prefill outweighed that increase. The four-token totals include the initial scoring and any resident setup.
+
+| Cache | Cold first QKV, base | Cold first QKV, lazy | Cold four tokens, base | Cold four tokens, lazy |
+| --- | ---: | ---: | ---: | ---: |
+| Full · 4 MiB | 300.7 (198.0–380.0) | 280.0 (216.9–305.0) | 2201.6 (1699.8–3362.2) | 1452.2 (1262.9–1689.7) |
+| Partial · 6 KiB | 282.3 (264.8–316.6) | 326.1 (264.8–342.4) | 2192.2 (2000.0–2320.9) | 1383.5 (1227.7–1508.7) |
+| Paged · 0 B | 253.3 (240.3–282.1) | 308.2 (286.2–437.4) | 1629.5 (1530.7–1755.5) | 1010.1 (986.6–1752.1) |
+
+Across 48 paired generations, all 192 generated IDs, filtered prompt logits and queue submission counts matched between versions. Each cold start skipped one shader module and three pipelines. Full, partial and paged runs built 9, 7 and 3 pipelines respectively through the fourth token. Neither version built any pipelines during the measured warm runs.
+
+Warm first-token ranges overlap in every mode. Time from token one to four varied. The cold paged median rose from 147.7 to 178.0 ms while the warm paged median fell from 166.2 to 150.7 ms. The warm partial median rose from 115.0 to 117.0 ms. These short software runs establish a startup improvement on the fixture. They leave steady decode speed on hardware open.
+
+To reproduce, copy only `gemma4-startup-trace.js` into the base checkout and serve each checkout with `npm start`. Run the following in a fresh browser profile for each version and budget. Use `0`, `6144` or `4194304` bytes for paged, partial or full weight residency.
+
+```js
+const { traceGemmaStartup } = await import("./gemma4-startup-trace.js")
+const { trials, logits } = await traceGemmaStartup({ gpuLimit: 6144 })
+console.table(trials)
+```
+
+Compare the two returned logits rows by stage across builds. The first row is cold, the second is the first repeat, and suppressed IDs are `null`. The trace checks later warm rows against the repeat. A physical GPU and a real GGUF are still needed to estimate user-visible startup savings.
+
+### Further work
+
+
 - For **conversation reuse**, the worker retains the text model, tokenizer, weights and a rewindable prompt prefix. Only the evaluated prompt IDs and final hidden row are saved for matching. New turns can reprocess the prior answer. Track committed generated IDs and a matching hidden row, then reuse only through an exact token match after the [chat template](../gemma4-tokenizer.js) has trimmed text and removed thought channels. Never reuse an unprocessed final token or a rejected draft.
 - For [disk KV](#kv-precision-and-disk-checkpoints), measure first-token latency with and without a save. Consider deferring writes using immutable page references and a bounded snapshot budget. Include the cost of retaining sliding pages until the save finishes.
 - [The UI](../chat-ui.js) keeps workers warm only for text chat. **API jobs** start a fresh worker, and the [bridge](../gemma4-api-client.js) polls every 600 ms. Measure client time to first content separately from worker time. Consider a warm API-specific worker with explicit release and per-request prefix isolation, plus long polling or streaming for lower delivery latency. Retain the single-job lease, token checks and disconnect cancellation.

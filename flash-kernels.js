@@ -3,7 +3,7 @@ import { createGemmaRotationBuffers } from "./gemma4-rope.js";
 import { createGemmaParameters, gemmaShaders } from "./gemma4-setup.js";
 import { createGemmaWeightStream } from "./gemma4-stream.js";
 import { bindGemmaPrefillKv, createGemmaPrefillKv, gemmaMinFusedRows, gemmaPrefillSlabLimit } from "./gemma4-prefill.js";
-import { createGpuScratchPool, createVectorDispatch, loadComputeShader, storageLimit, WebGpuMemoryError, withGpuErrors, withStorageInputs } from "./gpu-dispatch.js";
+import { computeShader, createGpuScratchPool, storageLimit, WebGpuMemoryError, withGpuErrors, withStorageInputs } from "./gpu-dispatch.js";
 import { roundEven } from "./numeric.js";
 import { q8RowBytes } from "./q8-matvec.js";
 import { weightUploadWindow, withWeightTile } from "./weight-cache.js";
@@ -78,13 +78,9 @@ export function quantizedInput(input, useK) {
     return values;
 }
 
-async function createMistralFfn(device, module, signal, weightCache) {
-    const [project, sum] = await Promise.all([
-        device.createComputePipelineAsync({
-            label: "Mistral expert projection", layout: "auto", compute: { module, entryPoint: "expert_project" },
-        }),
-        createVectorDispatch(device, module, "expert_sum"),
-    ]);
+async function createMistralFfn(device, shader, signal, weightCache) {
+    const loadSum = shader.lazyVector("expert_sum");
+    const [project, sum] = await Promise.all([shader.pipeline("expert_project"), loadSum()]);
     const layout = project.getBindGroupLayout(0);
     const limit = storageLimit(device.limits), groups = device.limits.maxComputeWorkgroupsPerDimension;
     const allowed = [F32, F16, BF16, Q8_0, IQ2_XXS, Q2_K, Q4_K, MXFP4];
@@ -201,13 +197,21 @@ async function createMistralFfn(device, module, signal, weightCache) {
     };
 }
 
+const isPacked = (type) => type === Q4_0 || type === Q8_0;
+
+// Every Gemma turn scores one row, even on an exact prompt cache hit. Let
+// that build overlap model preparation without guessing a prefill variant.
+export function prepareGemmaHead(device, model) {
+    const tensor = model.head.tensor(model.tied ? "token_embd" : "output");
+    return isPacked(tensor.type) ? gemmaShaders(device).pipeline("packed", "gemma_packed_decode")
+        : computeShader(device, "flash-kernels").pipeline("expert_project");
+}
+
 export async function createFlashKernels(device, signal, weightCache, { gemmaTileLimit = Infinity, gemmaBenchmark } = {}) {
-    const module = await loadComputeShader(device, new URL("./flash-kernels.wgsl", import.meta.url));
-    const [project, attend, indexScores] = await Promise.all([
-        createVectorDispatch(device, module, "project"),
-        createVectorDispatch(device, module, "attend"),
-        createVectorDispatch(device, module, "index_scores"),
-    ]);
+    const flash = computeShader(device, "flash-kernels");
+    const loadProject = flash.lazyVector("project");
+    const loadAttend = flash.lazyVector("attend");
+    const loadIndexScores = flash.lazyVector("index_scores");
     const storageBytes = storageLimit(device.limits);
     const workgroups = device.limits.maxComputeWorkgroupsPerDimension;
     async function matvecBatch(tensor, inputs, start = 0, count = tensor.rows, { floatQ8 = false, floatK = false } = {}) {
@@ -232,6 +236,8 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
             for (const [i, v] of vectors.entries()) act.set(new Uint32Array(v.buffer, v.byteOffset, size), i * size);
         }
         const params = new Uint32Array([columns, stride, type, Number(floatQ8) | (Number(floatK) << 1)]);
+        signal?.throwIfAborted();
+        const project = await loadProject();
         const out = Array.from({ length: batch }, () => new Float32Array(count));
         for (let base = 0; base < count; base += tile) {
             signal?.throwIfAborted();
@@ -245,7 +251,7 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
         }
         return out;
     }
-    let mistralFfn, gemmaProjection, gelu;
+    let mistralFfn, gemmaProjection;
     const { pipeline } = gemmaShaders(device);
     const parameters = createGemmaParameters(device, weightCache);
     const gemmaTileBytes = (weightCache?.stats().gpuLimit ?? 0) >= 4 * 1024 ** 3 ? 16 * 1024 ** 2 : 4 * 1024 ** 2;
@@ -267,12 +273,8 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
         packedDecode: () => pipeline("packed", "gemma_packed_decode"),
         packedPrefill: tiledPrefill ? () => pipeline("packed", "gemma_packed_prefill") : null,
         packedGateUp: packedFfn ? () => pipeline("packed", "gemma_prefill_gate_up_q4") : null,
-        gelu: () => gelu ??= device.createComputePipelineAsync({
-            layout: "auto", compute: { module, entryPoint: "gemma_geglu" },
-        }).catch((error) => {
-            gelu = null;
-            throw error;
-        }),
+        gelu: () => pipeline("packed", "gemma_geglu"),
+        generic: () => flash.pipeline("expert_project"),
     };
     let prefillWeightLimit;
     function checkGemmaWeightCache() {
@@ -311,30 +313,30 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
         // A 96-row 12B FFN needs 5.625 MiB and at most 11,520 activation groups.
         gemmaPrefillRows: wideGroups && storageBytes >= 16 * 1024 ** 2 && workgroups >= 12288 ? 96 : undefined,
         async gemmaMatvec(tensor, inputs) {
-            gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
+            gemmaProjection ??= createGemmaProjection(device, signal, weightCache, gemmaPipelines);
             return gemmaProjection.project([tensor], inputs);
         },
         async gemmaQkv(tensors, inputs) {
-            gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
+            gemmaProjection ??= createGemmaProjection(device, signal, weightCache, gemmaPipelines);
             return gemmaProjection.project(tensors, inputs, "parallel");
         },
         async gemmaPrefillAttention(tensors, inputs, options) {
             if (!checkGemmaWeightCache()) return null;
-            gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
+            gemmaProjection ??= createGemmaProjection(device, signal, weightCache, gemmaPipelines);
             return gemmaProjection.project(tensors, inputs, "attention", options);
         },
         async gemmaPrefillLayer(tensors, inputs, options) {
             if (!checkGemmaWeightCache()) return null;
-            gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
+            gemmaProjection ??= createGemmaProjection(device, signal, weightCache, gemmaPipelines);
             return gemmaProjection.project(tensors, inputs, "layer", options);
         },
         async gemmaPrefillLayers(layers, inputs) {
             if (!checkGemmaWeightCache()) return null;
-            gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
+            gemmaProjection ??= createGemmaProjection(device, signal, weightCache, gemmaPipelines);
             return gemmaProjection.prefillLayers(layers, inputs);
         },
         async gemmaFfn(gate, up, down, inputs) {
-            gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
+            gemmaProjection ??= createGemmaProjection(device, signal, weightCache, gemmaPipelines);
             return gemmaProjection.project([gate, up, down], inputs, "ffn");
         },
         async gemmaResident(model, histories, total, onOptimization) {
@@ -349,7 +351,9 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
             }
         },
         async mistralFfn(up, down, inputs, clamp, routes) {
-            mistralFfn ??= await createMistralFfn(device, module, signal, weightCache);
+            signal?.throwIfAborted();
+            mistralFfn ??= await createMistralFfn(device, flash, signal, weightCache);
+            signal?.throwIfAborted();
             return mistralFfn(up, down, inputs, clamp, routes);
         },
         async matvec(tensor, input, start, count, options) {
@@ -378,6 +382,8 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
                 data.set(kv);
                 data.set(values, kv.length);
             }
+            const attend = await loadAttend();
+            signal?.throwIfAborted();
             return attend(data, input, params, heads, q.length);
         },
         async indexScores(q, keys, weights, width) {
@@ -389,6 +395,8 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
             input.set(q);
             input.set(weights, q.length);
             const tile = Math.min(workgroups, 2048, Math.floor(storageBytes / (4 * width)));
+            signal?.throwIfAborted();
+            const indexScores = await loadIndexScores();
             const result = new Float32Array(keys.length);
             for (let offset = 0; offset < keys.length; offset += tile) {
                 signal?.throwIfAborted();
@@ -569,16 +577,13 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
     }
 }
 
-function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
-    let generic;
+function createGemmaProjection(device, signal, cache, gemmaPipelines) {
     const { benchmark } = gemmaPipelines;
     const { pipeline } = gemmaShaders(device);
     let fusedUnavailable = false, layerUnavailable = false, groupUnavailable = false;
     const storage = GPUBufferUsage.STORAGE;
     const max = storageLimit(device.limits), groups = device.limits.maxComputeWorkgroupsPerDimension;
     const offsetStride = Math.max(16, device.limits.minUniformBufferOffsetAlignment);
-    const isPacked = (type) => type === Q4_0 || type === Q8_0;
-    const compile = (shader, entryPoint) => device.createComputePipelineAsync({ layout: "auto", compute: { module: shader, entryPoint } });
 
     function residentGeometry(tensors, batch, history, fullLayer) {
         const { width, window, heads, end, stride } = history;
@@ -630,7 +635,7 @@ function createGemmaProjection(device, module, signal, cache, gemmaPipelines) {
             const pipeline = tiled ? await gemmaPipelines.packedPrefill()
                 : portable && batch === 1 ? await gemmaPipelines.packedDecode()
                 : tokens === 8 ? await gemmaPipelines.packedEight()
-                : packed ? await gemmaPipelines.packed() : (generic ??= await compile(module, "expert_project"));
+                : packed ? await gemmaPipelines.packed() : await gemmaPipelines.generic();
             const tiles = Math.ceil(rows / tile);
             const spans = () => {
                 const table = new Uint32Array(tiles * offsetStride / 4);
