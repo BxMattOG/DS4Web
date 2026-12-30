@@ -301,15 +301,6 @@ fn expert_sum(@builtin(global_invocation_id) gid: vec3<u32>) {
     output[gid.x] = sum;
 }
 
-@compute @workgroup_size(128)
-fn gemma_geglu(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i >= arrayLength(&output)) { return; }
-    let x = output[i];
-    let z = 0.7978845608028654 * (x + 0.044715 * x * x * x);
-    output[i] = (0.5 * x * (1.0 + tanh(clamp(z, -20.0, 20.0)))) * bitcast<f32>(data[i]);
-}
-
 var<workgroup> weighted: array<f32, 576>;
 var<workgroup> peak: f32;
 var<workgroup> denominator: f32;

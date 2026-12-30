@@ -1,6 +1,5 @@
 import { expandHalf, gemmaKvRowBytes, storeHalf } from "./gemma4-kv-format.js";
-import { gemmaShaders } from "./gemma4-setup.js";
-import { createVectorDispatch, storageLimit, WebGpuMemoryError } from "./gpu-dispatch.js";
+import { computeShader, storageLimit, WebGpuMemoryError } from "./gpu-dispatch.js";
 
 export const kvPageRows = 128;
 const pageBatchBytes = 16 * 1024 ** 2;
@@ -125,23 +124,26 @@ export function gemmaKvBytes(shape, tokens, batch, half = false) {
 }
 
 export async function createGemmaAttention(device, signal, profiler) {
-    const module = await gemmaShaders(device).module("attention");
+    const { lazyVector } = computeShader(device, "gemma4-attention");
     const formats = [];
     const begin = profiler ? (encoder) => profiler.begin(encoder, "attentionKv") : undefined;
     return async (queries, history, ranges) => {
         const half = Boolean(history.half);
-        const run = formats[+half] ??= pagedAttention(device, module, signal, half, begin);
+        const run = formats[+half] ??= pagedAttention(device, lazyVector, signal, half, begin);
         return run(queries, history, ranges);
     };
 }
 
-function pagedAttention(device, module, signal, half, begin) {
+function pagedAttention(device, lazyVector, signal, half, begin) {
     const constants = { kv_half: +half };
-    let dispatch;
     const bindingLimit = storageLimit(device.limits);
     const parallelPrefill = device.limits.maxComputeInvocationsPerWorkgroup >= 128 && device.limits.maxComputeWorkgroupSizeX >= 128;
     const pageRows = { ...constants, attention_page_rows: kvPageRows };
-    let dispatchPrefill, dispatchWindow, dispatchBatch, batchLimit = Math.min(8, device.limits.maxComputeWorkgroupsPerDimension);
+    const runSingle = lazyVector("gemma_attend", constants, begin);
+    const runPrefill = lazyVector("gemma_attend_prefill", pageRows, begin);
+    const runWindow = lazyVector("gemma_attend_prefill", { ...constants, attention_page_rows: 0 }, begin);
+    const runBatch = lazyVector("gemma_attend_batch", pageRows, begin);
+    let batchLimit = Math.min(8, device.limits.maxComputeWorkgroupsPerDimension);
     return async function attention(queries, history, ranges) {
         const { width, heads } = history, queryWidth = queries[0].length, qHeads = queryWidth / width;
         const stride = width + 2, slices = queries.length * qHeads;
@@ -157,7 +159,6 @@ function pagedAttention(device, module, signal, half, begin) {
         }
         const prefill = parallelPrefill && queries.length >= 8 && end - first >= kvPageRows;
         const wholeWindow = prefill && queries.length >= 16 && bindingLimit >= pageBatchBytes;
-        const runPrefill = () => dispatchPrefill ??= createVectorDispatch(device, module, "gemma_attend_prefill", pageRows, begin);
         const merged = new Float32Array(slices * stride);
         const pageBytes = kvPageRows * gemmaKvRowBytes(history);
         const batchSize = () => wholeWindow
@@ -192,9 +193,7 @@ function pagedAttention(device, module, signal, half, begin) {
                 }
                 let partials;
                 try {
-                    const run = await (wholeWindow
-                        ? dispatchWindow ??= createVectorDispatch(device, module, "gemma_attend_prefill", { ...constants, attention_page_rows: 0 }, begin)
-                        : prefill ? runPrefill() : dispatchBatch ??= createVectorDispatch(device, module, "gemma_attend_batch", pageRows, begin));
+                    const run = await (wholeWindow ? runWindow() : prefill ? runPrefill() : runBatch());
                     const start = pages[0][0];
                     signal?.throwIfAborted();
                     const summaries = wholeWindow ? 1 : pages.length;
@@ -213,7 +212,8 @@ function pagedAttention(device, module, signal, half, begin) {
             }
             for (const [start, kv] of pages) {
                 signal?.throwIfAborted();
-                const run = await (prefill ? runPrefill() : dispatch ??= createVectorDispatch(device, module, "gemma_attend", constants, begin));
+                const run = await (prefill ? runPrefill() : runSingle());
+                signal?.throwIfAborted();
                 merge(await run(kv, input, Uint32Array.of(width, qHeads, heads, start), [qHeads, queries.length], merged.length));
             }
         }

@@ -53,6 +53,14 @@ fn geglu(x: f32, up: f32) -> f32 {
     return (0.5 * x * (1.0 + tanh(clamp(z, -20.0, 20.0)))) * up;
 }
 
+// Tiled, subgroup and floating-point projections can require a separate activation.
+@compute @workgroup_size(128)
+fn gemma_geglu(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= arrayLength(&output)) { return; }
+    output[i] = geglu(output[i], bitcast<f32>(weights[i]));
+}
+
 // The up dispatch follows the gate dispatch. Each output element has a
 // single writer, so it can consume its own gate value in place.
 fn store_projection(index: u32, value: f32) {

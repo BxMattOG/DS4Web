@@ -1,33 +1,11 @@
-import { loadComputeShader, WebGpuMemoryError } from "./gpu-dispatch.js";
+import { computeShader, WebGpuMemoryError } from "./gpu-dispatch.js";
 
-// One GPUDevice has one fixed feature set. Share in-flight builds as well as
-// completed ones, but let a later turn retry a failed fetch or compilation.
-const devices = new WeakMap();
 export function gemmaShaders(device) {
-    if (devices.has(device)) return devices.get(device);
-    const builds = new Map();
-    function once(key, build) {
-        if (!builds.has(key)) {
-            const promise = build().catch((error) => {
-                builds.delete(key);
-                throw error;
-            });
-            builds.set(key, promise);
-        }
-        return builds.get(key);
-    }
-    const module = (name) => once(name, () =>
-        loadComputeShader(device, new URL(`./gemma4-${name}.wgsl`, import.meta.url)));
-    function pipeline(name, entryPoint, constants) {
-        const key = constants ? JSON.stringify([name, entryPoint, Object.entries(constants).sort()])
-            : `${name}:${entryPoint}`;
-        return once(key, async () => device.createComputePipelineAsync({
-            layout: "auto", compute: { module: await module(name), entryPoint, constants },
-        }));
-    }
-    const shaders = { module, pipeline };
-    devices.set(device, shaders);
-    return shaders;
+    const shader = (name) => computeShader(device, `gemma4-${name}`);
+    return {
+        module: (name) => shader(name).module(),
+        pipeline: (name, entryPoint, constants) => shader(name).pipeline(entryPoint, constants),
+    };
 }
 
 // Immutable buffers belong to the loaded kernels, never to a particular
