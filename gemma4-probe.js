@@ -50,7 +50,7 @@ async function checkPackedFfn(device, signal) {
         return { name, type, columns, rows, readRows: async (start, count) =>
             data.slice(start * stride, (start + count) * stride) };
     }
-    const inputs = Array.from({ length: 95 }, (_, r) => Float32Array.from({ length: 96 }, (_, i) => Math.cos(i * 0.3 + r)));
+    const inputs = Array.from({ length: 192 }, (_, r) => Float32Array.from({ length: 96 }, (_, i) => Math.cos(i * 0.3 + r)));
     let error = 0;
     // A BF16 up projection forces separate GeGLU even on portable adapters.
     for (const [gateType, upType] of [[Q4_0, Q4_0], [Q8_0, Q8_0], [Q4_0, Q8_0], [Q4_0, BF16]]) {
@@ -60,7 +60,7 @@ async function checkPackedFfn(device, signal) {
         const expected = await gemmaScalarProjection(down, g.map((row, i) => row.map((x, j) => gelu(x, true) * u[i][j])));
         gpu.beginGemmaProjections();
         try {
-            for (const batch of [1, 8, 9, 16, 33, 36, 37, 95]) {
+            for (const batch of [1, 8, 9, 16, 33, 36, 37, 95, 128, 156, 192]) {
                 const actual = await gpu.gemmaFfn(gate, up, down, inputs.slice(0, batch));
                 error = Math.max(error, maxError(actual, expected.slice(0, batch)));
             }
@@ -73,7 +73,7 @@ async function checkPackedFfn(device, signal) {
     }
     const { streamBytes, ramHits } = cache.stats();
     if (!(error < 1e-6) || !streamBytes || !ramHits) throw new Error(`Gemma packed FFN failed streaming or scalar comparison: ${error}.`);
-    return `Streamed Q4_0, Q8_0 and mixed BF16 FFNs matched scalar results for aligned and uneven batches from 1 to 95 rows (max error ${error.toExponential(2)}).`;
+    return `Streamed Q4_0, Q8_0 and mixed BF16 FFNs matched scalar results for aligned and uneven batches from 1 to 192 rows (max error ${error.toExponential(2)}).`;
 }
 
 export async function runGemmaProbe(device, signal) {

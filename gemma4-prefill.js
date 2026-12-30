@@ -3,6 +3,7 @@ import { kvPageRows } from "./gemma4-attention.js";
 import { storageLimit } from "./gpu-dispatch.js";
 
 export const gemmaGpuKvBudget = 1024 ** 3;
+export const gemmaTextBatch = 96;
 export const gemmaMinFusedRows = 8;
 export const gemmaGlobalPageRows = 512;
 export const gemmaPrefillSlabLimit = 32 * 1024 ** 2;

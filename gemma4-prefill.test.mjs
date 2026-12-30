@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadModel } from "./flash-weights.js";
-import { createGemmaHistory } from "./gemma4-attention.js";
-import { gemmaBatchEnd, generateGemma } from "./gemma4-engine.js";
+import { createGemmaHistory, gemmaKvBytes } from "./gemma4-attention.js";
+import { gemmaBatchEnd, gemmaWideBatch, generateGemma } from "./gemma4-engine.js";
 import { makeGemmaFixture } from "./gemma4-fixture.js";
 import { gemmaResidentKvPlan } from "./gemma4-resident.js";
+import { createGemmaTokenizer } from "./gemma4-tokenizer.js";
 import { gemmaShape } from "./gemma4-weights.js";
 import { bindGemmaPrefillKv, createGemmaPrefillKv } from "./gemma4-prefill.js";
 import { WebGpuMemoryError } from "./gpu-dispatch.js";
@@ -170,19 +171,19 @@ test("global KV is released as soon as the next batch would exceed the binding l
 
 test("wide text chunks minimize passes and leave at least eight rows for fusion", () => {
     const text = new Map();
-    for (const start of [0, 133]) {
+    for (const start of [0, 133]) for (const cap of [96, 128, 160, 192]) {
         for (let rows = 1; rows <= 4096; rows++) {
             const total = start + rows;
             let position = start, count = 0;
             while (position < total) {
-                const end = gemmaBatchEnd(position, total, text, 96);
-                assert.ok(end > position && end <= total && end - position <= 96);
+                const end = gemmaBatchEnd(position, total, text, cap);
+                assert.ok(end > position && end <= total && end - position <= cap);
                 if (rows >= 8) assert.ok(end - position >= 8);
                 if (end < total) assert.equal((end - position) % 8, 0);
                 count++;
                 position = end;
             }
-            assert.equal(count, Math.ceil(rows / 96));
+            assert.equal(count, Math.ceil(rows / cap));
         }
     }
     assert.equal(gemmaBatchEnd(0, 97, text, 96), 88);
@@ -190,6 +191,102 @@ test("wide text chunks minimize passes and leave at least eight rows for fusion"
     const media = new Map([[94, 99]]);
     assert.equal(gemmaBatchEnd(0, 100, media, 96), 94);
     assert.equal(gemmaBatchEnd(94, 100, media, 96), 99);
+});
+
+test("adaptive caps minimize scans and preserve host KV capacity in both precisions", () => {
+    for (const half of [false, true]) {
+        const budget = (rows) => gemmaKvBytes(gemmaShape, 4096, rows, half);
+        const plan = (n, limit = budget(192), choices = [128, 160, 192]) =>
+            gemmaWideBatch(gemmaShape, n, 4096, half, limit, choices);
+        for (const [fresh, cap] of [[0, 96], [76, 96], [96, 96], [97, 128], [156, 160], [191, 192],
+            [193, 128], [257, 160], [615, 160], [4096, 192]]) assert.equal(plan(fresh), cap);
+        assert.equal(budget(128), budget(96));
+        assert.equal(budget(192) - budget(96), (half ? 40 : 80) * 1024 ** 2);
+        assert.equal(plan(156, budget(96)), 96);
+        assert.equal(plan(4096, budget(96)), 128);
+        assert.equal(plan(4096, budget(192), [128, 160]), 160);
+        assert.equal(plan(4096, budget(192), []), 96);
+    }
+});
+
+async function wideFixture() {
+    const { file, shape } = makeGemmaFixture(), model = await loadModel(file, shape);
+    const kernels = {
+        gemmaPrefillRows: 96, gemmaWideRows: () => [128, 160, 192], gemmaWeightLimit: () => 6144,
+        gemmaMatvec: (tensor, inputs) => inputs.map(() => new Float32Array(tensor.rows)),
+        gemmaAttention: (queries) => queries,
+        gemmaFfn: (gate, up, down, inputs) => inputs.map(() => new Float32Array(down.rows)),
+    };
+    async function run(ids, options = {}, promptCache = {}) {
+        const batches = [], notes = [];
+        promptCache.tokenizer = { ...createGemmaTokenizer(model),
+            chat: () => ({ ids, embeddings: new Map(), visionEnds: new Map(), replyStart: 72 }) };
+        const result = await generateGemma(kernels, model, {
+            promptCache, maxTokens: 1, gemmaWidePrefill: true, ...options,
+            onOptimization: (message) => notes.push(message),
+            onProgress({ stage, layer, current, first }) {
+                if (stage === "prefill" && !layer) batches.push(current - first + 1);
+            },
+        });
+        return { result, batches, notes, promptCache };
+    }
+    return { kernels, model, run };
+}
+
+test("wide text is opt-in and selects the cap after memory or disk prefix reuse", async () => {
+    const { kernels, model, run } = await wideFixture();
+    const ids = Array(228).fill(2);
+    const { promptCache } = await run([...ids.slice(0, 72), 3, 3, 3, 3], { gemmaWidePrefill: false });
+    const ffn = kernels.gemmaFfn, widths = [];
+    kernels.gemmaFfn = (...args) => { widths.push(args[3].length); return ffn(...args); };
+    const next = await run(ids, {}, promptCache);
+    assert.deepEqual(next.batches, [156]);
+    assert.deepEqual(widths, [156, 156]);
+    assert.equal(next.result.reusedPromptTokens, 72);
+    assert.match(next.notes[0], /160 rows/);
+    const checkpoint = {
+        read(model, tokens, decoder) {
+            for (const h of decoder.histories) {
+                const start = h.window ? 72 - h.window : 0;
+                h.restore(start, new Float32Array((72 - start) * h.stride), 72);
+            }
+            return { position: 72 };
+        },
+        write() {},
+    };
+    assert.deepEqual((await run(ids, { checkpoint })).batches, [156]);
+    assert.deepEqual((await run(ids, { gemmaWidePrefill: false })).batches, [96, 96, 36]);
+    assert.deepEqual((await run(ids, { assistant: model })).batches, [96, 96, 36]);
+    assert.deepEqual((await run(ids, { gemmaMedia: [{}] })).batches, [...Array(7).fill(32), 4]);
+    // The full layer set fits, even though the tied output head does not.
+    kernels.gemmaWeightLimit = () => 16384;
+    assert.deepEqual((await run(ids)).batches, [96, 96, 36]);
+    kernels.gemmaWeightLimit = () => 0;
+    assert.deepEqual((await run(ids)).batches, [96, 96, 36]);
+});
+
+test("adaptive batches leave the default rewind reservation intact", async () => {
+    const { model, run } = await wideFixture();
+    const ids = Array(300).fill(2);
+    const page = 128 * model.shape.widths[1] * model.shape.kvHeads[1] * 8;
+    const kvLimit = gemmaKvBytes(model.shape, ids.length + 1, 96) + 2 * page;
+    const { batches, promptCache } = await run(ids, { kvLimit });
+    assert.deepEqual(batches, [96, 96, 96, 12]);
+    assert.equal((await run([...ids.slice(0, 72), 3], {}, promptCache)).result.reusedPromptTokens, 72);
+    assert.deepEqual((await run(ids)).batches, [160, 140]);
+});
+
+test("wide allocation retries preserve committed KV through the 96 and 32 row fallbacks", async () => {
+    const { kernels, run } = await wideFixture();
+    kernels.gemmaAttention = (queries, history) => {
+        if (!history.window && history.end > 192 && queries.length > 32) throw new WebGpuMemoryError("allocation");
+        return queries;
+    };
+    const { batches, promptCache, notes } = await run(Array(352).fill(2));
+    assert.deepEqual(batches, [192, 160, 96, 32, 32, 32, 32, 32]);
+    assert.deepEqual(promptCache.prefix.decoder.histories.map((h) => h.end), [352, 352]);
+    assert.match(notes[1], /96-row/);
+    assert.match(notes[2], /32-row/);
 });
 
 test("discarding wide prefill writes keeps protected sliding pages available for prompt rewind", () => {

@@ -6,16 +6,53 @@ import {
 } from "./gemma4-benchmark-report.js";
 
 test("the sweep changes one option at a time and skips unsupported comparisons", () => {
-    const { variants, skipped } = benchmarkVariants("all", 96, true);
+    const { variants, skipped } = benchmarkVariants("all", 96, true, [128, 160, 192]);
     assert.deepEqual(skipped, []);
     assert.deepEqual(variants.map((v) => v.id), ["default", "stream-0", "stream-4", "stream-8", "batch-32",
-        "batch-48", "batch-64", "partial-off", "fusion-on", "packed-4", "packed-8", "kv-off", "intel-off"]);
+        "batch-48", "batch-64", "wide-auto", "batch-128", "batch-160", "batch-192",
+        "partial-off", "fusion-on", "packed-4", "packed-8", "kv-off", "intel-off"]);
     for (const variant of variants.slice(1)) assert.equal(Object.keys(variant).length, 3);
     const limited = benchmarkVariants("all", 32, false);
-    assert.equal(limited.skipped.length, 4);
+    assert.equal(limited.skipped.length, 5);
     assert.ok(limited.variants.every((v) => !v.rows && v.intelFfn === undefined));
     assert.throws(() => benchmarkVariants("intel", 96, false), /Xe-LPG/);
     assert.throws(() => benchmarkVariants("batch", 32, false), /device limit/);
+});
+
+test("wide sweep includes only supported caps and identifies unchanged batches", () => {
+    assert.throws(() => benchmarkVariants("wide", 96, false, []), /device limit/);
+    const { variants } = benchmarkVariants("wide", 96, false, [128]);
+    assert.deepEqual(variants.map((v) => v.id), ["default", "wide-auto", "batch-128"]);
+    const trials = variants.map(({ id }) => ({
+        variant: id, turn: "opening", stage: "measured", rates: { prefillTps: 5 },
+        comparison: { idsMatch: true, maxAbsLogitDiff: 0, maxAbsHiddenDiff: 0 },
+        batches: [76], fresh: 76, cache: {}, optimizations: [], result: {},
+        phases: { prefill: { peakBufferBytes: 512 } },
+    }));
+    const rows = benchmarkSummary({ variants, turns: [{ turn: "opening" }], trials });
+    for (const row of rows.slice(1)) {
+        assert.deepEqual(row.notes, ["Same batches"]);
+        assert.equal(row.metrics.peakBufferBytes.median, 512);
+    }
+});
+
+test("wide benchmark tracks live buffer peaks across phases including warm allocations", () => {
+    globalThis.GPUBufferUsage ??= { MAP_READ: 1 };
+    const device = { queue: { submit() {}, writeBuffer() {} }, createBuffer: ({ size }) => ({ size, destroy() {} }) };
+    const counters = benchmarkCounters(device, { stats: () => ({}) }, false, null, true);
+    const phases = {};
+    const persistent = device.createBuffer({ size: 128 });
+    counters.phase(phases, "prefill");
+    const scratch = device.createBuffer({ size: 64 });
+    scratch.destroy();
+    scratch.destroy();
+    device.createBuffer({ size: 32 });
+    counters.phase(phases, "head");
+    persistent.destroy();
+    device.createBuffer({ size: 1 });
+    counters.phase(phases);
+    assert.equal(phases.prefill.peakBufferBytes, 192);
+    assert.equal(phases.head.peakBufferBytes, 160);
 });
 
 test("cold and warm-up passes precede counterbalanced measurement rounds", () => {

@@ -21,11 +21,20 @@ Start with a single comparison. With three repetitions and two turns, the stream
 | Does the resident prefix help at the same budget? | **Partial GPU decode** disables the resident prefix. Fully resident decode stays enabled. | Check resident layers, readbacks per decode step, second-token gap and steady throughput. |
 | Does removing a readback per paged layer help? | **Paged layer fusion** compares the default with [experimental GPU normalization and residuals](PERFORMANCE.md#experimental-paged-layer-fusion). Use synthetic partial or a GGUF with a limited GPU cache. | Compare prefill and decode readbacks, throughput, greedy IDs and logit differences. A fully resident warm turn may have no eligible layers. |
 | Why does prefill slow down on a fully cached integrated GPU? | **Prefill batch size** compares 32, 48, 64 and 96 rows within device limits. Try at least 96 fresh tokens and a longer prompt. | Check actual batches, prefill uploads, submissions and throughput. Short suffixes can produce identical batches. |
+| Can larger batches cut weight uploads? | **Wide prefill** compares the default, [adaptive batching](PERFORMANCE.md#experimental-wide-prefill) and supported fixed caps of 128, 160 and 192. Try 156 fresh tokens with a partial GPU cache. | Check prefill time, peak live buffer sizes, streamed bytes, readbacks and output agreement. **Same batches** means the setting did not change the split. |
 | Which projection path wins? | **Packed projections** compares the automatic path with portable four- and eight-row kernels. | Check prefill projection counts. Both portable variants bypass subgroup tiling. Batches below eight rows keep the short kernel and single-token decode stays unchanged. |
 | Does GPU KV reuse help? | **GPU KV reuse** disables retained prefill KV and its handoff to decode together. | Check KV reuse and upload bytes, prefill time and the second-token gap. In-memory prompt prefix reuse remains enabled. |
 | Does the combined FFN projection help Intel Xe-LPG? | **Intel Xe-LPG FFN** disables the combined gate and up kernel on eligible devices. | Look for `intelGateUp` in the default prefill counters. Only eligible Q4_0 layers use this kernel. |
 
-**Default only** measures the automatic path. **All experiments** shares one default across comparisons and lists unsupported settings. The default supplies the 16 MiB stream and the maximum supported row count. A change to a limit can leave actual work unchanged. Inspect fallback warnings and effective counters before attributing a speedup.
+**Default only** measures the automatic path. **All experiments** shares one default across comparisons and lists unsupported settings. The default uses the 16 MiB stream and up to 96 rows on eligible devices. A change to a limit can leave actual work unchanged. Inspect fallback warnings and effective counters before attributing a speedup.
+
+### Testing wide prefill
+
+Start with the same FP32 prompts, GPU preference and RAM budget as your baseline. Choose **Wide prefill** with a 2 GiB GPU cache and an 8 GiB RAM cache if the machine can accommodate both. Repeat with the whole model cached. Benchmark settings are independent of chat. The adaptive option targets partial GPU caching. Fixed caps also run with zero or full caching, subject to device and host KV limits.
+
+For an opening of 76 tokens and a 228-token follow-up with 72 reused tokens, expect one opening batch for every setting. On the follow-up, expect 96 + 60 by default, 128 + 28 at 128 and a single 156-row pass at either larger cap. Adaptive should pick 160 with enough memory and a partial cache. Try a longer prompt as well. Watch for **Batch retry**, **Memory fallback**, **File reads** and **Different prefix reuse** before comparing timings.
+
+The dedicated **Wide prefill** comparison reports the median of each trial's peak live GPU buffer size during prefill. The JSON includes `phases.prefill.peakBufferBytes` and supported `wideRows`. This counts buffers created in the worker and still awaiting explicit destruction, including resident weights, KV and pooled scratch. Actual VRAM use can differ due to queued operations, browser allocations and driver behavior. Other comparisons skip this instrumentation.
 
 ## Full-size projection tests
 
@@ -79,7 +88,7 @@ Each trial records `fresh`, `reused`, attempted `batches`, token arrival times i
 
 ## Reproducing the synthetic check
 
-On Chromium 156 with SwiftShader, the **Synthetic · partial** fixture ran **All experiments** with FP32 KV, four output tokens and three measured repetitions. For exact replay, generate the two JSON arrays in a JavaScript console and paste each result into its own field.
+On Chromium 156 with SwiftShader, the **Synthetic · partial** fixture ran the original **All experiments** sweep before paged fusion and wide prefill were added with FP32 KV, four output tokens and three measured repetitions. For exact replay, generate the two JSON arrays in a JavaScript console and paste each result into its own field.
 
 ```js
 JSON.stringify([2, ...Array(71).fill(75), 76])
