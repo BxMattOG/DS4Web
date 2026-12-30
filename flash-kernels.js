@@ -1,6 +1,7 @@
 import { gemmaKvRowBytes, gemmaKvView } from "./gemma4-kv-format.js";
 import { createGemmaRotationBuffers } from "./gemma4-rope.js";
 import { createGemmaParameters, gemmaShaders } from "./gemma4-setup.js";
+import { createGemmaProjectionCache } from "./gemma4-projection-cache.js";
 import { createGemmaWeightStream } from "./gemma4-stream.js";
 import { bindGemmaPrefillKv, createGemmaPrefillKv, gemmaMinFusedRows, gemmaPrefillSlabLimit } from "./gemma4-prefill.js";
 import { computeShader, createGpuScratchPool, storageLimit, WebGpuMemoryError, withGpuErrors, withStorageInputs } from "./gpu-dispatch.js";
@@ -294,6 +295,13 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
     return {
         matvecBatch,
         gemmaSetupStats: parameters.stats,
+        beginGemmaProjections() {
+            if (weightCache) gemmaPipelines.projectionCache ??= createGemmaProjectionCache(device);
+        },
+        endGemmaProjections() {
+            gemmaPipelines.projectionCache?.close();
+            gemmaPipelines.projectionCache = null;
+        },
         beginGemmaPrefill(promptRows, batchRows, options = {}) {
             const { budget, decodeTotal } = typeof options === "number" ? { budget: options } : options;
             releaseGemmaHandoff();
@@ -411,16 +419,20 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
     };
 }
 
-function encodeGemmaProjection(device, pass, plan, from, to, params, offsets, batch, align, first, last, weightAt, grid) {
+function encodeGemmaProjection(device, pass, plan, from, to, params, offsets, batch, align, first, last, weightAt, grid, scratch) {
     const { rows, packed, tiled, tile, layout, pipeline } = plan;
     plan.benchmark?.projection(tiled ? "tiled" : !packed ? "plain" : batch === 1 ? "single" :
         plan.tokens === 8 ? "packed8" : "packed4", last - first);
     pass.setPipeline(pipeline);
     for (let i = first; i < last; i++) {
-        const entries = [weightAt(i), from, to, params, ...(!packed ? [grid] : [])]
-            .map((resource, binding) => ({ binding, resource: resource.buffer ? resource : { buffer: resource } }));
-        entries.push({ binding: entries.length, resource: { buffer: offsets, offset: i * align, size: 16 } });
-        pass.setBindGroup(0, device.createBindGroup({ layout, entries }));
+        const weight = weightAt(i);
+        const create = () => {
+            const entries = [weight, from, to, params, ...(!packed ? [grid] : [])]
+                .map((resource, binding) => ({ binding, resource: resource.buffer ? resource : { buffer: resource } }));
+            entries.push({ binding: entries.length, resource: { buffer: offsets, offset: i * align, size: 16 } });
+            return device.createBindGroup({ layout, entries });
+        };
+        pass.setBindGroup(0, scratch ? scratch.bind(pipeline, offsets, i, weight, create) : create());
         const count = Math.min(tile, rows - i * tile);
         if (tiled) pass.dispatchWorkgroups(Math.ceil(count / 16), Math.ceil(batch / 16));
         else pass.dispatchWorkgroups(count, packed ? Math.ceil(batch / plan.tokens) : batch);
@@ -756,24 +768,26 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
             }
         }
 
-        let stream;
+        const pool = gemmaPipelines.projectionCache;
+        let stream, usedScratch;
         async function forward() {
+            stream = null;
             const buffers = [];
+            if (pool && cache?.stream?.windowBytes === 0) pool.close();
+            const scratch = pool?.take(plans, batch, mode);
+            usedScratch = Boolean(scratch);
+            let success = false;
             try {
-                const make = (size, usage) => {
+                const make = scratch?.make ?? ((size, usage, data) => {
                     const buffer = device.createBuffer({ size, usage });
                     buffers.push(buffer);
+                    if (data) device.queue.writeBuffer(buffer, 0, typeof data === "function" ? data() : data);
                     return buffer;
-                };
-                return await withGpuErrors(device, "Gemma projection", () => withStorageInputs(
-                    device, plans.every(({ packed }) => packed) ? [a] : [a, iq2Grid], async (input, grid) => {
+                });
+                const run = async (input, grid) => {
                     const readback = make(bytes, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
-                    const uploadUniform = (data) => {
-                        const buffer = make(data.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-                        device.queue.writeBuffer(buffer, 0, data);
-                        return buffer;
-                    };
-                    stream = createGemmaWeightStream(device, cache, plans, signal, make, benchmark?.variant.streamWindowBytes);
+                    const uniform = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
+                    stream = createGemmaWeightStream(device, cache, plans, signal, scratch?.stage ?? make, benchmark?.variant.streamWindowBytes);
                     let queued = 0;
                     let nextRead, allowReadAhead = true;
                     const windowEnd = ({ tile, stride, tiles }, first, pendingBytes) =>
@@ -781,12 +795,13 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
                     async function project(plan, from, to, copyOffset) {
                         const { tensor, rows, stride, tile, tiles, spans, shape } = plan;
                         const copyResult = copyOffset !== undefined, resultBytes = batch * rows * 4;
-                        const params = uploadUniform(shape), offsets = uploadUniform(spans());
+                        const params = make(shape.byteLength, uniform, shape);
+                        const offsets = make(tiles * offsetStride, uniform, spans);
                         const command = (first, last, weightAt) => {
                             const encoder = device.createCommandEncoder();
                             const pass = benchmark?.profiler?.begin(encoder, tensor) ?? encoder.beginComputePass();
                             encodeGemmaProjection(device, pass, plan, from, to, params, offsets, batch,
-                                offsetStride, first, last, weightAt, grid);
+                                offsetStride, first, last, weightAt, grid, scratch);
                             pass.end();
                             if (copyResult && last === tiles) encoder.copyBufferToBuffer(to, 0, readback, copyOffset, resultBytes);
                             device.queue.submit([encoder.finish()]);
@@ -887,8 +902,17 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
                         return rows;
                     });
                     return parallel ? vectors : vectors[0];
-                }));
+                };
+                const result = await withGpuErrors(device, "Gemma projection", () => {
+                    if (!scratch) return withStorageInputs(device, plans.every(({ packed }) => packed) ? [a] : [a, iq2Grid], run);
+                    const input = make(a.byteLength, storage | GPUBufferUsage.COPY_DST);
+                    device.queue.writeBuffer(input, 0, a);
+                    return run(input);
+                });
+                success = true;
+                return result;
             } finally {
+                scratch?.release(success);
                 buffers.forEach((buffer) => buffer.destroy());
             }
         }
@@ -896,6 +920,13 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
             return await forward();
         } catch (error) {
             if (!(error instanceof WebGpuMemoryError)) throw error;
+            if (usedScratch || pool?.idle) {
+                // An unpacked head can also need space held by earlier packed layers.
+                pool.close();
+                signal?.throwIfAborted();
+                try { return await forward(); }
+                catch (retry) { if (!(retry instanceof WebGpuMemoryError)) throw retry; }
+            }
             if (stream?.used) {
                 // Release staging before sacrificing persistent KV or cached weights.
                 cache.stream.disable();
