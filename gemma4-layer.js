@@ -85,7 +85,8 @@ export function gemmaLayerTensors(layer, local) {
         "ffn_gate", "ffn_up", "ffn_down"].map((name) => layer.tensor(name));
 }
 
-export function createGemmaDecoder(kernels, model, targetHistory, half = false) {
+export function createGemmaDecoder(kernels, model, targetHistory, half = false, fusePaged = false) {
+    let pagedFusions = 0;
     const { shape, head } = model, { embedding, epsilon, widths, sliding } = shape;
     const histories = sliding.map((local) => targetHistory
         ? targetHistory[+local]
@@ -163,7 +164,7 @@ export function createGemmaDecoder(kernels, model, targetHistory, half = false) 
             };
             [projected] = await Promise.all([residentPrefill(), parameters]);
         }
-        let attentionOutput;
+        let attentionOutput, mixed;
         if (projected) {
             appendKv(history, positions, projected.kv);
             if (fullLayer) return projected.output;
@@ -181,9 +182,19 @@ export function createGemmaDecoder(kernels, model, targetHistory, half = false) 
             const ranges = positions.map((pos) => targetHistory
                 ? [Math.max(0, local ? history.end - shape.window : 0), history.end]
                 : gemmaAttentionBounds(pos, history.window, visionEnds?.get(pos) ?? pos + 1));
-            attentionOutput = await project("attn_output", await kernels.gemmaAttention(queries, history, ranges));
+            mixed = await kernels.gemmaAttention(queries, history, ranges);
         }
         const [, , , postAttn, ffnScale, postFfn, [factor]] = await parameters;
+        if (mixed && fusePaged && kernels.gemmaPagedFfn) {
+            const tensors = ["attn_output", "ffn_gate", "ffn_up", "ffn_down"].map((name) => layer.tensor(name));
+            const result = await kernels.gemmaPagedFfn(tensors, mixed, { rows, postAttn, ffnScale, postFfn, factor, epsilon });
+            if (result) {
+                pagedFusions++;
+                return result;
+            }
+            // KV is already appended. Only replay the output projection and FFN.
+        }
+        attentionOutput ??= await project("attn_output", mixed);
         const residuals = attentionOutput.map((x, i) => add(rows[i], rms(x, postAttn, epsilon)));
         const ffn = residuals.map((x) => rms(x, ffnScale, epsilon));
         let down;
@@ -199,6 +210,7 @@ export function createGemmaDecoder(kernels, model, targetHistory, half = false) 
         return down.map((x, i) => add(residuals[i], rms(x, postFfn, epsilon)).map((value) => value * factor));
     }
     return {
+        fusePaged, get pagedFusions() { return pagedFusions; },
         histories, block, prefillGroup: !targetHistory && kernels.gemmaPrefillLayers ? prefillGroup : null,
         async begin(id, media) {
             if (media) {

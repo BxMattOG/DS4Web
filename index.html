@@ -203,6 +203,8 @@
               </select>
             </label>
             <p id="gemma-reply-hint">Text chat without an MTP assistant. Keeping empty thought markers changes the prompt and can change answers. It applies only with Thinking mode off. Check Diagnostics for reused reply tokens.</p>
+            <label class="inline"><input id="gemma-paged-fusion" type="checkbox"> Fuse paged Gemma layers (experimental)</label>
+            <p>Text chat without an MTP assistant. Can reduce GPU readbacks when weights exceed the GPU cache. Rounding can change replies. Changing this setting prevents reuse of earlier KV checkpoints.</p>
             <label class="inline"><input id="gemma-half-kv" type="checkbox"> Use FP16 for Gemma KV memory and checkpoints</label>
             <p>Halves KV storage. Rounding can change generated text. Leave off for full precision.</p>
             <label class="inline"><input id="gemma-kv" type="checkbox"> Save and reuse a text prompt KV checkpoint on this device</label>
@@ -310,6 +312,7 @@
                   <option value="stream">Weight streaming</option>
                   <option value="batch">Prefill batch size</option>
                   <option value="partial">Partial GPU decode</option>
+                  <option value="fusion">Paged layer fusion</option>
                   <option value="packed">Packed projections</option>
                   <option value="kv">GPU KV reuse</option>
                   <option value="intel">Intel Xe-LPG FFN</option>
@@ -320,6 +323,7 @@
               <label id="benchmark-micro-sweep" hidden>Compare with default
                 <select id="benchmark-sweep">
                   <option value="stream">Weight streaming</option>
+                  <option value="fusion" disabled>Paged layer fusion</option>
                   <option value="packed">Packed projections</option>
                   <option value="default">Default only</option>
                 </select>
@@ -332,6 +336,7 @@
                     <option value="gate">FFN gate</option>
                     <option value="down">FFN down</option>
                     <option value="ffn">Full FFN block</option>
+                    <option value="pagedFfn">Sliding output + FFN</option>
                     <option value="slidingQkv">Sliding QKV</option>
                     <option value="globalQkv">Global QK</option>
                     <option value="slidingOutput">Sliding attention output</option>

@@ -4,6 +4,7 @@ const hints = {
     stream: "Compare the default 16 MiB stream window with 4 MiB, 8 MiB and streaming off. Use a GPU cache smaller than the model.",
     batch: "Compare 32, 48, 64 and 96 rows where supported. Use at least 96 new tokens to exercise all sizes.",
     partial: "Disable partial GPU decode while keeping the weight cache. Full GPU decode stays enabled.",
+    fusion: "Keep the attention output and feed-forward block on the GPU for paged layers. Compare prefill and decode readbacks with a partial or zero GPU weight cache.",
     packed: "Compare the automatic path with the portable four- and eight-row projection kernels.",
     kv: "Disable GPU KV retention across prefill batches and the handoff to decode. Prompt prefix reuse stays enabled.",
     intel: "Disable the combined gate and up projection on the Intel Xe-LPG portable path.",
@@ -155,6 +156,7 @@ export function setupGemmaBenchmark(run, fileInput) {
             field("batch").disabled = value("operation") === "vocabulary";
             if (field("batch").disabled) field("batch").value = "1";
             const sweep = field("sweep");
+            sweep.querySelector('[value="fusion"]').disabled = value("operation") !== "pagedFfn";
             sweep.querySelector('[value="stream"]').disabled = value("location") === "gpu";
             sweep.querySelector('[value="packed"]').disabled = Number(value("batch")) < 8;
             if (sweep.selectedOptions[0]?.disabled) sweep.value = "default";
@@ -186,6 +188,9 @@ export function setupGemmaBenchmark(run, fileInput) {
     for (const button of document.querySelectorAll("[data-benchmark]")) button.addEventListener("click", openBenchmark);
     fileInput.addEventListener("change", () => {
         field("source").value = fileInput.files.length ? "model" : "partial";
+    });
+    field("operation").addEventListener("change", () => {
+        if (value("operation") === "pagedFfn") field("sweep").value = "fusion";
     });
     field("form").addEventListener("change", refresh);
     stop.addEventListener("click", () => {

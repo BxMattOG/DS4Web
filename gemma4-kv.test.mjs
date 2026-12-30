@@ -186,3 +186,65 @@ test("nonfinite FP16 checkpoint data is discarded and the prompt is recomputed",
     assert.equal(store.writes, 2);
     assert.deepEqual(next.prefix.hidden, first.prefix.hidden);
 });
+
+test("paged fusion fallback after attention preserves KV and mode changes invalidate prompt reuse", async () => {
+    const model = await fixture(), promptCache = {};
+    let attempts = 0, attentions = 0;
+    const runtime = {
+        ...kernels,
+        gemmaAttention(queries) { attentions++; return queries; },
+        gemmaPagedFfn(tensors, mixed, { rows }) {
+            attempts++;
+            assert.equal(tensors.length, 4);
+            assert.equal(mixed.length, rows.length);
+            return null;
+        },
+    };
+    const options = { messages: [{ role: "user", content: "hello" }], maxTokens: 3 };
+    const run = async (gemmaPagedFusion) => {
+        const ids = [], cache = {};
+        const result = await generateGemma(runtime, model, { ...options, gemmaPagedFusion, promptCache: cache,
+            onToken({ id }) { if (id !== undefined) ids.push(id); } });
+        return { result, ids, hidden: cache.prefix.hidden, ends: cache.prefix.decoder.histories.map((h) => h.end) };
+    };
+    const baseline = await run(false);
+    assert.equal(attempts, 0);
+    const count = attentions;
+    const fallback = await run(true);
+    assert.equal(attempts, count);
+    assert.equal(attentions, 2 * count);
+    assert.equal(fallback.result.pagedFusions, 0);
+    assert.deepEqual(fallback.ids, baseline.ids);
+    assert.deepEqual(fallback.hidden, baseline.hidden);
+    assert.deepEqual(fallback.ends, baseline.ends);
+
+    runtime.gemmaPagedFfn = (_, mixed, { rows }) => rows;
+    const request = { ...options, maxTokens: 1, promptCache, gemmaPagedFusion: true };
+    const fused = await generateGemma(runtime, model, request);
+    assert.equal(fused.pagedFusions, model.layers.length);
+    const repeated = await generateGemma(runtime, model, request);
+    assert.equal(repeated.reusedPromptTokens, fused.promptTokens);
+    assert.equal(repeated.pagedFusions, 0);
+    const changed = await generateGemma(runtime, model, { ...request, gemmaPagedFusion: false });
+    assert.equal(changed.reusedPromptTokens, undefined);
+    assert.equal(changed.pagedFusions, undefined);
+});
+
+test("disk checkpoints distinguish fusion mode for both KV precisions", async () => {
+    const model = await fixture(), messages = [{ role: "user", content: "hello" }];
+    for (const half of [false, true]) {
+        for (const fusion of [false, true]) {
+            const checkpoint = bindGemmaCheckpoint(directory(), key);
+            const promptCache = {};
+            const result = await generateGemma(kernels, model, {
+                messages, promptCache, maxTokens: 1, checkpoint, gemmaHalfKv: half, gemmaPagedFusion: fusion,
+            });
+            for (const variant of [false, true]) {
+                const decoder = createGemmaDecoder(kernels, model, undefined, half, variant);
+                const restored = await checkpoint.read(model, promptCache.prefix.ids, decoder);
+                if (variant === fusion) assert.equal(restored.position, result.promptTokens);
+                else assert.equal(restored, null);
+            }
+        }
+    }
+});

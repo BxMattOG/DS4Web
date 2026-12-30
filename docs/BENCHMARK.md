@@ -19,6 +19,7 @@ Start with a single comparison. With three repetitions and two turns, the stream
 | --- | --- | --- |
 | Why does a discrete GPU slow down at 2 GiB with 8 GiB of RAM cache? | **Weight streaming** compares two staging buffers of up to 16 MiB each by default with 8 MiB, 4 MiB and streaming off. | Compare queue submissions, streamed bytes, window counts and slot waits. Verify that measured weight-cache file reads are zero. |
 | Does the resident prefix help at the same budget? | **Partial GPU decode** disables the resident prefix. Fully resident decode stays enabled. | Check resident layers, readbacks per decode step, second-token gap and steady throughput. |
+| Does removing a readback per paged layer help? | **Paged layer fusion** compares the default with [experimental GPU normalization and residuals](PERFORMANCE.md#experimental-paged-layer-fusion). Use synthetic partial or a GGUF with a limited GPU cache. | Compare prefill and decode readbacks, throughput, greedy IDs and logit differences. A fully resident warm turn may have no eligible layers. |
 | Why does prefill slow down on a fully cached integrated GPU? | **Prefill batch size** compares 32, 48, 64 and 96 rows within device limits. Try at least 96 fresh tokens and a longer prompt. | Check actual batches, prefill uploads, submissions and throughput. Short suffixes can produce identical batches. |
 | Which projection path wins? | **Packed projections** compares the automatic path with portable four- and eight-row kernels. | Check prefill projection counts. Both portable variants bypass subgroup tiling. Batches below eight rows keep the short kernel and single-token decode stays unchanged. |
 | Does GPU KV reuse help? | **GPU KV reuse** disables retained prefill KV and its handoff to decode together. | Check KV reuse and upload bytes, prefill time and the second-token gap. In-memory prompt prefix reuse remains enabled. |
@@ -34,9 +35,12 @@ In **Benchmark**, set **Workload** to **12B projection test**. This mode generat
 | --- | --- | --- |
 | Test the upload path | FFN gate, Q4_0, RAM, 1 row, Weight streaming | A 3,840 × 15,360 matrix occupies 31.64 MiB. The 4, 8 and 16 MiB settings should produce distinct window counts. |
 | Measure gate, up, activation and down together | Full FFN block, Q4_0, RAM, 1 row | Compare wall time and slot waits with the gate alone. The three matrices use about 95 MiB. |
+| Test paged layer fusion | Sliding output + FFN, Q4_0, RAM, 1 or 8 rows, Paged layer fusion | The two paths apply the same four projections, normalization, residuals and output scale. Compare two maps against one and check Max Δ. The single-row test reuses decode buffers. |
 | Compare prefill kernels | Full FFN block, resident on GPU, 8 or more rows, Packed projections | Check for a duplicate of the default kernel. Try 32 or 96 rows on hardware that supports them. |
 | Isolate attention projections | Sliding QKV, global QK or either attention output | Global attention shares K and V. These tests cover the linear projections. Use a generation profile to include attention over KV history. |
 | Isolate the vocabulary matrix | Vocabulary scores, 1 row | The 262,144-row matrix needs 540 MiB at Q4_0 or 1,020 MiB at Q8_0 plus temporary space. |
+
+Selecting **Sliding output + FFN** selects **Paged layer fusion** automatically. This comparison starts from a generated attention result. It excludes QKV projections and attention over the history. The unfused timing includes host normalization. For generation, the benchmark always starts from the standard path regardless of the chat checkbox.
 
 The result is a single operation's wall time, including transfers and output mapping. **Rows/s** refers to input vectors, so it cannot be compared directly with end-to-end generation throughput. **Max Δ** compares every output element to the warmed automatic kernel. A difference of zero establishes agreement for these inputs only. The standalone FFN uses the projection path. Intel's combined resident-layer kernel requires a generation run.
 
@@ -71,7 +75,7 @@ Each trial records `fresh`, `reused`, attempted `batches`, token arrival times i
 
 - `submissions` counts queue submissions. `readbacks` counts read mappings. `uploadBytes` sums queue writes and the allocated size of buffers mapped at creation. These are API-level estimates of traffic. Use pass timestamps for GPU compute intervals. Measuring physical bus traffic requires a hardware profiler.
 - `gpuHits`, `ramHits` and `fileBytes` count bytes handled by the projection weight cache. Separate embedding reads and operating system file caching are outside these counters.
-- `streamBytes` is a subset of uploads. `streamWaitMs` measures wall time waiting to reuse a staging buffer. It can overlap other work. Projection counters count encoded tiles, including retries. Resident decode steps and KV transfers appear under `result`.
+- `streamBytes` is a subset of uploads. `streamWaitMs` measures wall time waiting to reuse a staging buffer. It can overlap other work. Projection counters count encoded tiles, including retries. The separate `projections.pagedFfn` entry counts completed fused layer calls per phase. Generation also reports the total as `result.pagedFusions` when requested. Resident decode steps and KV transfers appear under `result`.
 
 ## Reproducing the synthetic check
 

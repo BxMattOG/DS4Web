@@ -149,6 +149,7 @@ async function measureTurn(runtime, entry, promptCache, turn, progress) {
     const t0 = performance.now();
     const result = await generateGemma(active, model, {
         messages: [], signal, promptCache, kvLimit, maxTokens: options.maxTokens, gemmaHalfKv: options.half,
+        gemmaPagedFusion: variant.pagedFusion,
         onOptimization(note) { optimizations.push(note); },
         onPrefillStart(position) {
             reused = position;

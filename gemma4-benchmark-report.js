@@ -17,6 +17,7 @@ export function benchmarkVariants(experiment, rowLimit, intelFfn) {
         }
     }
     if (include("partial")) variants.push({ id: "partial-off", label: "Partial off", partial: false });
+    if (include("fusion")) variants.push({ id: "fusion-on", label: "Paged fusion", pagedFusion: true });
     if (include("packed")) {
         for (const packedRows of [4, 8]) variants.push({
             id: "packed-" + packedRows, label: "Portable ×" + packedRows, packedRows,
@@ -113,6 +114,9 @@ function caveats(variant, trials, baseline) {
     if (variant.partial === false && !baseline.some((t) => t.result.partialSteps)) notes.push("No partial decode");
     if (variant.retainKv === false && !baseline.some((t) => t.result.prefillKv?.reusedBytes || t.result.decodeKv?.reusedBytes)) {
         notes.push("No baseline KV reuse");
+    }
+    if (variant.pagedFusion && !trials.some((t) => t.phases.prefill.projections.pagedFfn || t.phases.decode?.projections?.pagedFfn)) {
+        notes.push("No paged layers fused");
     }
     if (variant.intelFfn === false && !baseline.some((t) => t.phases.prefill.projections.intelGateUp)) notes.push("Intel FFN inactive");
     if (variant.packedRows && !trials.some((t) => t.phases.prefill.projections["packed" + variant.packedRows])) {

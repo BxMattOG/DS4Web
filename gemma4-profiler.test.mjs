@@ -21,6 +21,10 @@ test("projection shapes, block quantization and cache budgets match Gemma 4 12B"
     assert.deepEqual(plan("slidingQkv").matrices.map((m) => m.rows), [4096, 2048, 2048]);
     assert.deepEqual(plan("globalQkv").matrices.map((m) => m.rows), [8192, 512]);
     assert.equal(plan("slidingOutput").matrices[0].columns, 4096);
+    const block = plan("pagedFfn", { experiment: "fusion" });
+    assert.equal(block.weightBytes, ffn.weightBytes + plan("slidingOutput").weightBytes);
+    assert.deepEqual(block.matrices.map(projectionGroup), ["attentionOutput", "ffnGate", "ffnUp", "ffnDown"]);
+    assert.throws(() => plan("ffn", { experiment: "fusion" }), /Sliding output/);
     assert.equal(plan("globalOutput").matrices[0].columns, 8192);
     assert.equal(plan("vocabulary").matrices[0].rows, 262144);
     assert.throws(() => plan("vocabulary", { batch: 8 }), /one row/);

@@ -440,13 +440,13 @@ export async function runGemmaProbe(device, signal) {
     const partial = await createFlashKernels(device, signal, smallCache);
     partial.gemmaAttention = gpu.gemmaAttention;
     const longPrompt = [{ role: "user", content: "hello ".repeat(52) }];
-    async function capture(kernels) {
+    async function capture(kernels, gemmaPagedFusion = false) {
         const scores = [], promptCache = {};
         const result = await run({ ...kernels, async gemmaMatvec(tensor, rows) {
             const out = await kernels.gemmaMatvec(tensor, rows);
             if (tensor === output) scores.push(out[0].slice());
             return out;
-        } }, { messages: longPrompt, promptCache });
+        } }, { messages: longPrompt, promptCache, gemmaPagedFusion });
         const kv = promptCache.prefix.decoder.histories.flatMap((h) =>
             [...h.range(result.promptTokens, h.end)].map(([, values]) => values));
         return { result, scores, kv, promptCache };
@@ -457,6 +457,13 @@ export async function runGemmaProbe(device, signal) {
         hybrid.result.tokenIds !== reference.result.tokenIds || !(partialError < 2e-5)) {
         throw new Error(`Partial Gemma decode changed tokens, scores or KV (max error ${partialError}).`);
     }
+    const paged = await capture(partial, true);
+    const fusionError = Math.max(maxError(paged.scores, reference.scores), maxError(paged.kv, reference.kv));
+    if (paged.result.partialLayers !== 1 || !(paged.result.pagedFusions > paged.result.partialSteps) ||
+        paged.result.tokenIds !== reference.result.tokenIds || !(fusionError < 2e-5)) {
+        throw new Error(`Paged Gemma fusion changed tokens, scores or KV (max error ${fusionError}).`);
+    }
+    reports.push(`Paged Gemma fusion matched scalar logits and KV (max error ${fusionError.toExponential(2)}).`);
     const sampling = { messages: longPrompt, temperature: 0.7, random: () => 0.4 };
     const sampled = await run(cpu, sampling);
     const evicted = await run(partial, { ...sampling, promptCache: hybrid.promptCache,

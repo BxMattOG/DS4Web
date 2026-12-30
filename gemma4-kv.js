@@ -1,9 +1,10 @@
 import { gemmaKvRowBytes, gemmaKvView } from "./gemma4-kv-format.js";
 
-// Keep the original file and FP32 encoding. A different magic prevents
-// either precision from silently restoring a prefix from the other mode.
+// Keep the original identifiers for standard checkpoints. GPU normalization
+// can change rounding, so distinguish fusion mode as well as KV precision.
 const fileName = "gemma4-12b-prefix-v1.bin";
 const fp32Magic = 0x314b3447, fp16Magic = 0x324b3447;
+const fusionFlag = 0x40000000;
 const sizeLimit = 256 * 1024 ** 2;
 const hashChunk = 16 * 1024 ** 2;
 const text = new TextEncoder();
@@ -79,9 +80,9 @@ export function bindGemmaCheckpoint(directory, key, signal, { prefix = false, li
             const file = await handle.getFile();
             if (file.size < 40 || file.size > limit) throw new Error("Invalid Gemma KV checkpoint size.");
             const header = await file.slice(0, 40).arrayBuffer(), view = new DataView(header);
-            const magic = view.getUint32(0, true), half = magic === fp16Magic;
+            const tag = view.getUint32(0, true), magic = tag & ~fusionFlag, half = magic === fp16Magic;
             if (!half && magic !== fp32Magic) throw new Error("Unknown Gemma KV checkpoint version.");
-            if (half !== Boolean(decoder.histories[0].half)) return null;
+            if (half !== Boolean(decoder.histories[0].half) || Boolean(tag & fusionFlag) !== Boolean(decoder.fusePaged)) return null;
             const n = view.getUint32(4, true);
             if (!n || n > ids.length) return null;
             const { size, segments } = gemmaCheckpointLayout(model, n, half);
@@ -110,7 +111,7 @@ export function bindGemmaCheckpoint(directory, key, signal, { prefix = false, li
             const n = ids.length, { size, segments } = gemmaCheckpointLayout(model, n, half);
             if (!n || size > limit) return false;
             const header = new Uint8Array(40), view = new DataView(header.buffer);
-            view.setUint32(0, half ? fp16Magic : fp32Magic, true);
+            view.setUint32(0, (half ? fp16Magic : fp32Magic) | (decoder.fusePaged ? fusionFlag : 0), true);
             view.setUint32(4, n, true);
             header.set(await identity(), 8);
             const handle = await directory.getFileHandle(fileName, { create: true });

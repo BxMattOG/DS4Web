@@ -58,11 +58,11 @@ export function createGemmaProjectionCache(device, maxBytes = 8 * 1024 ** 2, max
             slots[index] = device.createBuffer({ size, usage });
             return slots[index];
         }
-        // Each offsets buffer belongs to one projection with fixed input,
-        // output and shape buffers in this layout. Only the weight can move.
-        function bind(pipeline, offsets, tile, weight, create) {
-            let groups = layout.groups.get(offsets);
-            if (!groups) layout.groups.set(offsets, groups = []);
+        // A span table or normalization scale identifies a unique dispatch
+        // in this layout. Only a projection's weight binding can move.
+        function bind(pipeline, owner, tile, weight, create) {
+            let groups = layout.groups.get(owner);
+            if (!groups) layout.groups.set(owner, groups = []);
             const previous = groups[tile];
             const buffer = weight.buffer ?? weight;
             if (previous && previous.pipeline === pipeline && previous.buffer === buffer &&
