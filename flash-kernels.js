@@ -1,3 +1,4 @@
+import { gemmaGreedyToken } from "./gemma4-layer.js";
 import { gemmaKvRowBytes, gemmaKvView } from "./gemma4-kv-format.js";
 import { createGemmaRotationBuffers } from "./gemma4-rope.js";
 import { createGemmaParameters, gemmaShaders } from "./gemma4-setup.js";
@@ -315,6 +316,10 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
         async gemmaMatvec(tensor, inputs) {
             gemmaProjection ??= createGemmaProjection(device, signal, weightCache, gemmaPipelines);
             return gemmaProjection.project([tensor], inputs);
+        },
+        async gemmaGreedyHead(tensor, row, model) {
+            gemmaProjection ??= createGemmaProjection(device, module, signal, weightCache, gemmaPipelines);
+            return gemmaProjection.project([tensor], [row], "greedy", model);
         },
         async gemmaQkv(tensors, inputs) {
             gemmaProjection ??= createGemmaProjection(device, signal, weightCache, gemmaPipelines);
@@ -877,8 +882,14 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
                         }
                     }
                     await readback.mapAsync(GPUMapMode.READ);
-                    const values = new Float32Array(readback.getMappedRange()).slice();
-                    readback.unmap();
+                    let values;
+                    try {
+                        const mapped = new Float32Array(readback.getMappedRange());
+                        // A single greedy head only needs the ID. Validate and select
+                        // before unmapping, without copying or softcapping the entire row.
+                        if (mode === "greedy") return gemmaGreedyToken(mapped, options);
+                        values = mapped.slice();
+                    } finally { readback.unmap(); }
                     if (values.some((value) => !Number.isFinite(value))) throw new Error("Nonfinite Gemma projection result.");
                     let offset = 0;
                     const vectors = results.map((width) => {

@@ -502,6 +502,57 @@ One ordinary text step on the [host-coordinated decoder](../gemma4-layer.js) map
 
 Even with some weights cached, [paged attention](../gemma4-attention.js) packs and uploads the visible history to answer the next query. At a 4,096-token visible context that payload is about 768 MiB across layers per step, in addition to the weight traffic. Page batching limits each individual allocation. It does not remove the repeated transfers.
 
+### Greedy output selection
+
+At temperature zero, Gemma uses the same [greedy selector](../gemma4-layer.js) for the first token and for paged and partially resident steps. The selector scans the mapped scores once, checks that every value is finite and excludes suppressed tokens from selection. Because the softcap is monotone, it only needs to evaluate tanh when a score exceeds the highest eligible raw score seen so far. It rounds the capped value to FP32 and keeps the lower ID on ties.
+
+The 12B head still maps 1 MiB per step. This change avoids a 1 MiB JavaScript copy, a separate validation pass and typically most of the 262,144 softcap evaluations.
+
+Positive temperatures, draft verification and callers requesting prompt logits keep the complete rows they need. The [generation benchmark](BENCHMARK.md) requests prompt logits for accuracy checks, so its first-token timing includes the full path. The [fully resident decoder](#fully-resident-path) continues using its own GPU selection after the initial token.
+
+#### Selection cost
+
+The [DevTools trace](../gemma4-greedy-trace.js) compared three selectors on the same synthetic 262,144 FP32 scores already on device. Timings include the copy to the readback buffer, mapping and token selection. The GPU trial uses the existing resident shader with a preloaded suppression mask. The first call includes pipeline compilation. The fixture suppresses a high score and plants a unique winner at a different ID each round. The GPU comparison covers the common case where the top two scores remain distinct after softcapping.
+
+Both traces used Chromium 156.0.8078.79 on Linux with the SwiftShader fallback adapter and portable WebGPU. Each selector ran 24 times after its first call, with the order rotating between rounds. All times are in milliseconds.
+
+| Selector | Readback | First call | Warm median (range) |
+| --- | ---: | ---: | ---: |
+| Full filtered logits | 1 MiB | 36.5 | 16.6 (11.1–23.0) |
+| Mapped CPU scan | 1 MiB | 13.5 | 4.5 (2.2–10.0) |
+| Compact GPU candidates | 4 KiB | 445.4 | 42.6 (34.0–57.2) |
+
+All three picked the same ID in every round. The mapped scan cut median selection latency by 73%. The compact GPU dispatch transferred 99.6% fewer bytes but took longer. For the initial head, this option remains available only in the trace.
+
+#### Complete output head
+
+The second trace ran the packed projection through token selection against [006fff5](https://github.com/BxMattOG/DS4Web/tree/006fff5). It used 262,144 vocabulary entries with a reduced input width of 32, one input row and deterministic generated weights. GPU and RAM refer to the weight cache. Each case started with a fresh device. The baseline populated the shared cache first, then the candidate ran with warm weights. These first calls are shown separately since their cache conditions differ.
+
+Six warm pairs alternated order. Each warm run read all weights from the requested cache. The table shows milliseconds, with medians and ranges for warm runs. The last two columns measure the time from accessing the mapped scores to returning the token ID, including cleanup.
+
+| Weights | Base first | Base warm | Mapped first | Mapped warm | Base after map | Mapped after map |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q4_0 GPU | 3646.6 | 3399.2 (3350.9–3486.2) | 3356.4 | 3284.1 (3208.8–3442.8) | 11.95 (9.80–19.60) | 1.60 (1.30–2.50) |
+| Q4_0 RAM | 3444.3 | 3446.2 (3231.7–3792.3) | 3965.4 | 3520.2 (3414.6–3663.3) | 12.90 (9.70–19.40) | 2.15 (1.50–8.70) |
+| Q8_0 GPU | 4378.0 | 3595.2 (3407.5–3859.7) | 3325.0 | 3566.0 (3498.3–3733.8) | 11.70 (9.90–16.20) | 1.40 (1.30–6.60) |
+| Q8_0 RAM | 4733.1 | 3435.5 (3227.0–4001.4) | 3867.2 | 3559.7 (3257.2–4345.0) | 13.40 (9.10–19.10) | 2.30 (1.50–7.10) |
+
+All 28 pairs picked identical IDs. Median time after mapping dropped by 83–88% across the four cases. For the complete head, GPU-cached Q4_0 and Q8_0 medians improved by 3.4% and 0.8%. RAM-streamed medians regressed by 2.1% and 3.6%. The ranges overlap in every case. Variation in projection time exceeds the roughly 10–11 ms saved after mapping. Real 12B throughput and first-token latency still need measurement on Intel and NVIDIA hardware.
+
+A separate two-layer FP32 KV fixture exercised paged, one-layer resident and fully resident generation with GPU weight budgets of zero, 6 KiB and 4 MiB. Fresh prompts and exact prefix hits at temperatures 0 and 0.7 produced identical IDs, stop reasons and random draw counts across 12 five-token comparisons.
+
+Run both diagnostics in the local app's browser console. The head trace uses the current full-logit path for the control by default. To reproduce the pinned comparison, pass the base revision's `createFlashKernels` as `control`. Set `columns: 3840` for full-width weights on a device with sufficient memory.
+
+```js
+const { traceGemmaSelection, traceGemmaGreedy } = await import("./gemma4-greedy-trace.js")
+console.table((await traceGemmaSelection()).trials)
+for (const q8 of [false, true]) {
+    for (const streamed of [false, true]) {
+        console.table((await traceGemmaGreedy({ q8, streamed })).trials)
+    }
+}
+```
+
 ### GPU KV handoff
 
 For text replies with at least two requested tokens and no assistant, the [resident decoder](../gemma4-resident.js) can take ownership of buffers produced by [fused prefill](../gemma4-prefill.js). Even a single fused batch qualifies. This can eliminate the prompt KV upload between the first two tokens. It leaves the host mirror, weight transfers and per-step KV readback in place.
@@ -594,7 +645,7 @@ Full residency in [`createGemmaResident`](../gemma4-resident.js) requires Q4_0 o
 - To maintain the **host KV mirror**, each step submits six eight-layer groups, copies the new KV for all 48 layers and maps a combined result. Compact greedy selection reduces a 1 MiB logits row to 4 KiB of candidates, but still returns 672 KiB of FP32 KV or 336 KiB of FP16 KV. Greedy pairing can reduce the score component to 16 bytes per step and share a mapping across two steps. The KV copy remains. Test asynchronous double-buffered host snapshots with bounded lag. Never release the only valid copy of a dirty page. Require eviction, wrap, cancellation and rejected-pair tests before delaying a commit.
 - **Submission overhead** includes scanning the resident tile map and encoding the layer passes again at each step. Test fewer submits per token and a cache generation counter to avoid rebuilding tile lists when unchanged. Preserve synchronous validation before submission, cooperative cancellation and watchdog headroom on slower devices.
 - The **resident attention** path already splits longer histories into 32-row tiles and merges the summaries on device. Benchmark tile width and the current 128-row threshold across short and long histories. The portable [attention shader](../gemma4-attention.wgsl) performs a barrier-based reduction for each key. A subgroup variant should retain the portable fallback and compare logits around ring wrap and global page transitions.
-- For **sampling** at positive temperatures, full logits return to the CPU for softcapping, probability mass and sorting in [`sampleFlashToken`](../flash-engine.js). The initial output head also returns full logits at temperature zero. First reuse compact greedy selection for that head. Then profile sampled output. A GPU shortlist needs exact mass accounting and a full-row fallback whenever top-p, min-p, suppression or rounded ties could change the winner. Compare seeded samples and random draw counts.
+- For **sampling** at positive temperatures, full logits return to the CPU for softcapping, probability mass and sorting in [`sampleFlashToken`](../flash-engine.js). Compare [mapped greedy selection](#greedy-output-selection) with compact GPU selection on physical adapters before introducing a new dispatch at the first token. Profile sampled output separately. A GPU shortlist needs exact mass accounting and a full-row fallback whenever top-p, min-p, suppression or rounded ties could change the winner. Compare seeded samples and random draw counts.
 
 ### Draft verification
 

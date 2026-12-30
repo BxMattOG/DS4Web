@@ -8,7 +8,7 @@ import { fixtureRandom, packedWeights } from "./flash-fixture.js";
 import { loadModel } from "./flash-weights.js";
 import { loadGemmaAssistant } from "./gemma4-weights.js";
 import { gelu } from "./numeric.js";
-import { createGemmaDecoder } from "./gemma4-layer.js";
+import { createGemmaDecoder, filterGemmaLogits } from "./gemma4-layer.js";
 import { createWeightCache } from "./weight-cache.js";
 
 function scalarAttention(queries, history, ranges) {
@@ -97,13 +97,19 @@ export async function runGemmaProbe(device, signal) {
         const streamedBatch = await streaming.gemmaMatvec(tensor, input);
         const streamedSingle = await streaming.gemmaMatvec(tensor, input.slice(0, 1));
         streamedError = Math.max(streamedError, maxError(streamedBatch, reference), maxError(streamedSingle, reference.slice(0, 1)));
+        // Suppress the winner and compare the streamed head to the full filtered row.
+        const row = single[0], suppressed = [row.indexOf(Math.max(...row))];
+        const head = { shape: { vocab: rows, softcap: 30 }, suppressed };
+        const scores = filterGemmaLogits(row, head);
+        const id = await streaming.gemmaGreedyHead(tensor, input[0], head);
+        if (id !== scores.indexOf(Math.max(...scores))) throw new Error("Gemma greedy head changed the winner.");
         weightBytes += data.byteLength;
     }
     const traffic = streamingCache.stats();
-    if (!(streamedError < 1e-6) || traffic.streamBytes !== 2 * weightBytes || traffic.ramHits !== weightBytes ||
+    if (!(streamedError < 1e-6) || traffic.streamBytes !== 3 * weightBytes || traffic.ramHits !== 2 * weightBytes ||
         traffic.fileBytes !== weightBytes || traffic.gpuBytes) throw new Error("Incorrect Gemma weight streaming output or traffic.");
     reports.push(`Streamed Q4_0 and Q8_0 from file and RAM across ${traffic.streamWindows} windows ` +
-        `with scalar agreement (max error ${streamedError.toExponential(2)}).`);
+        `with matching greedy IDs and scalar agreement (max error ${streamedError.toExponential(2)}).`);
     const [gate, up, down] = ["ffn_gate", "ffn_up", "ffn_down"].map((name) => model.layers[0].tensor(name));
     const inputs = Array.from({ length: 5 }, (_, j) => Float32Array.from({ length: model.shape.embedding }, (_, i) => Math.cos(j + i * 0.3)));
     const gates = await gemmaScalarProjection(gate, inputs), ups = await gemmaScalarProjection(up, inputs);
@@ -434,7 +440,8 @@ export async function runGemmaProbe(device, signal) {
     const longPrompt = [{ role: "user", content: "hello ".repeat(52) }];
     async function capture(kernels) {
         const scores = [], promptCache = {};
-        const result = await run({ ...kernels, async gemmaMatvec(tensor, rows) {
+        // This comparison needs every raw row, including greedy decode.
+        const result = await run({ ...kernels, gemmaGreedyHead: undefined, async gemmaMatvec(tensor, rows) {
             const out = await kernels.gemmaMatvec(tensor, rows);
             if (tensor === output) scores.push(out[0].slice());
             return out;
