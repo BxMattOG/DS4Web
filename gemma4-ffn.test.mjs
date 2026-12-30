@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createFlashKernels, flashRowBytes, prepareGemmaHead, F16, Q4_0, Q8_0 } from "./flash-kernels.js";
 import { createGemmaAttention } from "./gemma4-attention.js";
+import { createWeightCache } from "./weight-cache.js";
 import { computeShader } from "./gpu-dispatch.js";
 
 globalThis.GPUBufferUsage ??= { STORAGE: 128, UNIFORM: 64, COPY_DST: 8, COPY_SRC: 4, MAP_READ: 1 };
@@ -226,4 +227,92 @@ test("benchmark portable rows override a tiled adapter and reset between turns",
         assert.equal(calls.pop().name, name);
     }
     assert.deepEqual(seen, ["packed4", "packed8", "packed4", "single", "tiled"]);
+});
+
+async function streamingFixture(t) {
+    const { device, calls, buffers } = await fixture(t, { limits: { minStorageBufferOffsetAlignment: 256 } });
+    device.queue.onSubmittedWorkDone = async () => {};
+    const controller = new AbortController();
+    const { signal } = controller;
+    const cache = createWeightCache(device, { gpuLimit: 0, ramLimit: 65536 }, { signal, streamWindowBytes: 1024 });
+    const kernels = await createFlashKernels(device, signal, cache, { gemmaTileLimit: 1024 });
+    kernels.beginGemmaProjections();
+    return { device, calls, buffers, controller, cache, kernels };
+}
+
+test("streamed projections refresh activations, reuse groups and release scratch at phase end", async (t) => {
+    const { device, calls, buffers, cache, kernels } = await streamingFixture(t);
+    const bind = t.mock.method(device, "createBindGroup");
+    const matrix = tensor(Q4_0);
+    await kernels.gemmaMatvec(matrix, input(1));
+    const allocations = buffers.length, groups = bind.mock.callCount();
+    assert.ok(groups > 2);
+    const rows = input(1);
+    rows[0][0] = 17;
+    kernels.beginGemmaProjections();
+    await kernels.gemmaMatvec(matrix, rows);
+    assert.equal(buffers.length, allocations);
+    assert.equal(bind.mock.callCount(), groups);
+    assert.equal(calls[0].input, calls.at(-1).input);
+    assert.equal(new Float32Array(calls[0].input.data)[0], 17);
+    assert.equal(cache.stats().streamBytes, 2 * matrix.rows * flashRowBytes(Q4_0, matrix.columns));
+    kernels.endGemmaProjections();
+    assert.ok(buffers.every((b) => b.destroyed === 1));
+});
+
+test("projection OOM retries without scratch before sacrificing the weight stream", async (t) => {
+    const { device, buffers, cache, kernels } = await streamingFixture(t);
+    let popped = 0;
+    device.popErrorScope = async () => ++popped === 2 ? { message: "injected OOM" } : null;
+    const matrix = tensor(Q4_0);
+    await kernels.gemmaMatvec(matrix, input(1));
+    assert.equal(cache.stats().streamBytes, 2 * matrix.rows * flashRowBytes(Q4_0, matrix.columns));
+    assert.equal(cache.stats().streamReduced, false);
+    assert.ok(buffers.every((b) => b.destroyed === 1));
+    await kernels.gemmaMatvec(matrix, input(1));
+    assert.ok(buffers.every((b) => b.destroyed === 1));
+    kernels.endGemmaProjections();
+});
+
+test("cancellation during streaming releases the whole projection pool without retrying", async (t) => {
+    const { device, buffers, controller, kernels } = await streamingFixture(t);
+    await kernels.gemmaMatvec(tensor(Q8_0), input(1));
+    const submit = t.mock.method(device.queue, "submit", () => controller.abort());
+    await assert.rejects(kernels.gemmaMatvec(tensor(Q4_0), input(2)), { name: "AbortError" });
+    assert.equal(submit.mock.callCount(), 1);
+    assert.ok(buffers.every((b) => b.destroyed === 1));
+    kernels.endGemmaProjections();
+});
+
+test("a reduced stream budget retires existing scratch before the next projection", async (t) => {
+    const { buffers, cache, kernels } = await streamingFixture(t);
+    const matrix = tensor(Q4_0);
+    await kernels.gemmaMatvec(matrix, input(1));
+    cache.stream.disable();
+    await kernels.gemmaMatvec(matrix, input(1));
+    assert.ok(buffers.every((b) => b.destroyed === 1));
+    kernels.endGemmaProjections();
+});
+
+test("an unpacked head can reclaim earlier packed scratch before giving up streaming", async (t) => {
+    const { device, buffers, cache, kernels } = await streamingFixture(t);
+    await kernels.gemmaMatvec(tensor(Q4_0), input(1));
+    let popped = 0;
+    device.popErrorScope = async () => ++popped === 2 ? { message: "injected OOM" } : null;
+    await kernels.gemmaMatvec(tensor(F16), input(1));
+    assert.equal(cache.stats().streamReduced, false);
+    assert.ok(buffers.every((b) => b.destroyed === 1));
+    kernels.endGemmaProjections();
+});
+
+test("projection validation failures destroy cached resources and propagate", async (t) => {
+    const { device, buffers, kernels } = await streamingFixture(t);
+    const submit = t.mock.method(device.queue, "submit");
+    let popped = 0;
+    device.popErrorScope = async () => ++popped === 1 ? { message: "invalid binding" } : null;
+    await assert.rejects(kernels.gemmaMatvec(tensor(Q4_0), input(1)), /invalid binding/);
+    assert.equal(popped, 2);
+    assert.ok(submit.mock.callCount() > 0);
+    assert.ok(buffers.every((b) => b.destroyed === 1));
+    kernels.endGemmaProjections();
 });

@@ -20,7 +20,7 @@ function matrix(name, type, columns, rows, seed) {
         bytes.subarray(start * stride, (start + count) * stride) };
 }
 
-export async function traceGemmaFfn({ control, fullSize = false, q8 = false, streamed = false, chunked = false,
+export async function traceGemmaFfn({ control, fullSize = false, q8 = false, streamed = false, chunked = false, reuse = false,
     batches = fullSize ? [1, 8] : [1, 8, 32], runs = 6 } = {}) {
     if (!Number.isSafeInteger(runs) || runs < 1 || !batches.length ||
         batches.some((n) => !Number.isSafeInteger(n) || n < 1)) {
@@ -32,15 +32,16 @@ export async function traceGemmaFfn({ control, fullSize = false, q8 = false, str
     const columns = gemmaShape.embedding, hidden = fullSize ? gemmaShape.hidden : 512;
     const type = q8 ? Q8_0 : Q4_0, weightBytes = 3 * hidden * flashRowBytes(type, columns);
     const signal = new AbortController().signal;
-    const results = [];
+    const results = [], versions = [];
     try {
         const cache = createWeightCache(device, {
             gpuLimit: streamed ? 0 : weightBytes, ramLimit: streamed ? weightBytes : 0,
         }, { signal });
         // Even the reduced fixture needs several tiles to exercise the stream.
         const options = streamed && !fullSize ? { gemmaTileLimit: 512 * 1024 } : {};
-        const versions = [["candidate", await createFlashKernels(device, signal, cache, options)]];
+        versions.push(["candidate", await createFlashKernels(device, signal, cache, options)]);
         if (control) versions.unshift(["control", await control(device, signal, cache, options)]);
+        if (reuse) for (const [, kernels] of versions) kernels.beginGemmaProjections?.();
         const tensors = [matrix("ffn_gate", type, columns, hidden, 31), matrix("ffn_up", type, columns, hidden, 71),
             matrix("ffn_down", type, hidden, columns, 83)];
         const submit = device.queue.submit.bind(device.queue);
@@ -93,6 +94,7 @@ export async function traceGemmaFfn({ control, fullSize = false, q8 = false, str
         }
         return results;
     } finally {
+        if (reuse) for (const [, kernels] of versions) kernels.endGemmaProjections?.();
         device.destroy();
     }
 }

@@ -161,6 +161,8 @@ export async function generateGemma(kernels, model, {
 
     async function evaluate(tokens, first, stage, current, count, prefix) {
         signal?.throwIfAborted();
+        // The paged suffix repeats these layouts on each decode step.
+        if (stage === "decode") kernels.beginGemmaProjections?.();
         const positions = tokens.map((_, i) => first + i);
         const textPrefill = stage === "prefill" && !gemmaMedia.length;
         let rows = [];
@@ -389,6 +391,7 @@ export async function generateGemma(kernels, model, {
             }
         }
     } finally {
+        kernels.endGemmaProjections?.();
         kernels.releaseGemmaHandoff?.();
         resident?.destroy();
     }

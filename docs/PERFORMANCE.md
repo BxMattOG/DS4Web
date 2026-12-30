@@ -246,7 +246,7 @@ The [projection loop](../flash-kernels.js) still uses cached weights first. Whil
 1. The [weight cache](../weight-cache.js) finds a run of RAM hits or a contiguous file range. A GPU hit, a tile that fits the remaining cache or a change of source ends the run. RAM entries retain independent tile storage so one tile cannot keep an entire file window alive.
 2. Start one future read before submitting the current window. Upload tiles at aligned offsets and bind each exact padded range so the shader sees the correct row count. The window uses one submission and keeps the original dispatch order.
 3. Alternate between two temporary GPU buffers. Each stores up to 16 MiB, separate from persistent weights. Mark each submission’s completion and wait only if the next buffer is still busy. The final output mapping completes the projection. Current and future file windows can also occupy up to 32 MiB of host memory together. RAM cache entries, browser upload copies and other scratch space are separate.
-4. If the memory monitor lowers a cache limit or becomes unavailable, the stream falls back to individual tiles. After an allocation failure during streaming, release temporary buffers and retry the projection with individual tiles before giving up persistent KV or cached weights. Read errors, cancellation and validation failures still propagate.
+4. If the memory monitor lowers a cache limit or becomes unavailable, the stream falls back to individual tiles. After an allocation failure, paged decode first releases any [retained projection buffers](#reusing-paged-projection-buffers) and retries without reuse. A streaming allocation failure with temporary buffers falls back to individual tiles before giving up persistent KV or cached weights. Read errors, cancellation and validation failures still propagate.
 
 #### Measured feed-forward traffic
 
@@ -501,6 +501,45 @@ for (const batch of [73, 96]) {
 One ordinary text step on the [host-coordinated decoder](../gemma4-layer.js) maps grouped QKV, one or more attention results, the output projection and the gated feed-forward result for each layer. It then maps the vocabulary head. That is **at least 193 readback mappings per step** for 48 layers under the current implementation. CPU normalization, RoPE, residuals and page merging interleave with these calls. The [vector dispatcher](../gpu-dispatch.js) also allocates and retires buffers per call.
 
 Even with some weights cached, [paged attention](../gemma4-attention.js) packs and uploads the visible history to answer the next query. At a 4,096-token visible context that payload is about 768 MiB across layers per step, in addition to the weight traffic. Page batching limits each individual allocation. It does not remove the repeated transfers.
+
+### Reusing paged projection buffers
+
+During ordinary Gemma decode, [the projection cache](../gemma4-projection-cache.js) reuses the input, output, intermediate, readback and uniform buffers for matching Q4_0 and Q8_0 projections. This covers the paged suffix after a GPU-resident prefix, including a paged output head. Prefill, the first output head, assistant verification and fully resident steps keep their existing allocation paths.
+
+- One projection at a time borrows the buffers until the final readback has been copied and unmapped. Inputs are rewritten on every call. Only fixed shape and tile tables skip upload.
+- The weight cache still selects each tile. Streamed weights still upload on each use. A bind group can be reused only with the same projection layout, pipeline, weight buffer and byte range. The existing two staging buffers now grow as needed across projections, each up to 16 MiB.
+- The cache retains up to 16 layouts and 8 MiB of idle buffers outside the weight budget, plus those staging buffers. Unpacked projections, plans with over 512 tiles per matrix and overlapping calls use temporary buffers. The pool is released on completion, cancellation or failure. A memory error retries without the pool before reducing streaming or dropping GPU weights.
+
+#### Synthetic comparison
+
+The [paired trace](../gemma4-reuse-trace.js) compared [8480b1a](https://github.com/BxMattOG/DS4Web/tree/8480b1a) with reuse on Linux in Chromium 156 using **SwiftShader**, a software adapter. Each mode used one device, separate weight caches, one cold pair and one warm-up pair. The following medians cover 16 warm pairs in alternating order. The two-layer fixture used FP32 KV, 27 prompt tokens, nine greedy outputs, a fresh prompt cache, 512-byte weight tiles and 1 KiB staging windows. The GPU weight budgets were 0, 6 KiB and 4 MiB. Steady time per token covers outputs three through nine. Prefill ends before the first vocabulary projection.
+
+| Mode | Prefill ms | First token ms | Steady ms/token | Buffers over 7 steps | Bind groups over 7 steps | Submissions over 7 steps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Paged | 242.15 → 243.80 | 267.45 → 271.80 | 84.91 → 84.66 | 539 → 70 | 406 → 20 | 252 → 252 |
+| One resident layer | 248.25 → 266.00 | 275.55 → 286.80 | 58.77 → 58.71 | 280 → 35 | 294 → 7 | 189 → 189 |
+| Fully resident | 324.00 → 299.00 | 341.25 → 308.10 | 35.01 → 33.06 | 0 → 0 | 4 → 4 | 7 → 7 |
+
+**The clear gain is fewer allocations.** Median paged and partial decode times were within 0.3% of the control. Reuse won 8 of 16 paged pairs and 11 of 16 partial pairs. Partial prefill took 7.1% longer in this sample. Prefill and fully resident steps never borrow these buffers and had identical resource counts, so the timing variation on those paths warrants caution. An earlier prototype also pooled prefill buffers. Two independent browser pairs showed higher median prefill latency at both smaller budgets, so prefill reuse was left out.
+
+A separate four-pair check with FP16 KV on the partially resident path measured 58.19 → 59.80 ms/token. Across the 52 measured pairs with both KV formats, all 468 greedy IDs and all 340 host logit rows of 373 values matched between builds. Fully resident steps return only token IDs after the first row. The count of submissions, weight traffic from each source and bytes streamed were unchanged. The paged and partial fixtures still streamed 215,226 and 160,146 bytes respectively per warm generation. No warm run read projection tiles from the file.
+
+The [standalone FFN trace](../gemma4-ffn-trace.js) used production Q4_0 dimensions of 3,840 × 15,360 and one input row. Eight alternating warm pairs measured **2,938.75 → 2,652.45 ms per block** (9.7% lower median, faster in six pairs). Both paths streamed 99,532,800 bytes from RAM and submitted six times per call. New storage buffer allocations dropped from 33,646,592 bytes to zero per warm call. The same buffers remain live across calls, so this measures allocation volume. Peak GPU memory was not measured. At 512 hidden units the medians were 167.75 → 159.05 ms, faster in four of eight pairs. All 3,840 output values matched on each call in both tests. These block measurements cannot predict token throughput on Intel or NVIDIA hardware.
+
+To reproduce, use the [two-checkout instructions](#reproduce-the-comparison) with `8480b1a` as the baseline. Run this on the idle candidate page.
+
+```js
+const { createFlashKernels } = await import("../baseline/flash-kernels.js")
+const { generateGemma } = await import("../baseline/gemma4-engine.js")
+const { traceGemmaReuse } = await import("./gemma4-reuse-trace.js")
+const { traceGemmaFfn } = await import("./gemma4-ffn-trace.js")
+for (const gpuLimit of [0, 6144, 4194304]) {
+    const report = await traceGemmaReuse({ control: { createFlashKernels, generateGemma }, gpuLimit, runs: 16 })
+    console.table(report.trials.filter(t => t.stage === "warm"))
+}
+console.table(await traceGemmaFfn({ control: createFlashKernels, reuse: true, streamed: true,
+    fullSize: true, batches: [1], runs: 8 }))
+```
 
 ### GPU KV handoff
 

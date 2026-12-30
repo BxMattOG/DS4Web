@@ -58,10 +58,18 @@ async function checkPackedFfn(device, signal) {
         const down = tensor("ffn_down", gateType, 160, 96);
         const g = await gemmaScalarProjection(gate, inputs), u = await gemmaScalarProjection(up, inputs);
         const expected = await gemmaScalarProjection(down, g.map((row, i) => row.map((x, j) => gelu(x, true) * u[i][j])));
-        for (const batch of [1, 8, 9, 16, 33, 36, 37, 95]) {
-            const actual = await gpu.gemmaFfn(gate, up, down, inputs.slice(0, batch));
-            error = Math.max(error, maxError(actual, expected.slice(0, batch)));
-        }
+        gpu.beginGemmaProjections();
+        try {
+            for (const batch of [1, 8, 9, 16, 33, 36, 37, 95]) {
+                const actual = await gpu.gemmaFfn(gate, up, down, inputs.slice(0, batch));
+                error = Math.max(error, maxError(actual, expected.slice(0, batch)));
+            }
+            // Reuse earlier layouts and staging buffers with a different input.
+            for (const batch of [1, 9]) {
+                const repeated = await gpu.gemmaFfn(gate, up, down, inputs.slice(5, 5 + batch));
+                error = Math.max(error, maxError(repeated, expected.slice(5, 5 + batch)));
+            }
+        } finally { gpu.endGemmaProjections(); }
     }
     const { streamBytes, ramHits } = cache.stats();
     if (!(error < 1e-6) || !streamBytes || !ramHits) throw new Error(`Gemma packed FFN failed streaming or scalar comparison: ${error}.`);
