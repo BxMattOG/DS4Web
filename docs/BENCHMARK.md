@@ -1,6 +1,6 @@
 # Benchmark Gemma 4
 
-Use **Benchmark** in the top bar or **Diagnostics → Benchmark Gemma 4** to compare the current defaults with one change at a time. This measures the same browser build, model, prompts and weight cache throughout a run. Keep the Git commit and driver version alongside each exported file if comparing builds.
+Use **Benchmark** in the top bar or sidebar, or open **Diagnostics → Benchmark Gemma 4** to compare the current defaults with one change at a time. This measures the same browser build, model, prompts and weight cache throughout a run. Keep the Git commit and driver version alongside each exported file if comparing builds.
 
 ## Run a comparison
 

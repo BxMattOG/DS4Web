@@ -7,13 +7,16 @@
   <title>DS4Web · Local chat</title>
   <link rel="icon" type="image/png" href="./terminal.png">
   <script>
-    // Apply the selected palette before first paint, even if storage is blocked.
+    // Restore style and color independently before first paint.
     (() => {
       const root = document.documentElement;
       const system = matchMedia("(prefers-color-scheme: dark)");
       const override = new URLSearchParams(location.search).get("scoutTheme");
       let choice = override;
       try { choice ||= localStorage.getItem("ds4web-theme"); } catch {}
+      let style;
+      try { style = localStorage.getItem("ds4web-style"); } catch {}
+      root.dataset.style = style === "chatgpt" ? style : "classic";
       root.dataset.preference = ["light", "dark"].includes(choice) ? choice : "system";
       function paint() {
         const mode = root.dataset.preference;
@@ -25,6 +28,7 @@
     })();
   </script>
   <link rel="stylesheet" href="./chat.css">
+  <link rel="stylesheet" href="./chatgpt.css">
 </head>
 <body>
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -70,10 +74,28 @@
       <path d="M4 2h10v10h-2V6h-1v1h-1v1H9v1H8v1H7v1H6v1H5v1H4v1H2v-2h1v-1h1v-1h1V9h1V8h1V7h1V6h1V5h1V4H4z"/>
     </symbol>
     <symbol id="stop" viewBox="0 0 16 16"><path d="M2 2h12v12H2z"/></symbol>
+    <symbol id="line-stack" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+    <symbol id="line-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></symbol>
+    <symbol id="line-menu" viewBox="0 0 24 24"><path d="M3 8h18M3 16h12"/></symbol>
+    <symbol id="line-write" viewBox="0 0 24 24"><path d="M12 4H7a4 4 0 0 0-4 4v9a4 4 0 0 0 4 4h9a4 4 0 0 0 4-4v-5M17.5 3.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4z"/></symbol>
+    <symbol id="line-pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="line-bars" viewBox="0 0 24 24"><path d="M4 20V10m8 10V4m8 16v-7"/></symbol>
+    <symbol id="line-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.3"/><path d="M10 2h4l.7 2.7 2.2 1.2 2.6-.7 2 3.5-2 2v2.6l2 2-2 3.5-2.6-.7-2.2 1.2L14 22h-4l-.7-2.7-2.2-1.2-2.6.7-2-3.5 2-2v-2.6l-2-2 2-3.5 2.6.7 2.2-1.2z"/></symbol>
+    <symbol id="line-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+    <symbol id="line-moon" viewBox="0 0 24 24"><path d="M20.8 14.5A9.2 9.2 0 0 1 9.5 3.2a9.1 9.1 0 1 0 11.3 11.3Z"/></symbol>
+    <symbol id="line-display" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2.5"/><path d="M12 18v3m-4 0h8"/></symbol>
+    <symbol id="line-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="line-send" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+    <symbol id="line-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></symbol>
+    <symbol id="line-cube" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/></symbol>
+    <symbol id="line-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="line-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3"/></symbol>
+    <symbol id="line-external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
   </svg>
   <main>
-    <header>
+    <header id="workspace">
       <div class="masthead">
+        <svg class="line-icon" aria-hidden="true"><use href="#line-stack"/></svg>
         <img src="./terminal.png" alt="" width="58" height="54">
         <div>
           <h1>
@@ -93,37 +115,48 @@
           </h1>
           <p>Local WebGPU inference<span class="cursor" aria-hidden="true"></span></p>
         </div>
+        <button type="button" class="modern-only" id="close-sidebar" aria-controls="workspace" title="Close sidebar" aria-label="Close sidebar"><svg class="line-icon" aria-hidden="true"><use href="#line-panel"/></svg></button>
       </div>
       <nav aria-label="Workspace">
         <div class="tabs">
           <a href="#prompt" title="Chat" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#chat-icon"/></svg>Chat</a>
-          <button type="button" data-open="settings" title="Settings" data-lock><svg class="icon" aria-hidden="true"><use href="#gear"/></svg>Settings</button>
-          <button type="button" data-open="diagnostics"><svg class="icon" aria-hidden="true"><use href="#pulse"/></svg>Diagnostics</button>
-          <button type="button" data-benchmark><svg class="icon" aria-hidden="true"><use href="#bars"/></svg>Benchmark</button>
+          <button type="button" data-open="settings" title="Settings" data-lock><svg class="icon" aria-hidden="true"><use href="#gear"/></svg><svg class="line-icon" aria-hidden="true"><use href="#line-gear"/></svg>Settings</button>
+          <button type="button" data-open="diagnostics"><svg class="icon" aria-hidden="true"><use href="#pulse"/></svg><svg class="line-icon" aria-hidden="true"><use href="#line-pulse"/></svg>Diagnostics</button>
+          <button type="button" data-benchmark><svg class="icon" aria-hidden="true"><use href="#bars"/></svg><svg class="line-icon" aria-hidden="true"><use href="#line-bars"/></svg>Benchmark</button>
         </div>
         <div class="tools">
           <details id="theme-picker">
             <summary title="Change theme" aria-label="Change theme">
-              <svg class="icon day" aria-hidden="true"><use href="#sun"/></svg>
-              <svg class="icon night" aria-hidden="true"><use href="#moon"/></svg>
+              <svg class="icon day" aria-hidden="true"><use href="#sun"/></svg><svg class="line-icon day" aria-hidden="true"><use href="#line-sun"/></svg>
+              <svg class="icon night" aria-hidden="true"><use href="#moon"/></svg><svg class="line-icon night" aria-hidden="true"><use href="#line-moon"/></svg><span class="modern-only">Appearance</span>
             </summary>
             <div class="choices">
-              <button type="button" data-mode="system"><svg class="icon" aria-hidden="true"><use href="#display"/></svg>System</button>
-              <button type="button" data-mode="light"><svg class="icon" aria-hidden="true"><use href="#sun"/></svg>Light</button>
-              <button type="button" data-mode="dark"><svg class="icon" aria-hidden="true"><use href="#moon"/></svg>Dark</button>
+              <div role="group" aria-label="Interface style">
+                <p>Style</p>
+                <button type="button" data-style="classic">Classic</button>
+                <button type="button" data-style="chatgpt">ChatGPT</button>
+              </div>
+              <div role="group" aria-label="Color mode">
+                <p>Color mode</p>
+                <button type="button" data-mode="system"><svg class="icon" aria-hidden="true"><use href="#display"/></svg><svg class="line-icon" aria-hidden="true"><use href="#line-display"/></svg>System</button>
+                <button type="button" data-mode="light"><svg class="icon" aria-hidden="true"><use href="#sun"/></svg><svg class="line-icon" aria-hidden="true"><use href="#line-sun"/></svg>Light</button>
+                <button type="button" data-mode="dark"><svg class="icon" aria-hidden="true"><use href="#moon"/></svg><svg class="line-icon" aria-hidden="true"><use href="#line-moon"/></svg>Dark</button>
+              </div>
             </div>
           </details>
-          <button type="button" id="new-chat" title="New chat" disabled><svg class="icon" aria-hidden="true"><use href="#plus"/></svg>New chat</button>
+          <button type="button" id="new-chat" title="New chat" disabled><svg class="icon" aria-hidden="true"><use href="#plus"/></svg><svg class="line-icon" aria-hidden="true"><use href="#line-write"/></svg>New chat</button>
         </div>
       </nav>
     </header>
     <section class="chat" aria-label="Chat">
       <div class="model-bar">
+        <button type="button" class="modern-only" id="open-sidebar" title="Open sidebar" aria-label="Open sidebar" aria-controls="workspace"><svg class="line-icon" aria-hidden="true"><use href="#line-panel"/></svg><svg class="line-icon menu-icon" aria-hidden="true"><use href="#line-menu"/></svg></button>
         <div class="model-info">
+          <span class="modern-only" id="local-title">Local chat</span>
           <svg class="icon" aria-hidden="true"><use href="#chip"/></svg>
           <strong>Model</strong>
           <span id="model-name">No model selected</span>
-          <button type="button" class="link" id="model-action" data-lock hidden>Change model</button>
+          <button type="button" class="link" id="model-action" data-lock hidden><span>Change model</span><svg class="line-icon" aria-hidden="true"><use href="#line-down"/></svg></button>
           <input id="weights" type="file" aria-label="Choose model weights" aria-describedby="model-name"
             accept=".gguf,.part1,.part2" multiple data-lock hidden>
         </div>
@@ -132,6 +165,7 @@
       <div id="conversation" role="region" aria-label="Conversation" tabindex="0">
         <div id="empty-chat" class="empty">
           <img src="./model-folder.png" alt="" width="148" height="108">
+          <h2 class="modern-only">What can I help with?</h2>
           <h2 id="empty-title">Load a local model</h2>
           <p id="empty-hint">Drop a GGUF file here, or select all parts of a split model.</p>
           <button type="button" id="choose-model" data-lock>
@@ -148,18 +182,20 @@
           <button type="button" id="clear-attachments" class="link" data-lock>Clear attachments</button>
         </div>
         <div class="composer-actions">
-          <button type="button" class="link" data-open="attachments" data-lock>
-            <svg class="icon" aria-hidden="true"><use href="#clip"/></svg>Attach
+          <button type="button" class="link" data-open="attachments" title="Attach" data-lock>
+            <svg class="icon" aria-hidden="true"><use href="#clip"/></svg><svg class="line-icon" aria-hidden="true"><use href="#line-plus"/></svg>Attach
           </button>
+          <button type="button" class="modern-only" id="select-model" aria-describedby="drop-hint" data-lock><svg class="line-icon" aria-hidden="true"><use href="#line-cube"/></svg>Choose model</button>
           <span id="composer-hint" class="quiet desktop-hint">Enter to send · Shift+Enter for a new line</span>
-          <button type="submit" id="start-generation" disabled>Send<svg class="icon" aria-hidden="true"><use href="#send"/></svg></button>
-          <button type="button" id="stop-generation" hidden>Stop<svg class="icon" aria-hidden="true"><use href="#stop"/></svg></button>
+          <button type="submit" id="start-generation" title="Send" disabled>Send<svg class="icon" aria-hidden="true"><use href="#send"/></svg><svg class="line-icon" aria-hidden="true"><use href="#line-send"/></svg></button>
+          <button type="button" id="stop-generation" title="Stop" hidden>Stop<svg class="icon" aria-hidden="true"><use href="#stop"/></svg><svg class="line-icon" aria-hidden="true"><use href="#line-stop"/></svg></button>
         </div>
       </form>
+      <p class="modern-only" id="drop-hint">Drop a GGUF file or all its parts here.</p>
     </section>
     <footer>
-      <div><svg class="icon" aria-hidden="true"><use href="#lock"/></svg><span id="chat-status" role="status">Runs locally. Chats reset on reload.</span></div>
-      <a href="https://github.com/BxMattOG/DS4Web" target="_blank" rel="noopener noreferrer">GitHub<svg class="icon" aria-hidden="true"><use href="#external"/></svg></a>
+      <div><svg class="icon" aria-hidden="true"><use href="#lock"/></svg><svg class="line-icon" aria-hidden="true"><use href="#line-lock"/></svg><span id="chat-status" role="status">Runs locally. Chats reset on reload.</span></div>
+      <a href="https://github.com/BxMattOG/DS4Web" target="_blank" rel="noopener noreferrer">GitHub<svg class="icon" aria-hidden="true"><use href="#external"/></svg><svg class="line-icon" aria-hidden="true"><use href="#line-external"/></svg></a>
     </footer>
     <dialog id="settings" aria-labelledby="settings-title">
       <div class="dialog-header">
