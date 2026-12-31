@@ -84,7 +84,7 @@ export async function generateGemma(kernels, model, {
     messages, thinking = false, maxTokens, temperature = 0, topP = 1, minP = 0.05, random = Math.random,
     gemmaMedia = [], assistant, checkpoint, promptCache, kvLimit = 1024 ** 3, signal, onProgress, onToken, onCheckpoint, onOptimization,
     onPrefillStart, onPrefillEnd, onPromptLogits, gemmaHalfKv = false, gemmaReplyKv = "off",
-    gemmaPagedFusion = false, gemmaWidePrefill = false,
+    gemmaPagedFusion = false, gemmaWidePrefill = false, gemmaFourQuery = false,
 }) {
     if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) throw new Error("Set a positive generation length.");
     if (!(Number.isFinite(temperature) && temperature >= 0 && topP > 0 && topP <= 1 && minP >= 0 && minP <= 1)) {
@@ -98,7 +98,8 @@ export async function generateGemma(kernels, model, {
     const total = ids.length + maxTokens;
     const half = Boolean(gemmaHalfKv);
     const fusePaged = Boolean(gemmaPagedFusion && !gemmaMedia.length && !assistant);
-    const newDecoder = () => createGemmaDecoder(kernels, model, undefined, half, fusePaged);
+    const fourQuery = Boolean(gemmaFourQuery && !gemmaMedia.length && !assistant);
+    const newDecoder = () => createGemmaDecoder(kernels, model, undefined, half, fusePaged, fourQuery);
     if (total > model.context) throw new Error(`Prompt and generation exceed Gemma's ${model.context}-token context.`);
     let maxBatch = gemmaPrefillRows;
     const vision = new Map();
@@ -120,7 +121,8 @@ export async function generateGemma(kernels, model, {
     let previous = promptCache?.prefix;
     if (promptCache) promptCache.prefix = null;
     let decoder, position = 0, hidden, reusedReplyTokens = 0;
-    if (previous && !gemmaMedia.length && previous.decoder.histories[0].half === half && previous.decoder.fusePaged === fusePaged) {
+    if (previous && !gemmaMedia.length && previous.decoder.histories[0].half === half &&
+        previous.decoder.fusePaged === fusePaged && previous.decoder.fourQuery === fourQuery) {
         const length = Math.min(ids.length, previous.ids.length);
         let match = 0;
         while (match < length && ids[match] === previous.ids[match]) match++;
@@ -200,7 +202,8 @@ export async function generateGemma(kernels, model, {
     const draft = assistant ? createGemmaDecoder(kernels, assistant, shared) : null;
     const stats = draft ? { proposed: 0, accepted: 0, rollbacks: 0 } : null;
 
-    async function evaluate(tokens, first, stage, current, count, prefix) {
+    let tile, fourQueryBatches = 0;
+    async function evaluate(tokens, first, stage, current, count, prefix, queryTile) {
         signal?.throwIfAborted();
         // The paged suffix repeats these layouts on each decode step.
         if (stage === "decode") kernels.beginGemmaProjections?.();
@@ -218,12 +221,12 @@ export async function generateGemma(kernels, model, {
             signal?.throwIfAborted();
             onProgress?.({ stage, first: stage === "prefill" ? first + 1 : undefined,
                 current, total: count, layer, layers: model.layers.length });
-            const fused = textPrefill ? await decoder.prefillGroup?.(rows, layer, positions) : null;
+            const fused = textPrefill ? await decoder.prefillGroup?.(rows, layer, positions, queryTile) : null;
             if (fused) {
                 rows = fused.rows;
                 layer += fused.count;
             } else {
-                rows = await decoder.block(model.layers[layer], rows, layer, positions, vision, textPrefill);
+                rows = await decoder.block(model.layers[layer], rows, layer, positions, vision, textPrefill, queryTile);
                 layer++;
             }
         }
@@ -247,9 +250,23 @@ export async function generateGemma(kernels, model, {
         beginPrefill();
         while (position < ids.length) {
             const end = gemmaBatchEnd(position, ids.length, visionEnds, textBatch);
+            const eligible = fourQuery && end - position >= gemmaMinFusedRows;
+            if (eligible && tile === undefined) {
+                signal?.throwIfAborted();
+                try {
+                    tile = await kernels.gemmaQueryTile?.(half) ?? null;
+                } catch (error) {
+                    signal?.throwIfAborted();
+                    console.warn("Unable to compile Gemma four-query attention.", error);
+                    tile = null;
+                }
+                if (!tile) onOptimization?.("Four-query attention unavailable. Using standard prefill.");
+            }
+            const queryTile = eligible ? tile : null;
             let rows;
             try {
-                rows = await evaluate(ids.slice(position, end), position, "prefill", end, ids.length);
+                rows = await evaluate(ids.slice(position, end), position, "prefill", end, ids.length, undefined, queryTile);
+                if (queryTile) fourQueryBatches++;
             } catch (error) {
                 if (!(error instanceof WebGpuMemoryError) || end - position <= gemmaPrefillRows) throw error;
                 signal?.throwIfAborted();
@@ -450,6 +467,7 @@ export async function generateGemma(kernels, model, {
     }
     return { generated, reason, promptTokens: ids.length, ...(stats ? { mtp: stats } : {}),
         ...(reusedPromptTokens ? { reusedPromptTokens } : {}),
+        ...(fourQuery ? { fourQueryBatches } : {}),
         ...(fusePaged ? { pagedFusions: decoder.pagedFusions - priorFusions } : {}),
         ...(replyIds || keepEmptyThought ? { reusedReplyTokens, keepEmptyThought } : {}),
         ...(prefillKv?.uploadedBytes || prefillKv?.reusedBytes ? { prefillKv } : {}),

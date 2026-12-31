@@ -123,14 +123,28 @@ export function gemmaKvBytes(shape, tokens, batch, half = false) {
     }, 0);
 }
 
+// One optional pipeline handles fused rings and paged summaries. The module
+// is loaded only for a qualifying text batch. Builds are shared per device.
+export async function createGemmaQueryTile(device, half, profiler) {
+    const limits = device.limits;
+    if (!(limits.maxComputeInvocationsPerWorkgroup >= 128 && limits.maxComputeWorkgroupSizeX >= 128 &&
+        limits.maxComputeWorkgroupStorageSize >= 11 * 1024)) return null;
+    const shader = computeShader(device, "gemma4-query-tile");
+    const entry = "gemma_attend_four", constants = { kv_half: +half };
+    const pipeline = await shader.pipeline(entry, constants);
+    const begin = profiler ? (encoder) => profiler.begin(encoder, "attentionKv") : undefined;
+    const run = await shader.lazyVector(entry, constants, begin)();
+    return { pipeline, run };
+}
+
 export async function createGemmaAttention(device, signal, profiler) {
     const { lazyVector } = computeShader(device, "gemma4-attention");
     const formats = [];
     const begin = profiler ? (encoder) => profiler.begin(encoder, "attentionKv") : undefined;
-    return async (queries, history, ranges, wideText = false) => {
+    return async (queries, history, ranges, wideText = false, queryTile) => {
         const half = Boolean(history.half);
         const run = formats[+half] ??= pagedAttention(device, lazyVector, signal, half, begin);
-        return run(queries, history, ranges, wideText);
+        return run(queries, history, ranges, wideText, queryTile);
     };
 }
 
@@ -144,7 +158,7 @@ function pagedAttention(device, lazyVector, signal, half, begin) {
     const runWindow = lazyVector("gemma_attend_prefill", { ...constants, attention_page_rows: 0 }, begin);
     const runBatch = lazyVector("gemma_attend_batch", pageRows, begin);
     let batchLimit = Math.min(8, device.limits.maxComputeWorkgroupsPerDimension);
-    return async function attention(queries, history, ranges, wideText) {
+    return async function attention(queries, history, ranges, wideText, queryTile) {
         const { width, heads } = history, queryWidth = queries[0].length, qHeads = queryWidth / width;
         const stride = width + 2, slices = queries.length * qHeads;
         if (!Number.isInteger(qHeads) || qHeads % heads || width > 512) throw new Error("Invalid Gemma attention shape.");
@@ -158,6 +172,10 @@ function pagedAttention(device, lazyVector, signal, half, begin) {
             end = Math.max(end, high);
         }
         const prefill = parallelPrefill && queries.length >= 8 && end - first >= kvPageRows;
+        // Keep the existing page groups and CPU merge order even when the
+        // four-query kernel also serves short spans (fewer than 128 keys).
+        const tile = queries.length >= 8 && queryTile;
+        const workRows = tile ? Math.ceil(queries.length / 4) : queries.length;
         const wholeWindow = prefill && queries.length >= 16 && bindingLimit >= pageBatchBytes;
         const merged = new Float32Array(slices * stride);
         const pageBytes = kvPageRows * gemmaKvRowBytes(history);
@@ -185,6 +203,10 @@ function pagedAttention(device, lazyVector, signal, half, begin) {
                 merged[d] = a * merged[d] + b * partial[d];
             }
         }
+        function geometry(start) {
+            return tile ? Uint32Array.of(width, qHeads, heads, start, wholeWindow ? 0 : kvPageRows, 0)
+                : Uint32Array.of(width, qHeads, heads, start);
+        }
         async function attend(pages) {
             signal?.throwIfAborted();
             if (pages.length > 1 && batchLimit > 1) {
@@ -197,12 +219,11 @@ function pagedAttention(device, lazyVector, signal, half, begin) {
                 }
                 let partials;
                 try {
-                    const run = await (wholeWindow ? runWindow() : prefill ? runPrefill() : runBatch());
+                    const run = tile?.run ?? await (wholeWindow ? runWindow() : prefill ? runPrefill() : runBatch());
                     const start = pages[0][0];
                     signal?.throwIfAborted();
                     const summaries = wholeWindow ? 1 : pages.length;
-                    partials = await run(slab, input, Uint32Array.of(width, qHeads, heads, start),
-                        [qHeads, queries.length, summaries], merged.length * summaries);
+                    partials = await run(slab, input, geometry(start), [qHeads, workRows, summaries], merged.length * summaries);
                 } catch (error) {
                     if (!(error instanceof WebGpuMemoryError)) throw error;
                     console.warn("Not enough WebGPU memory for batched Gemma attention; processing one page at a time.", error);
@@ -216,9 +237,9 @@ function pagedAttention(device, lazyVector, signal, half, begin) {
             }
             for (const [start, kv] of pages) {
                 signal?.throwIfAborted();
-                const run = await (prefill ? runPrefill() : runSingle());
+                const run = tile?.run ?? await (prefill ? runPrefill() : runSingle());
                 signal?.throwIfAborted();
-                merge(await run(kv, input, Uint32Array.of(width, qHeads, heads, start), [qHeads, queries.length], merged.length));
+                merge(await run(kv, input, geometry(start), [qHeads, workRows], merged.length));
             }
         }
         let pages = [];

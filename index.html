@@ -203,6 +203,8 @@
               </select>
             </label>
             <p id="gemma-reply-hint">Text chat without an MTP assistant. Keeping empty thought markers changes the prompt and can change answers. It applies only with Thinking mode off. Check Diagnostics for reused reply tokens.</p>
+            <label class="inline"><input id="gemma-four-query" type="checkbox"> Four-query Gemma prefill (experimental)</label>
+            <p>Share keys and values across four prompt tokens in text chat without an MTP assistant. The first run can be slower. Switching modes prevents reuse of earlier KV checkpoints.</p>
             <label class="inline"><input id="gemma-wide-prefill" type="checkbox"> Widen Gemma prefill (experimental)</label>
             <p>For text chat without an MTP assistant. Try up to 192 rows when the GPU cache holds only part of the layer weights and a larger batch saves a pass. Uses more memory and can change rounding. Compare in Benchmark first.</p>
             <label class="inline"><input id="gemma-paged-fusion" type="checkbox"> Fuse paged Gemma layers (experimental)</label>
@@ -315,6 +317,7 @@
                   <option value="queue">Stream queue depth</option>
                   <option value="batch">Prefill batch size</option>
                   <option value="wide">Wide prefill</option>
+                  <option value="four-query">Four-query prefill</option>
                   <option value="partial">Partial GPU decode</option>
                   <option value="fusion">Paged layer fusion</option>
                   <option value="packed">Packed projections</option>

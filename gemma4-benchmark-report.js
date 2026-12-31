@@ -28,6 +28,7 @@ export function benchmarkVariants(experiment, rowLimit, intelFfn, wideRows = [])
             for (const rows of wideRows) variants.push({ id: "batch-" + rows, label: rows + " rows", rows });
         } else skipped.push("Wide prefill exceeds the device limit.");
     }
+    if (include("four-query")) variants.push({ id: "four-query", label: "Four queries", fourQuery: true });
     if (include("partial")) variants.push({ id: "partial-off", label: "Partial off", partial: false });
     if (include("fusion")) variants.push({ id: "fusion-on", label: "Paged fusion", pagedFusion: true });
     if (include("packed")) {
@@ -133,6 +134,7 @@ function caveats(variant, trials, baseline) {
     if ((variant.rows || variant.widePrefill) && trials.every((t) => baseline.some((b) => b.batches.join() === t.batches.join()))) {
         notes.push("Same batches");
     }
+    if (variant.fourQuery && !trials.some((t) => t.result.fourQueryBatches)) notes.push("Four-query attention inactive");
     if (variant.partial === false && !baseline.some((t) => t.result.partialSteps)) notes.push("No partial decode");
     if (variant.retainKv === false && !baseline.some((t) => t.result.prefillKv?.reusedBytes || t.result.decodeKv?.reusedBytes)) {
         notes.push("No baseline KV reuse");

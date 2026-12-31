@@ -491,6 +491,7 @@ async function runGeneration(device, files, options, selfTest, signal, session) 
     const stop = result.reason === "eos" ? "EOS" : "token limit";
     const summary = [
         ...(timings?.reports(result) ?? []),
+        ...(result.fourQueryBatches !== undefined ? [`Gemma four-query attention ran on ${result.fourQueryBatches} prefill batch(es).`] : []),
         ...(result.pagedFusions !== undefined ? [`Gemma paged fusion ran ${result.pagedFusions} times across prefill and decode.`] : []),
         ...reports,
         ...(visionTest ? [] : qwenTest ? [`${model.name} synthetic model passed (GDN, QSA, and ${ngramReads} sparse n-gram row reads).`]

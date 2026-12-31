@@ -230,19 +230,68 @@ test("paged fusion fallback after attention preserves KV and mode changes invali
     assert.equal(changed.pagedFusions, undefined);
 });
 
-test("disk checkpoints distinguish fusion mode for both KV precisions", async () => {
+test("four-query prefill is opt-in, skips short batches and never reaches decode", async () => {
+    const model = await fixture(), promptCache = {}, tile = {};
+    let builds = 0;
+    const calls = [];
+    const runtime = {
+        ...kernels, gemmaPrefillRows: 32,
+        gemmaQueryTile(half) { builds++; assert.equal(half, false); return tile; },
+        gemmaAttention(queries, history, ranges, wide, selected) {
+            calls.push([queries.length, selected === tile]);
+            return queries;
+        },
+    };
+    const run = (n, enabled) => {
+        calls.length = 0;
+        promptCache.tokenizer = { chat: () => ({ ids: Array(n).fill(275), embeddings: new Map(), visionEnds: new Map() }),
+            stop: () => false, bytes: () => new Uint8Array() };
+        return generateGemma(runtime, model, { messages: [], maxTokens: 2, gemmaFourQuery: enabled, promptCache });
+    };
+    const standard = await run(35);
+    assert.equal(standard.fourQueryBatches, undefined);
+    assert.equal(builds, 0);
+    assert.ok(calls.every(([, tiled]) => !tiled));
+    const active = await run(35, true);
+    assert.equal(active.reusedPromptTokens, undefined);
+    assert.equal(active.fourQueryBatches, 1);
+    assert.equal(builds, 1);
+    assert.deepEqual(calls, [[32, true], [32, true], [3, false], [3, false], [1, false], [1, false]]);
+    assert.equal((await run(35, true)).fourQueryBatches, 0);
+    assert.equal(builds, 1);
+    assert.equal((await run(35, false)).reusedPromptTokens, undefined);
+    assert.equal((await run(7, true)).fourQueryBatches, 0);
+    assert.equal(builds, 1);
+});
+
+test("unavailable four-query pipelines fall back once before any layer appends KV", async (t) => {
+    const model = await fixture(), messages = [{ role: "user", content: "hello ".repeat(24) }];
+    const warnings = [], notes = [];
+    t.mock.method(console, "warn", (...args) => warnings.push(args));
+    const promptCache = {};
+    const runtime = { ...kernels, gemmaQueryTile() { throw new Error("compile failed"); } };
+    const result = await generateGemma(runtime, model, { messages, maxTokens: 1, promptCache,
+        gemmaFourQuery: true, onOptimization: (message) => notes.push(message) });
+    assert.ok(result.promptTokens > 32);
+    assert.equal(result.fourQueryBatches, 0);
+    assert.equal(warnings.length, 1);
+    assert.equal(notes.length, 1);
+    assert.ok(promptCache.prefix.decoder.histories.every((h) => h.end === result.promptTokens));
+});
+
+test("disk checkpoints distinguish prefill and fusion modes for both KV precisions", async () => {
     const model = await fixture(), messages = [{ role: "user", content: "hello" }];
     for (const half of [false, true]) {
-        for (const fusion of [false, true]) {
+        for (const [fusion, tile] of [[false, false], [false, true], [true, false], [true, true]]) {
             const checkpoint = bindGemmaCheckpoint(directory(), key);
             const promptCache = {};
             const result = await generateGemma(kernels, model, {
-                messages, promptCache, maxTokens: 1, checkpoint, gemmaHalfKv: half, gemmaPagedFusion: fusion,
+                messages, promptCache, maxTokens: 1, checkpoint, gemmaHalfKv: half, gemmaPagedFusion: fusion, gemmaFourQuery: tile,
             });
-            for (const variant of [false, true]) {
-                const decoder = createGemmaDecoder(kernels, model, undefined, half, variant);
+            for (const [variant, fourQuery] of [[fusion, tile], [!fusion, tile], [fusion, !tile]]) {
+                const decoder = createGemmaDecoder(kernels, model, undefined, half, variant, fourQuery);
                 const restored = await checkpoint.read(model, promptCache.prefix.ids, decoder);
-                if (variant === fusion) assert.equal(restored.position, result.promptTokens);
+                if (variant === fusion && fourQuery === tile) assert.equal(restored.position, result.promptTokens);
                 else assert.equal(restored, null);
             }
         }

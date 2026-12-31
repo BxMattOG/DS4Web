@@ -10,13 +10,27 @@ test("the sweep changes one option at a time and skips unsupported comparisons",
     assert.deepEqual(skipped, []);
     assert.deepEqual(variants.map((v) => v.id), ["default", "stream-0", "stream-4", "stream-8", "queue-4", "queue-6", "batch-32",
         "batch-48", "batch-64", "wide-auto", "batch-128", "batch-160", "batch-192",
-        "partial-off", "fusion-on", "packed-4", "packed-8", "kv-off", "intel-off"]);
+        "four-query", "partial-off", "fusion-on", "packed-4", "packed-8", "kv-off", "intel-off"]);
     for (const variant of variants.slice(1)) assert.equal(Object.keys(variant).length, 3);
     const limited = benchmarkVariants("all", 32, false);
     assert.equal(limited.skipped.length, 5);
     assert.ok(limited.variants.every((v) => !v.rows && v.intelFfn === undefined));
     assert.throws(() => benchmarkVariants("intel", 96, false), /Xe-LPG/);
     assert.throws(() => benchmarkVariants("batch", 32, false), /device limit/);
+});
+
+test("four-query comparison reports whether any eligible prefill batch ran", () => {
+    const { variants } = benchmarkVariants("four-query", 96);
+    assert.deepEqual(variants.map((v) => v.fourQuery), [undefined, true]);
+    const trials = variants.map(({ id }) => ({
+        variant: id, turn: "opening", stage: "measured", rates: { prefillTps: 5 },
+        comparison: { idsMatch: true, maxAbsLogitDiff: 0, maxAbsHiddenDiff: 0 },
+        fresh: 48, cache: {}, optimizations: [], result: { generated: 8 }, phases: { prefill: {} },
+    }));
+    const notes = () => benchmarkSummary({ experiment: "four-query", variants, turns: [{ turn: "opening" }], trials })[1].notes;
+    assert.deepEqual(notes(), ["Four-query attention inactive"]);
+    trials[1].result.fourQueryBatches = 1;
+    assert.deepEqual(notes(), []);
 });
 
 test("queue sweep compares identical windows, aggregates phase peaks and warns about inactive controls", () => {

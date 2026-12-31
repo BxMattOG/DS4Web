@@ -549,12 +549,55 @@ JSON.stringify(opening)
 JSON.stringify([...opening.slice(0, 72), ...ids(156, 17)])
 ```
 
+#### Experimental four-query prefill
+
+The default [attention shader](../gemma4-attention.wgsl) already streams scores through an online softmax. Its prefill workgroup handles one query and one head. The [four-query shader](../gemma4-query-tile.wgsl) stages four queries for the same head and uses a four-component vector to share each K and V read. Each query keeps its own causal or sliding span, running maximum, denominator and weighted sum. Dot products keep the existing FP32 addition tree with two reduction barriers. Softmax updates stay in key order. No attention score matrix or extra persistent KV allocation is needed.
+
+This option applies to text batches of at least eight rows without an MTP assistant. It leaves the single-token decode kernels and weight placement unchanged. It uses 128 invocations and about 10.2 KiB of workgroup memory. Devices reporting less than 11 KiB or insufficient workgroup limits use standard attention. A failed shader build falls back before the batch modifies KV. The shader loads on the first eligible batch and shares one pipeline per KV precision between the following paths.
+
+- Fused layers read the sliding ring or global buffer and write normalized outputs in the existing layout.
+- Paged attention uses the same upload windows, summary layout and chronological host merge as before. Short histories below 128 keys also use the tiled shader when there are at least eight queries. The short-prompt comparison includes this scheduling change.
+
+The option defaults to off. Switching modes invalidates in-memory prompt reuse. Disk checkpoints distinguish the setting independently of KV precision and paged fusion. Use [Benchmark → Four-query prefill](BENCHMARK.md#testing-four-query-prefill) to measure the tradeoff on your device.
+
+**Synthetic measurements.** Chromium 156 on Linux with two CPUs and SwiftShader software WebGPU, compared with [af5752a](https://github.com/BxMattOG/DS4Web/commit/af5752a924cb2b47930d692c942e9e92de3dabb2). Both tables give warm median milliseconds (minimum–maximum) with balanced order, after one initial and one warm-up pass per setting. Negative changes indicate lower latency. These measurements do not establish throughput on a physical GPU.
+
+The isolated test used deterministic FP32 inputs already on the GPU, 16 query heads, sliding width 256 with eight KV heads or global width 512 with one KV head. It timed one layer including result mapping and copy. Paged cases return unnormalized summaries before the host merge.
+
+| Attention only | Baseline ms | Four queries ms | Change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Sliding, first 96 | 2,376.6 (2,231.6–2,623.5) | 1,097.7 (1,029.4–1,217.6) | -53.8% | 4/4 |
+| Global, first 96 | 2,695.1 (2,568.6–2,882.2) | 1,220.6 (1,086.5–1,570.2) | -54.7% | 4/4 |
+| Sliding, final 16 of 228 | 1,330.5 (1,285.3–1,390.4) | 461.6 (436.1–478.8) | -65.3% | 4/4 |
+| Global, final 16 of 228 | 1,556.2 (1,499.7–1,612.9) | 604.4 (577.6–632.0) | -61.2% | 4/4 |
+| Sliding, 9 across ring wrap | 3,155.5 (3,002.2–3,731.4) | 1,385.2 (1,304.6–1,481.3) | -56.1% | 4/4 |
+| Sliding, 13 across page boundary | 722.1 (693.6–822.6) | 375.2 (344.6–394.5) | -48.0% | 4/4 |
+| Global, 13 across page boundary | 876.0 (807.9–945.3) | 477.5 (464.0–535.3) | -45.5% | 4/4 |
+
+The generation test used the two-layer [synthetic GGUF](../gemma4-fixture.js), 32-wide embeddings, 64-wide FFN, Q4_0 projections, a tied Q8_0 head and a warm 4 MiB RAM cache. GPU weight limits were 6 KiB for one cached layer, 4 MiB for full residency or zero for paged. Both variants used a 512-byte tile limit and 1 KiB stream windows. The 76-token opening and 228-token follow-up with 72 reused tokens use the [same ID construction as wide prefill](#experimental-wide-prefill). The partial runs generated 12 tokens, the other cases eight. All used FP32 KV except the FP16 check. No measured turn read projection weights from the file.
+
+| Prefill in synthetic generation | Baseline ms | Four queries ms | Change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Partial, 76 tokens | 642.6 (585.7–685.2) | 580.1 (559.9–784.1) | -9.7% | 3/4 |
+| Partial, 228 tokens | 2,581.7 (2,444.2–2,665.7) | 1,408.5 (1,339.5–1,470.8) | -45.4% | 4/4 |
+| Full, 76 tokens | 778.9 (733.6–929.1) | 594.0 (505.7–681.5) | -23.7% | 4/4 |
+| Full, 228 tokens | 2,674.1 (2,541.1–2,849.3) | 1,460.5 (1,351.6–1,523.8) | -45.4% | 4/4 |
+| Paged, 193 tokens | 2,327.9 (2,244.4–2,541.0) | 1,803.8 (1,754.6–1,897.0) | -22.5% | 4/4 |
+| Partial, FP16 + paged fusion, 130 tokens | 1,610.7 (1,522.0–1,699.3) | 1,713.8 (1,118.1–2,309.6) | +6.4% | 1/2 |
+| FP16 + fusion repeat, 130 tokens | 1,481.4 (1,373.3–1,680.8) | 1,161.3 (1,037.0–1,327.7) | -21.6% | 4/4 |
+
+**First use and variability.** The first 76-token prefill rose from 2.05 to 3.36 seconds with partial residency and from 1.42 to 3.53 seconds with full residency. The subsequent first 228-token turn fell from 3.82 to 1.69 seconds and from 3.34 to 1.52 seconds respectively. Each cold result is one observation in fixed order with on-demand shader setup and initially empty weight caches. It cannot isolate compilation cost. The UI benchmark warms the weights before the experimental variant runs.
+
+The warm FP32 follow-up saved about 45% of prefill time with both cache sizes. Steady decode time on that turn changed by −2.0% with partial caching and +3.2% with full caching. The decode shaders are unchanged. A 131-token negative control with the option off recorded 1,514.2 ms on the baseline and 1,615.6 ms on the candidate (+6.7%, two warm pairs), despite identical dispatch counts and transfer sizes. A separate 33-token UI check was slower with the option enabled in one run. Small samples and software rendering limit the conclusions. With FP16 KV and paged fusion, the initial two warm pairs showed a 6.4% increase in median prefill time, including a large spike that also affected decode. A separate four-pair repeat showed a 21.6% decrease. Both runs appear in the table.
+
+All measured greedy IDs, prompt logits, observed vocabulary rows, prompt hidden states and live KV matched the baseline within each precision. The isolated FP32 tests matched exactly, as did checks with packed KV, uneven query counts, dissimilar masks and a 192-row batch. The [browser self-test](../gemma4-probe.js) exercises masked pages and partial residency. Test with the target GGUF on each GPU before considering a default change.
+
 ### 7. Further prefill work
 
 - Measure whether compiling [fused prefill pipelines](../flash-kernels.js) during the first weight loads can lower the first warm latency. Compare cold, first warm and later prompts separately. Skip compilation when the cache cannot hold a complete attention block.
 - Compare gathering embeddings from a fully resident tied output head against the batched file reader.
 - Measure whether caching complete **projection plans** saves additional work beyond the shared scales and projection tables. Invalidate bindings when a pooled buffer or weight changes.
-- For **attention**, [`attend_prefill`](../gemma4-attention.wgsl) scores four keys in parallel per query/head and reduces each dot product through workgroup barriers. Prototype sharing a KV tile across queries or grouped query heads. For eligible adapters compare subgroup reductions. Preserve Gemma's score convention, ordered masking, global K/V sharing and FP32 accumulation. Check error and greedy IDs at page and window boundaries.
+- Compare the four-query kernel with smaller tiles on adapters limited by workgroup memory. Measure first-use setup and warm prefill separately. Investigate sharing KV across grouped query heads in decode.
 
 ## Autoregressive decode
 

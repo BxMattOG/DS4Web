@@ -227,6 +227,7 @@ function gemmaOptions() {
     return {
         gemmaAssistantFile: byId("gemma-assistant").files[0],
         gemmaHalfKv: byId("gemma-half-kv").checked,
+        gemmaFourQuery: byId("gemma-four-query").checked,
         gemmaWidePrefill: byId("gemma-wide-prefill").checked,
         gemmaPagedFusion: byId("gemma-paged-fusion").checked,
         gemmaDiskKv: byId("gemma-kv").checked,
@@ -317,7 +318,7 @@ fileInput.addEventListener("change", () => {
 for (const id of ["gpu-weight-cache", "ram-weight-cache", "mistral-mtp", "gemma-assistant", "gemma-half-kv"]) {
     byId(id).addEventListener("change", releaseWarmChat);
 }
-for (const id of ["gemma-reply-kv", "gemma-paged-fusion"]) {
+for (const id of ["gemma-reply-kv", "gemma-paged-fusion", "gemma-four-query"]) {
     byId(id).addEventListener("change", () => warmChat?.worker.postMessage({ resetChat: true }));
 }
 function updateCheckpointOptions() {
