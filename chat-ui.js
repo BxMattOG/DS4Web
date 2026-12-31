@@ -59,9 +59,11 @@ function refreshModel() {
     const files = [...fileInput.files], name = byId("model-name");
     name.textContent = files.length === 1 ? files[0].name : files.length ? `${files.length} model files selected` : "No model selected";
     name.title = files.map(({ name }) => name).join("\n");
-    byId("model-action").hidden = !files.length && !empty.hidden;
-    byId("model-action").textContent = files.length ? "Change model" : "Choose model";
-    byId("choose-model").hidden = Boolean(files.length);
+    const action = byId("model-action");
+    action.hidden = !files.length && !empty.hidden;
+    action.querySelector("span").textContent = files.length ? "Change model" : "Choose model";
+    action.title = name.title;
+    for (const id of ["choose-model", "select-model", "drop-hint"]) byId(id).hidden = Boolean(files.length);
     byId("empty-title").textContent = files.length ? "Ready to chat" : "Load a local model";
     fileInput.setAttribute("aria-label", files.length ? "Change model weights" : "Choose model weights");
     byId("empty-hint").textContent = files.length ? "Send a message to start the conversation." :
@@ -248,16 +250,68 @@ function validSettings() {
 
 const theme = byId("theme-picker");
 const root = document.documentElement;
-const choices = theme.querySelectorAll("[data-mode]");
+const styles = theme.querySelectorAll("[data-style]");
+const modes = theme.querySelectorAll("[data-mode]");
+const sidebar = byId("workspace"), openSidebar = byId("open-sidebar"), closeSidebar = byId("close-sidebar");
+const themeButton = theme.querySelector("summary");
+const supportsDrawer = "popover" in sidebar && "popoverTargetElement" in openSidebar;
+const phone = matchMedia("(max-width: 760px)");
+
+function applyLayout() {
+    const modern = root.dataset.style === "chatgpt";
+    themeButton.setAttribute("aria-label", modern ? "Appearance" : "Change theme");
+    prompt.placeholder = modern ? "Ask anything" : "Type a message…";
+    // On narrow screens the native popover handles Escape and outside clicks.
+    const drawer = modern && phone.matches;
+    if (supportsDrawer) {
+        closeSidebar.autofocus = drawer;
+        sidebar.popover = drawer ? "auto" : null;
+        openSidebar.popoverTargetElement = drawer ? sidebar : null;
+    }
+    sidebar.hidden = drawer && !supportsDrawer;
+    theme.open = false;
+}
+applyLayout();
+phone.addEventListener("change", applyLayout);
+openSidebar.addEventListener("click", () => {
+    if (sidebar.popover) return;
+    sidebar.hidden = false;
+    closeSidebar.focus();
+});
+function hideSidebar() {
+    if (sidebar.popover) sidebar.hidePopover();
+    else sidebar.hidden = true;
+    openSidebar.focus();
+}
+closeSidebar.addEventListener("click", hideSidebar);
+sidebar.addEventListener("beforetoggle", (event) => {
+    if (event.target === sidebar && event.newState === "closed") theme.open = false;
+});
+sidebar.addEventListener("click", (event) => {
+    if (!phone.matches || root.dataset.style !== "chatgpt") return;
+    if (event.target.closest("[data-open], [data-benchmark], #new-chat")) hideSidebar();
+}, true);
+
 function markTheme() {
-    for (const button of choices) button.setAttribute("aria-pressed", String(button.dataset.mode === root.dataset.preference));
+    for (const button of modes) button.setAttribute("aria-pressed", String(button.dataset.mode === root.dataset.preference));
+    for (const button of styles) button.setAttribute("aria-pressed", String(button.dataset.style === root.dataset.style));
 }
 markTheme();
 function closeTheme() {
     theme.open = false;
-    theme.querySelector("summary").focus();
+    const collapsed = sidebar.hidden || (sidebar.popover && !sidebar.matches(":popover-open"));
+    (collapsed ? openSidebar : themeButton).focus();
 }
-for (const button of choices) button.addEventListener("click", () => {
+for (const button of styles) button.addEventListener("click", () => {
+    followConversation(() => {
+        root.dataset.style = button.dataset.style;
+        try { localStorage.setItem("ds4web-style", button.dataset.style); } catch {}
+        applyLayout();
+    });
+    markTheme();
+    closeTheme();
+});
+for (const button of modes) button.addEventListener("click", () => {
     root.dataset.preference = button.dataset.mode;
     try { localStorage.setItem("ds4web-theme", button.dataset.mode); } catch {}
     document.dispatchEvent(new Event("ds4theme"));
@@ -265,7 +319,10 @@ for (const button of choices) button.addEventListener("click", () => {
     closeTheme();
 });
 document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && theme.open) closeTheme();
+    if (event.key === "Escape" && theme.open) {
+        event.preventDefault();
+        closeTheme();
+    }
 });
 for (const event of ["pointerdown", "focusin"]) document.addEventListener(event, ({ target }) => {
     if (!theme.contains(target)) theme.open = false;
@@ -274,29 +331,35 @@ const gpu = byId("gpu-status");
 gpu.textContent = navigator.gpu ? "WebGPU detected" : "WebGPU unavailable";
 gpu.classList.toggle("unavailable", !navigator.gpu);
 
-for (const button of [byId("choose-model"), byId("model-action")]) {
+for (const button of [byId("choose-model"), byId("select-model"), byId("model-action")]) {
     button.addEventListener("click", () => fileInput.click());
 }
 // File picks and drops use the same change handlers, including cache invalidation.
+const chat = conversation.closest(".chat");
+function dropRegion() {
+    return root.dataset.style === "chatgpt" ? chat : conversation;
+}
 function canDrop() {
     return !active && !empty.hidden && !document.querySelector("dialog[open]");
 }
 document.addEventListener("dragover", (event) => {
     if (!event.dataTransfer.types.includes("Files") || event.target.matches('input[type="file"]')) return;
     event.preventDefault();
-    const allowed = canDrop() && conversation.contains(event.target);
+    const region = dropRegion(), allowed = canDrop() && region.contains(event.target);
     event.dataTransfer.dropEffect = allowed ? "copy" : "none";
-    conversation.classList.toggle("drop-target", allowed);
+    region.classList.toggle("drop-target", allowed);
 });
-conversation.addEventListener("dragleave", (event) => {
-    if (!conversation.contains(event.relatedTarget)) conversation.classList.remove("drop-target");
+chat.addEventListener("dragleave", (event) => {
+    const region = dropRegion();
+    if (!region.contains(event.relatedTarget)) region.classList.remove("drop-target");
 });
 document.addEventListener("drop", (event) => {
-    conversation.classList.remove("drop-target");
+    const region = dropRegion();
+    region.classList.remove("drop-target");
     const { files } = event.dataTransfer;
     if (!files.length || event.target.matches('input[type="file"]')) return;
     event.preventDefault();
-    if (!canDrop() || !conversation.contains(event.target)) return;
+    if (!canDrop() || !region.contains(event.target)) return;
     if (![...files].every((file) => /\.(gguf|part[12])$/i.test(file.name))) {
         brief("Drop GGUF model files here. Use Attach for images, audio or video.");
         return;

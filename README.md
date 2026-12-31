@@ -7,9 +7,11 @@ Run **Gemma 4 12B Unified** from local GGUF files in a browser. DS4Web reads mod
 [Benchmark mode](docs/BENCHMARK.md) · [Performance review](docs/PERFORMANCE.md) · [Local text API](docs/API.md) · [Contributing and adding models](CONTRIBUTING.md)
 
 <details>
-<summary>Preview the chat interface</summary>
+<summary>Preview the Classic and ChatGPT styles</summary>
 
-![DS4Web with its local model picker, chat composer and top navigation](docs/chat.png)
+![Classic, the default DS4Web layout with pixel art and top navigation](docs/chat.png)
+
+![ChatGPT style with a collapsible sidebar and a centered local model picker and composer](docs/chatgpt.png)
 
 </details>
 
@@ -29,9 +31,13 @@ Open [http://127.0.0.1:8767/](http://127.0.0.1:8767/). Use `npm start -- 9000` t
 2. Drop the language GGUF into the empty chat or use **Choose model**. For a sharded model, select all GGUF shards from the same export together. Keep optional projector and assistant files separate.
 3. Start with a short text prompt and the defaults of 128 new tokens and temperature 0. Press **Enter** to send or **Shift+Enter** for a newline.
 4. Open **Diagnostics** after generation for prefill rate, worker time to first token, decode rate, weight sources and the selected decode path. Try a follow-up to see how much of the prompt was reused.
-5. Open **Benchmark** in the top bar or **Diagnostics → Benchmark Gemma 4** to [compare one optimization at a time](docs/BENCHMARK.md). Replay prompts or exact token IDs, check the medians and greedy output, and export JSON. With a partial GPU cache, try [Stream queue depth](docs/BENCHMARK.md#testing-stream-queue-depth) to measure upload waits and throughput. Choose **12B projection test** to run [full-size layers with generated weights](docs/BENCHMARK.md#full-size-projection-tests) without a GGUF. For a separate diagnostic run, enable [GPU and host profiling](docs/BENCHMARK.md#gpu-and-host-profiling).
+5. Open **Benchmark** in the top bar or sidebar, or use **Diagnostics → Benchmark Gemma 4** to [compare one optimization at a time](docs/BENCHMARK.md). Replay prompts or exact token IDs, check the medians and greedy output, and export JSON. With a partial GPU cache, try [Stream queue depth](docs/BENCHMARK.md#testing-stream-queue-depth) to measure upload waits and throughput. Choose **12B projection test** to run [full-size layers with generated weights](docs/BENCHMARK.md#full-size-projection-tests) without a GGUF. For a separate diagnostic run, enable [GPU and host profiling](docs/BENCHMARK.md#gpu-and-host-profiling).
 
-The sun or moon in the top bar opens the theme menu. **System** follows your device. **Light** and **Dark** override it. The browser remembers the theme locally when storage is available.
+### Appearance
+
+**Classic** is the default. Select the sun or moon in the top bar and choose **ChatGPT** for a collapsible sidebar and a centered composer. Use **+** to attach media and the arrow to send. To switch back, open **Appearance → Classic** in the sidebar. On phones, tap the menu at the top left to open it.
+
+Both styles support **System**, **Light** and **Dark**. System follows your device. The browser remembers style and color separately when local storage is available. You can switch during a reply without losing the model, draft or conversation. Both styles run locally.
 
 ## Experimental reuse of Gemma replies
 

@@ -13,7 +13,7 @@ npm start
 
 - **Node** covers GGUF parsing, tokenizer behavior, sampling, cache accounting, KV history, the API protocol and reduced model logic. It does not execute WGSL.
 - **Browser** runs under **Diagnostics → Synthetic self-tests**. Start with **Run self-test** for Q8_0 and **Run Gemma 4 self-test** for the supported model. Run family-specific tests for changes to shared code. Record the browser, adapter and whether it is a software fallback.
-- **Interface** changes should be checked at desktop and phone widths in light and dark mode. Try picking and dropping GGUF files, a long filename, keyboard navigation, clearing a draft with **New chat** and opening **Benchmark** from both entry points. Run a synthetic benchmark and check that only wide result tables scroll horizontally.
+- **Interface** changes should be checked in Classic and ChatGPT styles at desktop and phone widths in light and dark mode. Switch styles with a draft open, then reload to check the saved appearance. Try picking and dropping GGUF files, a long filename, keyboard navigation, clearing a draft with **New chat** and opening **Benchmark** from both entry points. Run a synthetic benchmark and check that only wide result tables scroll horizontally.
 - **Real weights** are necessary to establish model compatibility and throughput. Keep them outside version control. Follow the [measurement guide](docs/PERFORMANCE.md#measure-on-your-device) for performance changes.
 
 Benchmark every performance change against its base commit. Record the browser, adapter, quantization, shapes, batch sizes and cache state. Report cold and warm runs separately, include medians, ranges and any regressions, and verify outputs. Distinguish kernel timings from generation throughput. For embedding reads use the [embedding benchmark](docs/PERFORMANCE.md#5-batch-embedding-reads). For packed projections use the [feed-forward benchmark](docs/PERFORMANCE.md#4-packed-feed-forward-projections).
@@ -24,7 +24,7 @@ The checked-in [Flash reference data](flash-reference.json) is sufficient for no
 
 | Area | Entry points |
 | --- | --- |
-| Page, selection and session lifetime | [index.html](index.html), [chat.css](chat.css), [chat-ui.js](chat-ui.js), [probe-worker.js](probe-worker.js) |
+| Page, selection and session lifetime | [index.html](index.html), [chat.css](chat.css), [chatgpt.css](chatgpt.css), [chat-ui.js](chat-ui.js), [probe-worker.js](probe-worker.js) |
 | GGUF directory and range reads | [gguf.js](gguf.js), [flash-weights.js](flash-weights.js), [weight-layout.js](weight-layout.js) |
 | Memory budgets and tile residency | [weight-cache.js](weight-cache.js), [gemma4-stream.js](gemma4-stream.js), [gpu-dispatch.js](gpu-dispatch.js) |
 | Gemma binding and prompt formatting | [gemma4-weights.js](gemma4-weights.js), [gemma4-tokenizer.js](gemma4-tokenizer.js) |
