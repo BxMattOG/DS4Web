@@ -1,3 +1,4 @@
+import { createGemmaQueryTile } from "./gemma4-attention.js";
 import { gemmaKvRowBytes, gemmaKvView } from "./gemma4-kv-format.js";
 import { createGemmaRotationBuffers } from "./gemma4-rope.js";
 import { createGemmaParameters, gemmaShaders } from "./gemma4-setup.js";
@@ -296,6 +297,7 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
     return {
         matvecBatch,
         gemmaSetupStats: parameters.stats,
+        gemmaQueryTile: (half) => createGemmaQueryTile(device, half, gemmaBenchmark?.profiler),
         beginGemmaProjections() {
             if (weightCache) gemmaPipelines.projectionCache ??= createGemmaProjectionCache(device);
         },
@@ -518,7 +520,9 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
             4: q, 5: k, 6: v, 7: scales, 8: phaseBuffer(rotation), 9: query, 10: kv.buffer,
             11: fixed.uniform(Uint32Array.of(width, qHeads, heads, window)),
             12: upload(Uint32Array.of(end, kv.slot, 0, 0), uniform) }, qHeads + 2 * heads, batch);
-        run(pass, attend, [kv.buffer, query, mix, upload(Uint32Array.of(width, qHeads, heads, kv.base), uniform)], qHeads, batch);
+        const dims = options.queryTile ? Uint32Array.of(width, qHeads, heads, kv.base, 0, 1)
+            : Uint32Array.of(width, qHeads, heads, kv.base);
+        run(pass, attend, [kv.buffer, query, mix, upload(dims, uniform)], qHeads, options.queryTile ? Math.ceil(batch / 4) : batch);
         if (profile) pass = profile.begin(encoder, "attentionOutput", pass);
         project(attentionOut, mix, projected);
         if (layer) {
@@ -727,7 +731,7 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
         const [writeQkv, attend, [rotation, qNorm, kNorm, postAttn, ffnScale, postFfn, [factor]], layer, attnScale] =
             await Promise.all([
                 pipeline("resident", "gemma_prefill_qkv", constants),
-                pipeline("attention", "gemma_attend_prefill_resident", constants),
+                options.queryTile?.pipeline ?? pipeline("attention", "gemma_attend_prefill_resident", constants),
                 options.parameters,
                 fullLayer ? Promise.all([
                     pipeline("resident", "gemma_prefill_norm"),
@@ -737,7 +741,7 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
                 ]) : null,
                 options.attnScale,
             ]);
-        return { owner: options.owner, writeQkv, attend, rotation, qNorm, kNorm, epsilon: options.epsilon, layer: layer && {
+        return { owner: options.owner, writeQkv, attend, queryTile: options.queryTile, rotation, qNorm, kNorm, epsilon: options.epsilon, layer: layer && {
             norm: layer[0], residual: layer[1], gelu: layer[2], packedGateUp: layer[3], attnScale, postAttn, ffnScale, postFfn, factor,
         } };
     }

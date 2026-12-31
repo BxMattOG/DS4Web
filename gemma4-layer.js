@@ -85,7 +85,7 @@ export function gemmaLayerTensors(layer, local) {
         "ffn_gate", "ffn_up", "ffn_down"].map((name) => layer.tensor(name));
 }
 
-export function createGemmaDecoder(kernels, model, targetHistory, half = false, fusePaged = false) {
+export function createGemmaDecoder(kernels, model, targetHistory, half = false, fusePaged = false, fourQuery = false) {
     let pagedFusions = 0;
     const { shape, head } = model, { embedding, epsilon, widths, sliding } = shape;
     const histories = sliding.map((local) => targetHistory
@@ -113,14 +113,14 @@ export function createGemmaDecoder(kernels, model, targetHistory, half = false, 
         }
     }
 
-    async function prefillGroup(rows, start, positions) {
+    async function prefillGroup(rows, start, positions, queryTile) {
         if (rows.length < gemmaMinFusedRows) return null;
         const layers = [];
         for (let index = start; index < Math.min(start + 4, model.layers.length); index++) {
             const layer = model.layers[index], history = histories[index], local = sliding[index];
             if (!positions.every((position, i) => position === history.end + i)) break;
             const tensors = gemmaLayerTensors(layer, local);
-            layers.push({ tensors, history, prepare: () => ({ owner: layer, epsilon, parameters: layerParameters(layer, local, positions),
+            layers.push({ tensors, history, prepare: () => ({ owner: layer, epsilon, queryTile, parameters: layerParameters(layer, local, positions),
                 attnScale: layer.vector("attn_norm") }) });
         }
         if (layers.length < 2) return null;
@@ -130,7 +130,7 @@ export function createGemmaDecoder(kernels, model, targetHistory, half = false, 
         return { count: result.kv.length, rows: result.output };
     }
 
-    async function block(layer, rows, index, positions, visionEnds, textPrefill = false) {
+    async function block(layer, rows, index, positions, visionEnds, textPrefill = false, queryTile) {
         const local = sliding[index], width = widths[+local], history = histories[index];
         const project = (id, x) => kernels.gemmaMatvec(layer.tensor(id), x);
         const attnScale = await layer.vector("attn_norm");
@@ -150,7 +150,7 @@ export function createGemmaDecoder(kernels, model, targetHistory, half = false, 
         let projected, fullLayer = false;
         if (textPrefill && !targetHistory && rows.length >= gemmaMinFusedRows && (kernels.gemmaPrefillLayer || kernels.gemmaPrefillAttention) &&
             positions.every((position, i) => position === history.end + i)) {
-            const tensors = [...qkv, layer.tensor("attn_output")], options = { owner: layer, history, parameters, epsilon, attnScale };
+            const tensors = [...qkv, layer.tensor("attn_output")], options = { owner: layer, history, parameters, epsilon, attnScale, queryTile };
             const residentPrefill = async () => {
                 if (kernels.gemmaPrefillLayer) {
                     const ffn = ["ffn_gate", "ffn_up", "ffn_down"].map((name) => layer.tensor(name));
@@ -182,7 +182,7 @@ export function createGemmaDecoder(kernels, model, targetHistory, half = false, 
             const ranges = positions.map((pos) => targetHistory
                 ? [Math.max(0, local ? history.end - shape.window : 0), history.end]
                 : gemmaAttentionBounds(pos, history.window, visionEnds?.get(pos) ?? pos + 1));
-            mixed = await kernels.gemmaAttention(queries, history, ranges, textPrefill && rows.length > gemmaTextBatch);
+            mixed = await kernels.gemmaAttention(queries, history, ranges, textPrefill && rows.length > gemmaTextBatch, queryTile);
         }
         const [, , , postAttn, ffnScale, postFfn, [factor]] = await parameters;
         if (mixed && fusePaged && kernels.gemmaPagedFfn) {
@@ -210,7 +210,7 @@ export function createGemmaDecoder(kernels, model, targetHistory, half = false, 
         return down.map((x, i) => add(residuals[i], rms(x, postFfn, epsilon)).map((value) => value * factor));
     }
     return {
-        fusePaged, get pagedFusions() { return pagedFusions; },
+        fourQuery, fusePaged, get pagedFusions() { return pagedFusions; },
         histories, block, prefillGroup: !targetHistory && kernels.gemmaPrefillLayers ? prefillGroup : null,
         async begin(id, media) {
             if (media) {

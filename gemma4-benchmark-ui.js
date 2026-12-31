@@ -4,6 +4,7 @@ const hints = {
     stream: "Compare the default 16 MiB stream window with 4 MiB, 8 MiB and streaming off. Use a GPU cache smaller than the model.",
     queue: "Compare 2, 4 and 6 weight windows in flight using two buffers. Use RAM weights or a partial GPU cache. Peak counts live GPU buffers. Check elapsed time as well as waits.",
     wide: "Compare adaptive prefill with fixed caps of up to 128, 160 and 192 rows. Use a partial GPU cache and more than 96 new tokens. Peak shows the size of live GPU buffers during prefill.",
+    "four-query": "Share keys and values across four queries in text prefill. Use at least eight fresh tokens. Compare warm prefill time and output agreement. The first run includes shader setup.",
     batch: "Compare 32, 48, 64 and 96 rows where supported. Use at least 96 new tokens to exercise all sizes.",
     partial: "Disable partial GPU decode while keeping the weight cache. Full GPU decode stays enabled.",
     fusion: "Keep the attention output and feed-forward block on the GPU for paged layers. Compare prefill and decode readbacks with a partial or zero GPU weight cache.",

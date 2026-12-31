@@ -390,6 +390,16 @@ export async function runGemmaProbe(device, signal) {
             maxError(await gpu.gemmaAttention(queries.slice(0, 1), h, spans.slice(0, 1)), expected.slice(0, 1)),
             maxError(await gpu.gemmaAttention(queries.slice(0, 8), h, spans), expected.slice(0, 8)),
             maxError(await gpu.gemmaAttention(queries, h, ranges), expected));
+        const tile = await gpu.gemmaQueryTile(half);
+        if (tile) {
+            let tiledError = 0;
+            for (const n of [11, 16]) {
+                const actual = await gpu.gemmaAttention(queries.slice(0, n), h, ranges.slice(0, n), false, tile);
+                tiledError = Math.max(tiledError, maxError(actual, expected.slice(0, n)));
+            }
+            if (!(tiledError < 2e-6)) throw new Error(`Four-query paged attention differs from scalar softmax: ${tiledError}.`);
+            reports.push(`FP${half ? 16 : 32} four-query attention matched masked pages and uneven tails.`);
+        }
         if (!(error < 2e-6)) throw new Error(`Gemma paged GQA differs from a full scalar softmax: ${error}.`);
         reports.push(`FP${half ? 16 : 32} paged attention matched scalar softmax across partial, masked and multi-batch pages (max error ${error.toExponential(2)}).`);
     }
@@ -440,13 +450,13 @@ export async function runGemmaProbe(device, signal) {
     const partial = await createFlashKernels(device, signal, smallCache);
     partial.gemmaAttention = gpu.gemmaAttention;
     const longPrompt = [{ role: "user", content: "hello ".repeat(52) }];
-    async function capture(kernels, gemmaPagedFusion = false) {
+    async function capture(kernels, gemmaPagedFusion = false, gemmaFourQuery = false) {
         const scores = [], promptCache = {};
         const result = await run({ ...kernels, async gemmaMatvec(tensor, rows) {
             const out = await kernels.gemmaMatvec(tensor, rows);
             if (tensor === output) scores.push(out[0].slice());
             return out;
-        } }, { messages: longPrompt, promptCache, gemmaPagedFusion });
+        } }, { messages: longPrompt, promptCache, gemmaPagedFusion, gemmaFourQuery });
         const kv = promptCache.prefix.decoder.histories.flatMap((h) =>
             [...h.range(result.promptTokens, h.end)].map(([, values]) => values));
         return { result, scores, kv, promptCache };
@@ -457,6 +467,14 @@ export async function runGemmaProbe(device, signal) {
         hybrid.result.tokenIds !== reference.result.tokenIds || !(partialError < 2e-5)) {
         throw new Error(`Partial Gemma decode changed tokens, scores or KV (max error ${partialError}).`);
     }
+    const tiled = await capture(partial, false, true);
+    const tileError = Math.max(maxError(tiled.scores, hybrid.scores), maxError(tiled.kv, hybrid.kv));
+    if (tiled.result.tokenIds !== hybrid.result.tokenIds || !(tileError < 2e-5)) {
+        throw new Error(`Four-query Gemma prefill changed scores, tokens or KV: ${tileError}.`);
+    }
+    reports.push(tiled.result.fourQueryBatches
+        ? `Four-query prefill matched partial decode scores, tokens and KV (max error ${tileError.toExponential(2)}).`
+        : "Four-query prefill unavailable on this adapter.");
     const paged = await capture(partial, true);
     const fusionError = Math.max(maxError(paged.scores, reference.scores), maxError(paged.kv, reference.kv));
     if (paged.result.partialLayers !== 1 || !(paged.result.pagedFusions > paged.result.partialSteps) ||

@@ -165,6 +165,43 @@ test("portable and tiled prefill allow 96 rows only within WebGPU limits", async
     }
 });
 
+test("four-query attention is lazy, respects limits and shares its pipeline across page shapes", async (t) => {
+    for (const limits of [{ maxComputeInvocationsPerWorkgroup: 64 }, { maxComputeWorkgroupSizeX: 64 },
+        { maxComputeWorkgroupStorageSize: 8192 }]) {
+        const { kernels, modules } = await fixture(t, { limits });
+        assert.equal(await kernels.gemmaQueryTile(false), null);
+        assert.deepEqual(modules, []);
+    }
+    const { device, kernels, builds, calls, modules } = await fixture(t);
+    const attention = await createGemmaAttention(device);
+    assert.deepEqual(modules, []);
+    const create = device.createBuffer;
+    device.createBuffer = (options) => {
+        const buffer = create(options);
+        if (options.usage & GPUBufferUsage.MAP_READ) new Float32Array(buffer.data).fill(1);
+        return buffer;
+    };
+    const history = createGemmaHistory(16, 1, 0);
+    history.restore(0, new Float32Array(170 * history.stride), 170);
+    const tile = await kernels.gemmaQueryTile(false);
+    assert.equal((await kernels.gemmaQueryTile(false)).pipeline, tile.pipeline);
+    assert.deepEqual(modules, ["gemma4-query-tile.wgsl"]);
+    for (const [n, end, pageRows] of [[8, 8, 128], [11, 170, 128], [16, 170, 0], [17, 170, 0]]) {
+        const queries = Array(n).fill(new Float32Array(32));
+        const result = await attention(queries, history, queries.map((_, i) => [0, end - n + i + 1]), false, tile);
+        assert.equal(result.length, n);
+        const { name, x, y, resources } = calls.pop();
+        assert.equal(name, "gemma_attend_four");
+        assert.deepEqual([x, y], [2, Math.ceil(n / 4)]);
+        assert.deepEqual([...new Uint32Array(resources[3].buffer.data)], [16, 2, 1, 0, pageRows, 0]);
+    }
+    assert.deepEqual(builds, ["gemma_attend_four"]);
+    await attention([new Float32Array(32)], history, [[0, 1]], false, tile);
+    assert.equal(calls.pop().name, "gemma_attend");
+    await attention(input(8), history, Array(8).fill([0, 8]));
+    assert.equal(calls.pop().name, "gemma_attend");
+});
+
 test("192 global queries can share an eight-page readback within device binding limits", async (t) => {
     const { device, calls, buffers } = await fixture(t, { limits: { maxStorageBufferBindingSize: 16 * 1024 ** 2 } });
     const create = device.createBuffer;

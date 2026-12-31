@@ -23,6 +23,7 @@ Start with a single comparison. With three repetitions and two turns, the stream
 | Does removing a readback per paged layer help? | **Paged layer fusion** compares the default with [experimental GPU normalization and residuals](PERFORMANCE.md#experimental-paged-layer-fusion). Use synthetic partial or a GGUF with a limited GPU cache. | Compare prefill and decode readbacks, throughput, greedy IDs and logit differences. A fully resident warm turn may have no eligible layers. |
 | Why does prefill slow down on a fully cached integrated GPU? | **Prefill batch size** compares 32, 48, 64 and 96 rows within device limits. Try at least 96 fresh tokens and a longer prompt. | Check actual batches, prefill uploads, submissions and throughput. Short suffixes can produce identical batches. |
 | Can larger batches cut weight uploads? | **Wide prefill** compares the default, [adaptive batching](PERFORMANCE.md#experimental-wide-prefill) and supported fixed caps of 128, 160 and 192. Try 156 fresh tokens with a partial GPU cache. | Check prefill time, peak live buffer sizes, streamed bytes, readbacks and output agreement. **Same batches** means the setting did not change the split. |
+| Can four prompt tokens share attention reads? | **Four-query prefill** compares the default with shared KV reads in resident and paged text prefill. Use eight or more fresh tokens. | Check prefill time, first-token latency, greedy IDs and logit differences. **Four-query attention inactive** means none of the measured batches used the new shader. |
 | Which projection path wins? | **Packed projections** compares the automatic path with portable four- and eight-row kernels. | Check prefill projection counts. Both portable variants bypass subgroup tiling. Batches below eight rows keep the short kernel and single-token decode stays unchanged. |
 | Does GPU KV reuse help? | **GPU KV reuse** disables retained prefill KV and its handoff to decode together. | Check KV reuse and upload bytes, prefill time and the second-token gap. In-memory prompt prefix reuse remains enabled. |
 | Does the combined FFN projection help Intel Xe-LPG? | **Intel Xe-LPG FFN** disables the combined gate and up kernel on eligible devices. | Look for `intelGateUp` in the default prefill counters. Only eligible Q4_0 layers use this kernel. |
@@ -40,6 +41,12 @@ Chat allows two weight windows in flight. **Stream queue depth** compares this d
 The table reports median counts for each turn or projection. A **fence** requests notification when the GPU has finished the work submitted so far. A **wait** occurs only when the worker reaches the limit while a fence is still pending. Fewer waits can shift the delay to the final readback. Inspect wall time before drawing conclusions.
 
 **Peak** is the median peak size of live GPU buffers across the whole turn or projection. Queued browser copies and driver memory are outside this count. With 16 MiB windows, two buffers hold up to 32 MiB at every depth, while pending uploads in a stream can represent up to 32, 64 or 96 MiB of data. Stop if memory pressure changes the cache budget.
+
+### Testing four-query prefill
+
+Select **Four-query prefill** under **Compare with default**. Replay the same opening and follow-up with FP32 KV and fixed cache budgets. Use a short opening and a longer prompt, including at least one batch that crosses a 128-row KV page. Compare a partial cache with one that fits all weights. The setting is independent of chat and does not change the prompt batch cap.
+
+Check `result.fourQueryBatches` in the JSON for the number of completed batches that used the shader. An exact prefix hit can leave no work. A tail below eight rows stays on the standard path. With profiling enabled, compare `attentionKv` times alongside whole-turn latency. The first tiled warm-up includes pipeline setup and normally has warm weights. To compare cold starts, use separate fresh chat sessions with the setting off and on. See the [synthetic results](PERFORMANCE.md#experimental-four-query-prefill) for limitations.
 
 ### Testing wide prefill
 
