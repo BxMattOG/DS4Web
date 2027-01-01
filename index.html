@@ -354,6 +354,7 @@
                   <option value="batch">Prefill batch size</option>
                   <option value="wide">Wide prefill</option>
                   <option value="four-query">Four-query prefill</option>
+                  <option value="decode-tiles">Decode attention threshold</option>
                   <option value="partial">Partial GPU decode</option>
                   <option value="fusion">Paged layer fusion</option>
                   <option value="packed">Packed projections</option>
@@ -451,6 +452,19 @@
           <p class="quiet" id="benchmark-micro-help" hidden>Medians exclude startup and warm-up. Wall time includes transfers and output mapping. Max Δ compares every output value with the warmed default. Rows/s measures an isolated operation.</p>
           <p class="quiet" id="benchmark-chat-help">Medians exclude startup and warm-up. Percentages show changes from the default for each turn. Higher tok/s and lower ms are better. Steady decode starts at token two. Gap measures the delay from token one to two. Logit differences use the first output distribution.</p>
           <div class="quiet" id="benchmark-notes"></div>
+          <details id="benchmark-decode-windows" hidden open>
+            <summary>Decode by context position</summary>
+            <div class="stack">
+              <p class="quiet">Median ms per token at matching KV positions. Lower is faster. Greedy pairs share one interval. The first submission and pairs crossing a boundary are excluded. Dashes indicate no comparable samples.</p>
+              <div class="table-wrap" tabindex="0" role="region" aria-label="Decode latency by context position">
+                <table>
+                  <thead><tr><th>Setting</th><th>32–63</th><th>64–95</th><th>96–127</th><th>128–159</th></tr></thead>
+                  <tbody id="benchmark-decode-body"></tbody>
+                </table>
+              </div>
+              <p class="quiet">The main table compares prompt logits before decode. Use greedy IDs to check generated output.</p>
+            </div>
+          </details>
           <details id="benchmark-breakdown" hidden open>
             <summary>Timing breakdown</summary>
             <div class="stack">

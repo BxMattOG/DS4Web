@@ -1,4 +1,6 @@
 // Shared by the worker, the diagnostics view and model-free tests.
+import { decodeTileRows, decodeTileThreshold, earlierDecodeThresholds } from "./gemma4-decode-tiles.js";
+
 const MiB = 1024 ** 2;
 
 export function benchmarkVariants(experiment, rowLimit, intelFfn, wideRows = []) {
@@ -29,6 +31,12 @@ export function benchmarkVariants(experiment, rowLimit, intelFfn, wideRows = [])
         } else skipped.push("Wide prefill exceeds the device limit.");
     }
     if (include("four-query")) variants.push({ id: "four-query", label: "Four queries", fourQuery: true });
+    if (include("decode-tiles")) {
+        if (experiment === "decode-tiles") variants[0].label = "Default (" + decodeTileThreshold + ")";
+        for (const threshold of earlierDecodeThresholds) {
+            variants.push({ id: "decode-" + threshold, label: "Tile at " + threshold, decodeTileThreshold: threshold });
+        }
+    }
     if (include("partial")) variants.push({ id: "partial-off", label: "Partial off", partial: false });
     if (include("fusion")) variants.push({ id: "fusion-on", label: "Paged fusion", pagedFusion: true });
     if (include("packed")) {
@@ -135,6 +143,11 @@ function caveats(variant, trials, baseline) {
         notes.push("Same batches");
     }
     if (variant.fourQuery && !trials.some((t) => t.result.fourQueryBatches)) notes.push("Four-query attention inactive");
+    if (variant.decodeTileThreshold) {
+        const active = trials.filter((t) => t.result.earlyTileSteps > 0).length;
+        if (!active) notes.push("No earlier tiled steps");
+        else if (active < trials.length) notes.push("Earlier tiling inactive in some runs");
+    }
     if (variant.partial === false && !baseline.some((t) => t.result.partialSteps)) notes.push("No partial decode");
     if (variant.retainKv === false && !baseline.some((t) => t.result.prefillKv?.reusedBytes || t.result.decodeKv?.reusedBytes)) {
         notes.push("No baseline KV reuse");
@@ -231,6 +244,48 @@ function projectionSummary({ variants, trials }) {
     return rows;
 }
 
+// The first output comes from prefill. The first resident submission includes
+// setup. Skip both, and time a greedy pair as a unit (one GPU readback).
+export function decodeWindows({ tokenMs, result, decodeMode, comparison }) {
+    if (!["full", "partial"].includes(decodeMode) || !comparison?.idsMatch) return {};
+    const size = result.residentPairs ? 2 : 1;
+    const end = size === 2 ? Math.min(tokenMs.length - 1, 2 * result.residentPairs) : tokenMs.length - 1;
+    const windows = {};
+    for (let i = size; i + size <= end; i += size) {
+        const pos = result.promptTokens + i;
+        const band = Math.floor(pos / decodeTileRows) * decodeTileRows;
+        // Never split the time of a pair between two position ranges.
+        if (pos + size > band + decodeTileRows || band < decodeTileRows || band > decodeTileThreshold) continue;
+        const sample = windows[band] ??= { first: pos, size, intervals: [] };
+        sample.last = pos + size - 1;
+        sample.intervals.push((tokenMs[i + size] - tokenMs[i]) / size);
+    }
+    return windows;
+}
+
+function windowSummary(group, baseline) {
+    if (!baseline.length || [...group, ...baseline].some((t) => t.decodeMode !== baseline[0].decodeMode ||
+        t.residentLayers !== baseline[0].residentLayers || t.result.residentKernel !== baseline[0].result.residentKernel)) return {};
+    const trials = group.map(decodeWindows);
+    const defaults = baseline.map(decodeWindows);
+    const windows = {};
+    for (const band of [...earlierDecodeThresholds, decodeTileThreshold]) {
+        const reference = defaults[0]?.[band];
+        if (!reference) continue;
+        const { first, last, size } = reference;
+        // A shorter generation, different pairing or fallback must not silently
+        // change the positions contributing to one side of the comparison.
+        if (![...trials, ...defaults].every((t) => t[band]?.first === first &&
+            t[band].last === last && t[band].size === size)) continue;
+        const median = (t) => stats(t[band].intervals).median;
+        const ms = stats(trials.map(median));
+        const base = stats(defaults.map(median)).median;
+        if (group[0].variant !== "default" && base > 0) ms.changePct = (ms.median / base - 1) * 100;
+        windows[band] = { first, last, size, ms };
+    }
+    return windows;
+}
+
 export function benchmarkSummary(report) {
     if (report.source === "micro") return projectionSummary(report);
     const { variants, turns, trials } = report;
@@ -238,6 +293,7 @@ export function benchmarkSummary(report) {
     for (const { turn } of turns) {
         const measured = trials.filter((t) => t.stage === "measured" && t.turn === turn);
         const baseline = measured.filter((t) => t.variant === "default");
+        const thresholds = variants.some((v) => v.decodeTileThreshold);
         let defaults;
         for (const variant of variants) {
             const group = measured.filter((t) => t.variant === variant.id);
@@ -252,9 +308,12 @@ export function benchmarkSummary(report) {
                 const { peakBufferBytes } = t.phases.prefill;
                 return peakBufferBytes === undefined ? t.rates : { ...t.rates, peakBufferBytes };
             }), defaults);
+            if (variant.decodeTileThreshold) metrics.earlyTileSteps = stats(group.map((t) => t.result.earlyTileSteps));
             if (variant.id === "default") defaults = metrics;
             const notes = caveats(variant, group, baseline);
-            rows.push({ turn, variant: variant.id, label: variant.label, runs: group.length, metrics,
+            const windows = thresholds && (variant.id === "default" || variant.decodeTileThreshold)
+                ? windowSummary(group, baseline) : undefined;
+            rows.push({ turn, windows, variant: variant.id, label: variant.label, runs: group.length, metrics,
                 maxAbsLogitDiff: Math.max(...group.map((t) => t.comparison.maxAbsLogitDiff)),
                 maxAbsHiddenDiff: Math.max(...group.map((t) => t.comparison.maxAbsHiddenDiff)),
                 idsMatch: group.every((t) => t.comparison.idsMatch), notes, profile: profileSummary(group, notes) });

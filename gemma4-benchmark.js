@@ -159,6 +159,7 @@ async function measureTurn(runtime, entry, promptCache, turn, progress) {
     const phases = {}, batches = [], tokenMs = [], ids = [], optimizations = [];
     let start, prefillMs, headStart, reused, logits, lastProgress = 0;
     counters.variant = variant;
+    counters.earlyTiles = variant.decodeTileThreshold ? new Set() : null;
     await counters.profiler?.start();
     const t0 = performance.now();
     const result = await generateGemma(active, model, {
@@ -194,6 +195,7 @@ async function measureTurn(runtime, entry, promptCache, turn, progress) {
     const elapsedMs = performance.now() - t0;
     counters.phase(phases);
     const profileError = await counters.profiler?.finish(phases);
+    if (counters.earlyTiles) result.earlyTileSteps = counters.earlyTiles.size;
     const fresh = result.promptTokens - reused;
     const current = { ids, logits, hidden: promptCache.prefix.hidden };
     // Only keep the default warm output for each turn. No vocabulary-sized
