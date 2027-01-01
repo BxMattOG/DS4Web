@@ -4,8 +4,7 @@ import { filterGemmaLogits, gemmaEmbedding, gemmaFrequencies, gemmaGreedyCandida
 import { gemmaShaders } from "./gemma4-setup.js";
 import { storageLimit, withGpuErrors } from "./gpu-dispatch.js";
 import { gemmaGlobalPageRows, gemmaGpuKvBudget, gemmaRingRows, uploadGemmaKv } from "./gemma4-prefill.js";
-
-const tileRows = 32, tileThreshold = 128;
+import { decodeTilePlan, decodeTileRows as tileRows, decodeTileThreshold } from "./gemma4-decode-tiles.js";
 
 export function gemmaResidentKvPlan(histories, heads, limits, total) {
     const max = storageLimit(limits);
@@ -88,12 +87,9 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
     const compactGreedy = full && candidateBytes < outputBytes && candidateGroups <= limit &&
         device.limits.maxComputeInvocationsPerWorkgroup >= 128 && device.limits.maxComputeWorkgroupSizeX >= 128;
     const paged = partialBytes > 0 && capacity > pageRows;
-    const tilePageBytes = partialBytes * (pageRows / tileRows);
-    const ringScratchBytes = Math.max(0, ...histories.filter(({ window }) => window).map(({ width, window }) =>
-        (width + 2) * heads * 4 * Math.ceil(Math.min(window, capacity) / tileRows)));
-    const tileScratchBytes = Math.max(ringScratchBytes, Math.ceil(capacity / pageRows) * tilePageBytes);
-    const tiled = capacity > tileThreshold && pageRows % tileRows === 0 && tileScratchBytes <= max &&
-        histories.every(({ window }) => Math.ceil(Math.min(window || pageRows, capacity) / tileRows) <= limit);
+    const { threshold, tilePageBytes, tileScratchBytes, tiled } = decodeTilePlan(
+        plan, histories, heads, max, limit, pipelines.benchmark?.variant.decodeTileThreshold);
+    const earlyTiles = pipelines.benchmark?.earlyTiles;
 
     const storage = GPUBufferUsage.STORAGE, uniform = GPUBufferUsage.UNIFORM;
     const io = GPUBufferUsage.COPY_DST, copy = GPUBufferUsage.COPY_SRC, buffers = new Set();
@@ -304,12 +300,14 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                         for (const step of before) step(pass, weights);
                         if (profile) pass = profile.begin(encoder, "attentionKv", pass);
                         current.write(pass);
-                        if (tiled && (position >= tileThreshold || pages.length > 1)) {
+                        if (tiled && (position >= threshold || pages.length > 1)) {
                             if (window) current.partial(pass, heads, Math.ceil(Math.min(position + 1, window) / tileRows));
                             else for (const page of pages) {
                                 page.partial(pass, heads, Math.ceil(Math.min(position + 1 - page.first, page.rows) / tileRows));
                             }
                             merge(pass);
+                            // Count changed positions once across layers, including both rows in a greedy pair.
+                            if (earlyTiles && position < decodeTileThreshold && pages.length <= 1) earlyTiles.add(position);
                         } else if (pages.length > 1) {
                             for (const page of pages) page.partial(pass);
                             merge(pass);

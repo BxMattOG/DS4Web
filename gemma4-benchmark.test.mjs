@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { benchmarkCounters, benchmarkPrompts } from "./gemma4-benchmark.js";
 import {
-    benchmarkComparison, benchmarkDecode, benchmarkRates, benchmarkSchedule, benchmarkSummary, benchmarkVariants,
+    benchmarkComparison, benchmarkDecode, benchmarkRates, benchmarkSchedule, benchmarkSummary, benchmarkVariants, decodeWindows,
 } from "./gemma4-benchmark-report.js";
 
 test("the sweep changes one option at a time and skips unsupported comparisons", () => {
@@ -10,13 +10,70 @@ test("the sweep changes one option at a time and skips unsupported comparisons",
     assert.deepEqual(skipped, []);
     assert.deepEqual(variants.map((v) => v.id), ["default", "stream-0", "stream-4", "stream-8", "queue-4", "queue-6", "batch-32",
         "batch-48", "batch-64", "wide-auto", "batch-128", "batch-160", "batch-192",
-        "four-query", "partial-off", "fusion-on", "packed-4", "packed-8", "kv-off", "intel-off"]);
+        "four-query", "decode-32", "decode-64", "decode-96", "partial-off", "fusion-on", "packed-4", "packed-8", "kv-off", "intel-off"]);
     for (const variant of variants.slice(1)) assert.equal(Object.keys(variant).length, 3);
     const limited = benchmarkVariants("all", 32, false);
     assert.equal(limited.skipped.length, 5);
     assert.ok(limited.variants.every((v) => !v.rows && v.intelFfn === undefined));
     assert.throws(() => benchmarkVariants("intel", 96, false), /Xe-LPG/);
     assert.throws(() => benchmarkVariants("batch", 32, false), /device limit/);
+});
+
+test("decode windows skip setup, never split greedy pairs, and omit the trailing single", () => {
+    const trial = { decodeMode: "full", comparison: { idsMatch: true }, result: { promptTokens: 59, residentPairs: 5 },
+        tokenMs: [5, 100, 100, 112, 112, 212, 212, 220, 220, 230, 230, 270] };
+    // Setup at 59–60, a boundary pair at 63–64 and the single at 69 cannot contribute.
+    assert.deepEqual(decodeWindows(trial), {
+        32: { first: 61, last: 62, size: 2, intervals: [6] },
+        64: { first: 65, last: 68, size: 2, intervals: [4, 5] },
+    });
+    trial.result.promptTokens = 60;
+    // EOS can end a pair before both outputs are emitted.
+    trial.tokenMs = trial.tokenMs.slice(0, 10);
+    assert.deepEqual(decodeWindows(trial)[64], { first: 64, last: 67, size: 2, intervals: [50, 4] });
+    for (const decodeMode of ["none", "mixed", "paged"]) assert.deepEqual(decodeWindows({ ...trial, decodeMode }), {});
+});
+
+test("decode timing uses total prompt length, keeps the control band and skips unmeasured positions", () => {
+    const trial = { decodeMode: "partial", comparison: { idsMatch: true }, fresh: 48, result: { promptTokens: 96 },
+        tokenMs: Array.from({ length: 68 }, (_, i) => i * 5) };
+    const bands = decodeWindows(trial);
+    assert.deepEqual(Object.keys(bands), ["96", "128"]);
+    assert.equal(bands[96].first, 97);
+    assert.equal(bands[96].last, 127);
+    assert.deepEqual(bands[128], { first: 128, last: 159, size: 1, intervals: Array(32).fill(5) });
+    trial.result.promptTokens = 29;
+    assert.equal(decodeWindows(trial)[32].first, 32);
+    trial.comparison.idsMatch = false;
+    assert.deepEqual(decodeWindows(trial), {});
+});
+
+test("decode sweep checks actual activity and compares matching per-run medians only", () => {
+    const { variants } = benchmarkVariants("decode-tiles");
+    assert.deepEqual(variants.map((v) => v.decodeTileThreshold), [undefined, 32, 64, 96]);
+    const trials = variants.map(({ id }, i) => ({
+        variant: id, turn: "opening", stage: "measured", rates: { steadyTps: 100 }, decodeMode: "full", residentLayers: 2,
+        comparison: { idsMatch: true, maxAbsLogitDiff: 0, maxAbsHiddenDiff: 0 },
+        fresh: 61, cache: {}, optimizations: [], result: { promptTokens: 61, generated: 6, earlyTileSteps: [0, 5, 2, 0][i] },
+        phases: { prefill: {} }, tokenMs: [1, 200, 202, 206, 210, 214],
+    }));
+    const rows = () => benchmarkSummary({ variants, turns: [{ turn: "opening" }], trials });
+    assert.deepEqual(rows()[3].notes, ["No earlier tiled steps"]);
+    assert.deepEqual(rows()[1].notes, []);
+    assert.equal(rows()[1].metrics.earlyTileSteps.median, 5);
+    trials.push({ ...trials[1], tokenMs: [1, 100, 102, 106, 108, 110] });
+    assert.deepEqual(rows()[1].windows[64], { first: 64, last: 65, size: 1,
+        ms: { n: 2, median: 3, min: 2, max: 4, changePct: -25 } });
+    trials.at(-1).result = { ...trials[1].result, earlyTileSteps: 0 };
+    assert.deepEqual(rows()[1].notes, ["Earlier tiling inactive in some runs"]);
+    trials.at(-1).tokenMs.pop();
+    assert.deepEqual(Object.keys(rows()[1].windows), ["32"]);
+    trials.at(-1).residentLayers = 1;
+    assert.deepEqual(rows()[1].windows, {});
+    trials[2].comparison.idsMatch = false;
+    assert.deepEqual(rows()[2].windows, {});
+    trials[3].result.residentPairs = 2;
+    assert.deepEqual(rows()[3].windows, {});
 });
 
 test("four-query comparison reports whether any eligible prefill batch ran", () => {

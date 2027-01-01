@@ -1,4 +1,5 @@
 import { benchmarkSummary } from "./gemma4-benchmark-report.js";
+import { earlierDecodeThresholds, decodeTileThreshold } from "./gemma4-decode-tiles.js";
 
 const hints = {
     stream: "Compare the default 16 MiB stream window with 4 MiB, 8 MiB and streaming off. Use a GPU cache smaller than the model.",
@@ -6,6 +7,7 @@ const hints = {
     wide: "Compare adaptive prefill with fixed caps of up to 128, 160 and 192 rows. Use a partial GPU cache and more than 96 new tokens. Peak shows the size of live GPU buffers during prefill.",
     "four-query": "Share keys and values across four queries in text prefill. Use at least eight fresh tokens. Compare warm prefill time and output agreement. The first run includes shader setup.",
     batch: "Compare 32, 48, 64 and 96 rows where supported. Use at least 96 new tokens to exercise all sizes.",
+    "decode-tiles": "Start tiled resident attention at position 32, 64 or 96 instead of 128. Try a short prompt and 100 outputs with profiling off. Prompts of 128 tokens or more already start on the default tiled path.",
     partial: "Disable partial GPU decode while keeping the weight cache. Full GPU decode stays enabled.",
     fusion: "Keep the attention output and feed-forward block on the GPU for paged layers. Compare prefill and decode readbacks with a partial or zero GPU weight cache.",
     packed: "Compare the automatic path with the portable four- and eight-row projection kernels.",
@@ -93,12 +95,41 @@ function renderProfile(rows) {
     draw();
 }
 
+function renderMetric(cell, metric, digits = 2) {
+    cell.textContent = metric ? metric.median.toFixed(digits) : "—";
+    if (!metric) return;
+    if (metric.changePct !== undefined) {
+        const change = document.createElement("small");
+        change.textContent = (metric.changePct > 0 ? "+" : "") + metric.changePct.toFixed(1) + "%";
+        cell.append(change);
+    }
+    cell.title = `${metric.min.toFixed(2)} – ${metric.max.toFixed(2)} (${metric.n} samples)`;
+}
+
+function renderDecodeWindows(rows) {
+    const table = field("decode-body");
+    table.replaceChildren();
+    field("decode-windows").hidden = !rows.some((row) => row.windows);
+    for (const { turn, label, variant, windows } of rows) {
+        if (!windows) continue;
+        const row = table.insertRow();
+        if (variant === "default") row.className = "baseline";
+        row.insertCell().textContent = (turn === "opening" ? "Opening" : "Follow-up") + " · " + label;
+        for (const band of [...earlierDecodeThresholds, decodeTileThreshold]) {
+            const cell = row.insertCell(), sample = windows[band];
+            renderMetric(cell, sample?.ms);
+            if (sample) cell.title = `Positions ${sample.first}–${sample.last} · ` + cell.title;
+        }
+    }
+}
+
 function render(report) {
     const body = field("body"), notes = field("notes");
     const rows = benchmarkSummary(report), micro = report.source === "micro";
     field("micro-head").hidden = field("micro-help").hidden = !micro;
     field("chat-head").hidden = field("chat-help").hidden = micro;
     renderProfile(rows);
+    renderDecodeWindows(rows);
     field("results").hidden = !rows.length && !report.skipped.length;
     body.replaceChildren();
     notes.textContent = report.skipped.join(" ");
@@ -130,6 +161,12 @@ function render(report) {
             counts.textContent = count(metrics.streamFences.median, "fence") + ", " + count(metrics.streamWaits.median, "wait");
             setting.append(counts);
         }
+        if (metrics.earlyTileSteps?.median) {
+            const activity = document.createElement("small");
+            const n = metrics.earlyTileSteps.median;
+            activity.textContent = n + " early tiled step" + (n === 1 ? "" : "s");
+            setting.append(activity);
+        }
         if (notes.length) {
             const caveat = document.createElement("small");
             caveat.textContent = notes.join(", ");
@@ -141,13 +178,7 @@ function render(report) {
         for (const key of keys) {
             const metric = metrics[key], cell = row.insertCell();
             const digits = ["submissions", "streamWindows"].includes(key) && Number.isInteger(metric?.median) ? 0 : 2;
-            cell.textContent = metric ? metric.median.toFixed(digits) : "—";
-            if (metric?.changePct !== undefined) {
-                const change = document.createElement("small");
-                change.textContent = (metric.changePct > 0 ? "+" : "") + metric.changePct.toFixed(1) + "%";
-                cell.append(change);
-            }
-            if (metric) cell.title = `${metric.min.toFixed(2)} – ${metric.max.toFixed(2)} (${metric.n} samples)`;
+            renderMetric(cell, metric, digits);
         }
         const difference = micro ? maxAbsDiff : maxAbsLogitDiff;
         row.insertCell().textContent = difference ? difference.toExponential(2) : "0";

@@ -781,8 +781,33 @@ Full residency in [`createGemmaResident`](../gemma4-resident.js) requires Q4_0 o
 - **Resident initialization** follows the first emitted token. Even with [warm pipelines and parameters](#reusing-gpu-setup-across-replies), the engine still checks residency, allocates mutable state, creates bind groups and reuses or seeds KV. Profile this work separately from the first decode step. Any reuse of bind groups must account for eviction and changes to KV, scratch and weight buffers.
 - To maintain the **host KV mirror**, each step submits six eight-layer groups, copies the new KV for all 48 layers and maps a combined result. Compact greedy selection reduces a 1 MiB logits row to 4 KiB of candidates, but still returns 672 KiB of FP32 KV or 336 KiB of FP16 KV. Greedy pairing can reduce the score component to 16 bytes per step and share a mapping across two steps. The KV copy remains. Test asynchronous double-buffered host snapshots with bounded lag. Never release the only valid copy of a dirty page. Require eviction, wrap, cancellation and rejected-pair tests before delaying a commit.
 - **Submission overhead** includes scanning the resident tile map and encoding the layer passes again at each step. Test fewer submits per token and a cache generation counter to avoid rebuilding tile lists when unchanged. Preserve synchronous validation before submission, cooperative cancellation and watchdog headroom on slower devices.
-- The **resident attention** path already splits longer histories into 32-row tiles and merges the summaries on device. Benchmark tile width and the current 128-row threshold across short and long histories. The portable [attention shader](../gemma4-attention.wgsl) performs a barrier-based reduction for each key. A subgroup variant should retain the portable fallback and compare logits around ring wrap and global page transitions.
+- The **resident attention** path already splits longer histories into 32-row tiles and merges the summaries on device. Compare [earlier thresholds](#resident-decode-attention-threshold) at the same context positions before tuning tile width. The portable [attention shader](../gemma4-attention.wgsl) performs a barrier-based reduction for each key. A subgroup variant should retain the portable fallback and compare logits around ring wrap and global page transitions.
 - For **sampling** at positive temperatures, full logits return to the CPU for softcapping, probability mass and sorting in [`sampleFlashToken`](../flash-engine.js). The initial output head also returns full logits at temperature zero. First reuse compact greedy selection for that head. Then profile sampled output. A GPU shortlist needs exact mass accounting and a full-row fallback whenever top-p, min-p, suppression or rounded ties could change the winner. Compare seeded samples and random draw counts.
+
+### Resident decode attention threshold
+
+For a single KV page, [resident attention](../gemma4-resident.js) normally uses one workgroup per query head up to position 127. From position 128 it can split the history into 32-row tiles, run workgroups in parallel and merge their softmax summaries. At short lengths the extra dispatch and scratch traffic can cost more than the parallelism saves. The [threshold experiment](BENCHMARK.md#testing-decode-attention-thresholds) changes both scratch planning and dispatch for resident layers. Existing device limits and multi-page handling still apply.
+
+On Chromium 156 with SwiftShader, the isolated FP32 tiled path took longer in **16 of 18** comparisons between positions 32 and 127. The median change across the 18 latency ratios was **+12.3%**. Each trial timed one layer from command encoding through readback with the same generated input already on the GPU. The two shapes used 16 query heads, eight KV heads at width 256 for sliding attention and one KV head at width 512 for global attention. These are medians of eight trials per path after two warm-ups, alternating order.
+
+| Position | Sliding direct ms | Sliding tiled ms | Global direct ms | Global tiled ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 52 | 19.20 | 22.95 | 22.65 | 25.80 |
+| 96 | 36.95 | 39.15 | 41.20 | 45.10 |
+| 127 | 42.05 | 46.45 | 49.25 | 56.65 |
+
+A separate **Synthetic · full** test used the portable decoder, two layers, an eight-row sliding window, FP32 KV and profiling off. The prompts contained 52 and 96 tokens with 48 reused on the follow-up. Four measured rounds of 100 outputs per turn gave the following medians.
+
+| Threshold | Opening tok/s | Follow-up tok/s | Opening 96–127 ms/token | Follow-up 97–127 ms/token |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 (default) | 42.28 | 38.50 | 23.28 | 21.85 |
+| 32 | 41.58 | 37.77 | 23.23 | 23.05 |
+| 64 | 42.73 | 36.21 | 22.55 | 23.25 |
+| 96 | 42.37 | 37.59 | 22.10 | 23.50 |
+
+All 3,200 measured output IDs matched the warm default for their turn. Separate tests with fixed inputs near the four thresholds compared the full decode logits and new KV rows. With FP32 KV, the largest absolute differences were 3.73 × 10⁻⁷ in logits and 1.08 × 10⁻⁶ in KV. The isolated full-width attention outputs differed by at most 1.20 × 10⁻⁷ with FP32 KV and 3.58 × 10⁻⁷ with FP16 KV. Equal greedy choices do not guarantee identical scores.
+
+On the follow-up, all variants used the same tiled path at 128–159, yet the medians in this control range varied by up to 14.3% from the default. These software measurements show no reliable overall gain. Keep the default at 128 pending tests on physical adapters with the full model.
 
 ### Draft verification
 
