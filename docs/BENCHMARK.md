@@ -26,10 +26,23 @@ Start with a single comparison. With three repetitions and two turns, the stream
 | Can larger batches cut weight uploads? | **Wide prefill** compares the default, [adaptive batching](PERFORMANCE.md#experimental-wide-prefill) and supported fixed caps of 128, 160 and 192. Try 156 fresh tokens with a partial GPU cache. | Check prefill time, peak live buffer sizes, streamed bytes, readbacks and output agreement. **Same batches** means the setting did not change the split. |
 | Can four prompt tokens share attention reads? | **Four-query prefill** compares the default with shared KV reads in resident and paged text prefill. Use eight or more fresh tokens. | Check prefill time, first-token latency, greedy IDs and logit differences. **Four-query attention inactive** means none of the measured batches used the new shader. |
 | Which projection path wins? | **Packed projections** compares the automatic path with portable four- and eight-row kernels. | Check prefill projection counts. Both portable variants bypass subgroup tiling. Batches below eight rows keep the short kernel and single-token decode stays unchanged. |
+| Can prefill skip work in a partially filled tile? | **[Partial prefill tiles](#testing-partial-prefill-tiles)** compares two versions of the tiled projection kernel on eligible devices. | Try 52 fresh rows and a 48-row control. Check compact dispatches, prefill time and output agreement. |
 | Does GPU KV reuse help? | **GPU KV reuse** disables retained prefill KV and its handoff to decode together. | Check KV reuse and upload bytes, prefill time and the second-token gap. In-memory prompt prefix reuse remains enabled. |
 | Does the combined FFN projection help Intel Xe-LPG? | **Intel Xe-LPG FFN** disables the combined gate and up kernel on eligible devices. | Look for `intelGateUp` in the default prefill counters. Only eligible Q4_0 layers use this kernel. |
 
 **Default only** measures the automatic path. **All experiments** shares one default across comparisons and lists unsupported settings. The default uses the 16 MiB stream and up to 96 rows on eligible devices. A change to a limit can leave actual work unchanged. Inspect fallback warnings and effective counters before attributing a speedup.
+
+### Testing partial prefill tiles
+
+This benchmark changes how packed Q4_0 and Q8_0 projections process the last group of 16 input tokens. It applies to FFN and attention projections. It leaves attention over the KV history, batching and chat defaults unchanged.
+
+1. Choose **12B projection test → Full FFN block → Resident on GPU**, **Q4_0**, **52** input rows and **Partial prefill tiles**. Start with six measured runs and profiling off. Check elapsed time, Max Δ and the compact dispatch count. Repeat at 49 and 56 rows to test one and eight remaining tokens.
+2. Try 48 or 64 rows as a control. Both settings run the same kernel. The expected **No compact final tile** message also appears for remainders of 9–15 rows. Use the difference between identical paths to gauge timing noise.
+3. Choose **Selected GGUF** and the same comparison. Replay the same prompt and cache budgets with FP32 KV. Compare fresh tokens, actual batches, prefill tok/s, first-token latency, prompt scores and greedy IDs. Repeat with profiling enabled to isolate FFN and other GPU pass times.
+
+The test needs `paths.tiledPrefill`. **All experiments** skips it on other devices. Each eligible batch must have at least eight fresh rows and leave 1–8 rows in its last tile. A 52-row opening qualifies. A 96-token follow-up with 48 reused tokens has 48 fresh rows and serves as a control.
+
+The compact count is the median number of projection dispatches using the specialized pipeline per trial. Each dispatch can contain both full and partial tiles. The JSON records `projections.tiledTail` under `phases.prefill` or `phases.projection`. See [synthetic measurements](PERFORMANCE.md#partial-prefill-tiles).
 
 ### Testing decode attention thresholds
 

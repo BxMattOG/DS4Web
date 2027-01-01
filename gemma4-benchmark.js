@@ -269,7 +269,7 @@ async function runGenerationBenchmark(device, files, options, signal, send, comm
     kernels.gemmaAttention = await createGemmaAttention(device, signal, counters.profiler);
     const rowLimit = kernels.gemmaPrefillRows ?? 32;
     const wideRows = kernels.gemmaWideRows(model.shape.hidden);
-    const { variants, skipped } = benchmarkVariants(experiment, rowLimit, counters.paths.packedFfn, wideRows);
+    const { variants, skipped } = benchmarkVariants(experiment, rowLimit, counters.paths, wideRows);
     const schedule = [...benchmarkSchedule(variants, repeats)];
     const turns = await Promise.all(prompts.map(async ({ turn, chat }) => ({
         turn, tokens: chat.ids.length, sha256: await promptHash(chat.ids),

@@ -27,9 +27,11 @@ export function projectionPlan({ operation, format, batch, location, experiment 
     if (!["Q4_0", "Q8_0"].includes(format) || !["gpu", "ram"].includes(location) ||
         !Number.isInteger(batch) || batch < 1 || batch > 96) throw new Error("Invalid projection settings.");
     if (experiment === "fusion" && operation !== "pagedFfn") throw new Error("Choose Sliding output + FFN for paged fusion.");
-    if (!["default", "stream", "queue", "packed", "fusion"].includes(experiment)) throw new Error("Choose a projection experiment.");
+    if (!["default", "stream", "queue", "packed", "fusion", "prefill-tail"].includes(experiment)) throw new Error("Choose a projection experiment.");
     if (location === "gpu" && (experiment === "stream" || experiment === "queue")) throw new Error("Use RAM weights to compare streaming.");
-    if (experiment === "packed" && batch < 8) throw new Error("Use at least eight input rows to compare packed kernels.");
+    if ((experiment === "packed" || experiment === "prefill-tail") && batch < 8) {
+        throw new Error("Use at least eight input rows to compare packed kernels.");
+    }
     if (operation === "vocabulary" && batch !== 1) throw new Error("Vocabulary scoring uses one row.");
     const { layers, head } = gemmaLayouts(gemmaShape);
     const global = operation === "globalQkv" || operation === "globalOutput";
@@ -95,8 +97,6 @@ export async function runGemmaMicrobenchmark(device, _files, options, signal, se
     const { experiment, repeats } = common;
     const plan = projectionPlan(options);
     const { matrices, operation, weightBytes, budget, batch, location } = plan;
-    const { variants } = benchmarkVariants(experiment);
-    const schedule = [...benchmarkSchedule(variants, repeats)];
     send({ progress: "Preparing full-size Gemma projections…" });
     const available = await availableLocalRam(signal);
     if (available !== null && available < weightBytes + 512 * 1024 ** 2) {
@@ -104,6 +104,8 @@ export async function runGemmaMicrobenchmark(device, _files, options, signal, se
     }
     const cache = createWeightCache(device, budget, { signal });
     const { kernels, counters } = await prepare(cache);
+    const { variants } = benchmarkVariants(experiment, kernels.gemmaPrefillRows, counters.paths);
+    const schedule = [...benchmarkSchedule(variants, repeats)];
     if (batch > (kernels.gemmaPrefillRows ?? 32)) throw new Error("Reduce the batch to 32 rows or fewer on this device.");
     const tensors = matrices.map((matrix) => ({
         ...matrix, async readRows(first, count) {

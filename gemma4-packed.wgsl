@@ -235,6 +235,7 @@ fn gemma_packed_decode(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
     }
 }
 
+override compact_prefill_tail: bool = false;
 const prefill_rows = 16u;
 const prefill_vectors = 32u;
 const prefill_threads = 128u;
@@ -252,6 +253,10 @@ fn gemma_packed_prefill(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_
     let first_token = 16u * group.y;
     let local_row = lane % prefill_rows;
     let local_token = lane / prefill_rows;
+    // Only the last group can use a single accumulator per lane. Keep
+    // cooperative weight loading and both barriers active for every lane.
+    let compact = compact_prefill_tail && first_token + 8u >= shape.w;
+    let tokens = select(16u, shape.w - first_token, compact);
     var low = 0.0;
     var high = 0.0;
     for (var base = 0u; base < vectors; base += prefill_vectors) {
@@ -273,7 +278,7 @@ fn gemma_packed_prefill(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_
             tile_weights[vector * prefill_rows + row] = lo;
             tile_weights[(vector + 4u) * prefill_rows + row] = hi;
         }
-        for (var i = lane; i < 16u * prefill_vectors; i += prefill_threads) {
+        for (var i = lane; i < tokens * prefill_vectors; i += prefill_threads) {
             let token = first_token + i / prefill_vectors;
             let vector = base + i % prefill_vectors;
             var value = vec4<f32>(0.0);
@@ -281,10 +286,19 @@ fn gemma_packed_prefill(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_
             tile_input[i] = value;
         }
         workgroupBarrier();
-        for (var k = 0u; k < prefill_vectors; k++) {
-            let w = tile_weights[k * prefill_rows + local_row];
-            low += dot(w, tile_input[local_token * prefill_vectors + k]);
-            high += dot(w, tile_input[(local_token + 8u) * prefill_vectors + k]);
+        if (compact) {
+            if (local_token < tokens) {
+                for (var k = 0u; k < prefill_vectors; k++) {
+                    let w = tile_weights[k * prefill_rows + local_row];
+                    low += dot(w, tile_input[local_token * prefill_vectors + k]);
+                }
+            }
+        } else {
+            for (var k = 0u; k < prefill_vectors; k++) {
+                let w = tile_weights[k * prefill_rows + local_row];
+                low += dot(w, tile_input[local_token * prefill_vectors + k]);
+                high += dot(w, tile_input[(local_token + 8u) * prefill_vectors + k]);
+            }
         }
         workgroupBarrier();
     }

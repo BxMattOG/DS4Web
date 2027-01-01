@@ -358,6 +358,7 @@
                   <option value="partial">Partial GPU decode</option>
                   <option value="fusion">Paged layer fusion</option>
                   <option value="packed">Packed projections</option>
+                  <option value="prefill-tail">Partial prefill tiles</option>
                   <option value="kv">GPU KV reuse</option>
                   <option value="intel">Intel Xe-LPG FFN</option>
                   <option value="all">All experiments</option>
@@ -370,6 +371,7 @@
                   <option value="queue">Stream queue depth</option>
                   <option value="fusion" disabled>Paged layer fusion</option>
                   <option value="packed">Packed projections</option>
+                  <option value="prefill-tail">Partial prefill tiles</option>
                   <option value="default">Default only</option>
                 </select>
               </label>
@@ -405,7 +407,9 @@
               <label>Measured runs per setting<input id="benchmark-repeats" type="number" min="1" max="20" value="3" required></label>
               <label id="benchmark-batch-field" hidden>Input rows
                 <select id="benchmark-batch">
-                  <option value="1">1 · decode</option><option>8</option><option>32</option><option>48</option><option>64</option><option>96</option>
+                  <option value="1">1 · decode</option><option>8</option><option>17</option><option>20</option><option>24</option><option>32</option>
+                  <option>47</option><option>48</option><option>49</option><option>52</option><option>56</option>
+                  <option>63</option><option>64</option><option>65</option><option>96</option>
                 </select>
               </label>
               <label id="benchmark-token-field">Max output tokens<input id="benchmark-tokens" type="number" min="1" max="512" value="8" required></label>

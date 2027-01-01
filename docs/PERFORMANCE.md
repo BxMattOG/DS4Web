@@ -339,6 +339,40 @@ The gate projection runs first. The up projection reads the matching gate elemen
 
 The [scheduler](../flash-kernels.js) keeps the existing 16 × 16 tiled prefill and Intel Xe-LPG paired Q4_0 paths on eligible adapters. Tiled prefill, unpacked up projections and [subgroup decode](../gemma4-resident.js) retain a separate activation. The measurements below cover the portable path.
 
+#### Partial prefill tiles
+
+The [tiled projection](../gemma4-packed.wgsl) normally computes two dot products per lane and vector, covering 16 tokens in a group. With 52 fresh rows, its fourth group holds four valid tokens. The [Partial prefill tiles experiment](BENCHMARK.md#testing-partial-prefill-tiles) makes the last group stage only the valid rows and skip unused accumulators when 1–8 rows remain. All lanes continue to unpack weights and reach both barriers. The valid dot products keep their original order. Dispatch counts, weight traffic and shared buffer sizes stay fixed.
+
+At 52 rows the shader evaluates 52 of the original 64 token slots per output row, a reduction of **18.75%** in dot products. The device still schedules four workgroups per 16 output rows. The timing impact depends on unpacking, synchronization, lane utilization and the cost of the new branch in full groups.
+
+**Isolated final group.** Chromium 156 on Linux with SwiftShader, GPU timestamps, Q4_0, 3,840 input columns and 128 output rows. The test dispatched just one group along the token dimension with weights and inputs already resident, alternating both pipeline specializations for 16 measured pairs after two warm-ups. These small row counts represent the last group of a larger batch. Ordinary batches below eight rows keep the portable kernel.
+
+| Valid tokens | Default median ms (range) | Compact median ms (range) | Median change | Faster pairs |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 46.06 (32.79–50.34) | 21.31 (15.19–27.03) | −53.7% | 16/16 |
+| 4 | 40.21 (32.61–50.96) | 25.93 (21.91–59.90) | −35.5% | 15/16 |
+| 8 | 34.98 (31.42–46.83) | 30.54 (24.88–40.17) | −12.7% | 16/16 |
+| 16, full group | 35.40 (30.29–55.90) | 36.23 (33.13–53.53) | +2.3% | 5/16 |
+
+**Complete token batch, same 128 output rows.** With 52 inputs the four groups together took 169.0 ms (136.1–317.0) versus 138.7 ms (122.3–296.5), a 17.9% drop in the median over 16 pairs. The compact pipeline won 11 pairs. The 49-, 56- and 65-row medians fell 10.9%, 8.6% and 18.6%. Forcing the specialization on fully filled 48- and 64-row batches raised medians 13.7% and 8.0%. The scheduler always keeps the baseline pipeline for those batches.
+
+**Whole FFN blocks.** The same software adapter ran deterministic Q4_0 weights against [132638d](https://github.com/BxMattOG/DS4Web/tree/132638d). The harness explicitly requested the subgroup feature to exercise the shared-memory tile on SwiftShader. Each batch used one warm-up per version and alternating warm pairs. Timings include gate, up, GeGLU, down, submission and readback. The embedding width was 3,840 with a reduced hidden width of 64. Eight measured pairs gave these wall times.
+
+| Fresh rows | Default median ms (range) | Experiment median ms (range) | Median change |
+| ---: | ---: | ---: | ---: |
+| 48, control | 842 (682–1,138) | 775 (739–1,029) | −8.0% |
+| 49 | 1,208 (934–1,675) | 1,183 (1,044–1,466) | −2.0% |
+| 52 | 959 (821–1,265) | 992 (876–1,449) | +3.4% |
+| 56 | 1,351 (1,035–1,698) | 1,166 (883–1,271) | −13.7% |
+| 64, control | 1,232 (887–1,738) | 1,166 (1,021–1,410) | −5.4% |
+| 65 | 1,247 (1,167–1,384) | 1,381 (1,031–1,644) | +10.8% |
+
+The first 48-row calls took 4.53 and 3.61 seconds respectively, including setup and sharing the cache. A second fixture at width 256 and hidden width 512 used ten pairs and also showed mixed results. The 52-row median rose 13.2% while the 56-row median fell 14.8%. Even the inactive 47- and 63-row controls varied by over 20%. The smaller group saved work in isolation, but the complete blocks show no reliable overall gain on this software adapter.
+
+Every checked output matched the original GPU path exactly, including streamed Q4_0 and Q8_0 blocks and projections with uneven weight tiles. The largest absolute difference from the scalar reference across both timestamp tests was 3.10 × 10⁻⁶.
+
+The two-layer synthetic generation check enabled tiled prefill in the harness while retaining portable decode on SwiftShader. All 256 measured output IDs, prompt logits and final prompt hidden rows matched the warm default for their turn. Tests covered full, partial and paged FP32 KV runs, plus FP16 KV with 96 + 52 fresh rows and a 20-row follow-up suffix. Keep the experiment in Benchmark pending physical GPU measurements with the full hidden width of 15,360 and a real GGUF.
+
 #### Feed-forward timings
 
 The [benchmark](../gemma4-ffn-trace.js) compared [2d6eebd](https://github.com/BxMattOG/DS4Web/tree/2d6eebd) with this change in Chromium 156 on Linux using **SwiftShader**, a software WebGPU adapter. Both revisions shared a device and deterministic synthetic weights. Each batch had one untimed warm-up per revision, followed by alternating pairs of runs. Each time covers a complete standalone gate, up, activation and down block, including allocations, submission and final readback. Every output element matched across revisions. In the [Gemma self-test](../gemma4-probe.js), streamed Q4_0, Q8_0 and mixed blocks with 1, 8, 9 and 16 rows differed from the scalar reference by at most 6.98e-10.

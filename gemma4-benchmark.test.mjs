@@ -6,17 +6,39 @@ import {
 } from "./gemma4-benchmark-report.js";
 
 test("the sweep changes one option at a time and skips unsupported comparisons", () => {
-    const { variants, skipped } = benchmarkVariants("all", 96, true, [128, 160, 192]);
+    const { variants, skipped } = benchmarkVariants("all", 96, { packedFfn: true, tiledPrefill: true }, [128, 160, 192]);
     assert.deepEqual(skipped, []);
     assert.deepEqual(variants.map((v) => v.id), ["default", "stream-0", "stream-4", "stream-8", "queue-4", "queue-6", "batch-32",
         "batch-48", "batch-64", "wide-auto", "batch-128", "batch-160", "batch-192",
-        "four-query", "decode-32", "decode-64", "decode-96", "partial-off", "fusion-on", "packed-4", "packed-8", "kv-off", "intel-off"]);
+        "four-query", "prefill-tail", "decode-32", "decode-64", "decode-96", "partial-off", "fusion-on", "packed-4", "packed-8", "kv-off", "intel-off"]);
     for (const variant of variants.slice(1)) assert.equal(Object.keys(variant).length, 3);
-    const limited = benchmarkVariants("all", 32, false);
-    assert.equal(limited.skipped.length, 5);
-    assert.ok(limited.variants.every((v) => !v.rows && v.intelFfn === undefined));
-    assert.throws(() => benchmarkVariants("intel", 96, false), /Xe-LPG/);
-    assert.throws(() => benchmarkVariants("batch", 32, false), /device limit/);
+    const limited = benchmarkVariants("all", 32);
+    assert.equal(limited.skipped.length, 6);
+    assert.ok(limited.variants.every((v) => !v.rows && !v.compactTail && v.intelFfn === undefined));
+    assert.throws(() => benchmarkVariants("intel", 96), /Xe-LPG/);
+    assert.throws(() => benchmarkVariants("prefill-tail", 96), /tiled projection/);
+    assert.throws(() => benchmarkVariants("batch", 32), /device limit/);
+});
+
+test("compact tiles report actual prefill or projection dispatches, including inactive controls", () => {
+    const { variants } = benchmarkVariants("prefill-tail", 96, { tiledPrefill: true });
+    assert.deepEqual(variants.map((v) => v.compactTail), [undefined, true]);
+    for (const source of ["model", "micro"]) {
+        const phase = source === "micro" ? "projection" : "prefill";
+        const trials = variants.map(({ id }) => ({
+            variant: id, turn: "opening", stage: "measured", rates: { prefillTps: 5 }, elapsedMs: 8, maxAbsDiff: 0,
+            comparison: { idsMatch: true, maxAbsLogitDiff: 0, maxAbsHiddenDiff: 0 },
+            fresh: 48, cache: {}, optimizations: [], result: { generated: 8 },
+            phases: { [phase]: { projections: { tiled: 3 } }, decode: { projections: { tiledTail: 1 } } },
+        }));
+        const row = () => benchmarkSummary({ source, variants, turns: [{ turn: "opening" }], trials })[1];
+        assert.deepEqual(row().notes, ["No compact final tile"]);
+        trials[1].phases[phase].projections = { tiledTail: 4 };
+        assert.equal(row().metrics.tailDispatches.median, 4);
+        assert.deepEqual(row().notes, []);
+        trials.push({ ...trials[1], phases: trials[0].phases });
+        assert.deepEqual(row().notes, ["Compact final tile inactive in some runs"]);
+    }
 });
 
 test("decode windows skip setup, never split greedy pairs, and omit the trailing single", () => {
@@ -117,8 +139,8 @@ test("queue sweep compares identical windows, aggregates phase peaks and warns a
 });
 
 test("wide sweep includes only supported caps and identifies unchanged batches", () => {
-    assert.throws(() => benchmarkVariants("wide", 96, false, []), /device limit/);
-    const { variants } = benchmarkVariants("wide", 96, false, [128]);
+    assert.throws(() => benchmarkVariants("wide", 96), /device limit/);
+    const { variants } = benchmarkVariants("wide", 96, {}, [128]);
     assert.deepEqual(variants.map((v) => v.id), ["default", "wide-auto", "batch-128"]);
     const trials = variants.map(({ id }) => ({
         variant: id, turn: "opening", stage: "measured", rates: { prefillTps: 5 },
@@ -153,7 +175,7 @@ test("wide benchmark tracks live buffer peaks across phases including warm alloc
 });
 
 test("cold and warm-up passes precede counterbalanced measurement rounds", () => {
-    const { variants } = benchmarkVariants("packed", 96, false);
+    const { variants } = benchmarkVariants("packed", 96);
     const entries = [...benchmarkSchedule(variants, 3)];
     assert.equal(entries.length, 13);
     assert.equal(entries[0].stage, "cold");
@@ -211,7 +233,7 @@ test("worker timing excludes prefix tokens and isolates the second token gap", (
 });
 
 test("summary excludes warm-ups and flags inactive controls, mismatches and file reads", () => {
-    const { variants } = benchmarkVariants("all", 96, false);
+    const { variants } = benchmarkVariants("all", 96);
     const trial = (variant, rate, bad = false) => ({
         variant, turn: "opening", stage: "measured", rates: { prefillTps: rate, steadyTps: null },
         comparison: { idsMatch: !bad, maxAbsLogitDiff: bad ? 1 : 0, maxAbsHiddenDiff: 0 },

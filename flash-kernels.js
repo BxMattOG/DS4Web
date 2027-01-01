@@ -274,7 +274,8 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
         packed: () => pipeline("packed", "gemma_packed"),
         packedEight: () => pipeline("packed", "gemma_packed_eight"),
         packedDecode: () => pipeline("packed", "gemma_packed_decode"),
-        packedPrefill: tiledPrefill ? () => pipeline("packed", "gemma_packed_prefill") : null,
+        packedPrefill: tiledPrefill ? (compact) => pipeline("packed", "gemma_packed_prefill",
+            compact ? { compact_prefill_tail: true } : undefined) : null,
         packedGateUp: packedFfn ? () => pipeline("packed", "gemma_prefill_gate_up_q4") : null,
         gelu: () => pipeline("packed", "gemma_geglu"),
         generic: () => flash.pipeline("expert_project"),
@@ -435,7 +436,7 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
 
 function encodeGemmaProjection(device, pass, plan, from, to, params, offsets, batch, align, first, last, weightAt, grid, scratch) {
     const { rows, packed, tiled, tile, layout, pipeline } = plan;
-    plan.benchmark?.projection(tiled ? "tiled" : !packed ? "plain" : batch === 1 ? "single" :
+    plan.benchmark?.projection(tiled ? (plan.compact ? "tiledTail" : "tiled") : !packed ? "plain" : batch === 1 ? "single" :
         plan.tokens === 8 ? "packed8" : "packed4", last - first);
     pass.setPipeline(pipeline);
     for (let i = first; i < last; i++) {
@@ -692,6 +693,9 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
 
     async function projectionPlans(tilesToRead, batch, ffn = false) {
         const plans = [];
+        // The last 16-token group can use just the low accumulator in each lane.
+        const tail = batch % 16;
+        const compactTail = benchmark?.variant.compactTail && tail > 0 && tail <= 8;
         for (const { tensor, rows, stride, tile } of tilesToRead) {
             const { type, columns } = tensor, packed = isPacked(type);
             if (tile < 1 || !(packed || [F32, F16, BF16].includes(type))) throw new Error("Unsupported Gemma matrix layout.");
@@ -705,7 +709,8 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
             const eight = portableRows ? portableRows === 8 && batch >= 8 : batch % 8 === 0 || batch > 32;
             const tokens = portable && eight ? 8 : 4;
             const gated = portable && ffn && plans.length === tilesToRead.length - 2;
-            const pipeline = tiled ? await gemmaPipelines.packedPrefill()
+            const compact = tiled && compactTail;
+            const pipeline = tiled ? await gemmaPipelines.packedPrefill(compact)
                 : portable && batch === 1 ? await gemmaPipelines.packedDecode()
                 : tokens === 8 ? await gemmaPipelines.packedEight()
                 : packed ? await gemmaPipelines.packed() : await gemmaPipelines.generic();
@@ -715,7 +720,7 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
                 for (let i = 0; i < tiles; i++) table.set([+gated, i * tile, rows, 0xbf800000], i * offsetStride / 4);
                 return table;
             };
-            plans.push({ benchmark, tensor, rows, packed, tiled, stride, tile, tiles, spans, pipeline, tokens, gated, layout: pipeline.getBindGroupLayout(0),
+            plans.push({ benchmark, tensor, rows, packed, tiled, compact, stride, tile, tiles, spans, pipeline, tokens, gated, layout: pipeline.getBindGroupLayout(0),
                 shape: Uint32Array.of(columns, stride, type, packed ? batch : 1) });
         }
         return plans;
