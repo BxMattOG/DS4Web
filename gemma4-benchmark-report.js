@@ -174,6 +174,26 @@ function caveats(variant, trials, baseline) {
     return notes;
 }
 
+function gpuMetrics(samples, steps = 1) {
+    const keys = new Set(samples.flatMap((p) => Object.keys(p.groups)));
+    const groups = Object.fromEntries([...keys].map((key) =>
+        [key, stats(samples.map((p) => p.groups[key]?.ms / steps))]));
+    return { groups, passMs: stats(samples.map((p) => p.passMs / steps)) };
+}
+
+// Average each operation's GPU time over the positions within one run before
+// taking medians. Keep only ranges with identical coverage in all complete runs.
+function gpuWindows(complete) {
+    const windows = [];
+    for (const [i, { first, last }] of (complete[0]?.windows ?? []).entries()) {
+        const samples = complete.map((p) => p.windows?.[i]);
+        if (samples.every((w) => w?.first === first && w.last === last)) {
+            windows.push({ first, last, ...gpuMetrics(samples, last - first + 1) });
+        }
+    }
+    return windows;
+}
+
 function profileSummary(group, notes) {
     if (group.some((t) => t.profileError)) notes.push("GPU timing unavailable");
     if (!Object.values(group[0].phases).some((p) => p.host)) return;
@@ -187,11 +207,16 @@ function profileSummary(group, notes) {
         const complete = stamps.filter((p) => !p.invalid && !p.skipped);
         if (stamps.length !== complete.length) incomplete = true;
         if (stamps.some((p) => p.zero)) rounded = true;
-        const keys = new Set(complete.flatMap((p) => Object.keys(p.groups)));
-        const groups = Object.fromEntries([...keys].map((key) =>
-            [key, stats(complete.map((p) => p.groups[key]?.ms))]));
-        profile[name] = { host, groups, passMs: stats(complete.map((p) => p.passMs)),
-            gapMs: stats(complete.map((p) => p.gapMs)), streamWaitMs: stats(phases.map((p) => p.streamWaitMs)) };
+        profile[name] = { host, ...gpuMetrics(complete), gapMs: stats(complete.map((p) => p.gapMs)),
+            streamWaitMs: stats(phases.map((p) => p.streamWaitMs)) };
+        if (name === "decode" && stamps.length) {
+            profile.decode.coverage = {
+                valid: stamps.reduce((n, p) => n + p.passes, 0),
+                total: stamps.reduce((n, p) => n + p.passes + p.invalid + p.skipped, 0),
+                completeRuns: complete.length, runs: phases.length,
+            };
+            profile.decode.windows = gpuWindows(complete);
+        }
     }
     if (incomplete) notes.push("Incomplete GPU samples excluded");
     if (rounded) notes.push("Some GPU timestamps rounded to zero");

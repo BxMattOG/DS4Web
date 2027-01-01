@@ -213,20 +213,24 @@ async function measureTurn(runtime, entry, promptCache, turn, progress) {
 export async function runGemmaBenchmark(device, files, options, signal, send) {
     const { source, repeats, experiment, powerPreference, profile } = options;
     const micro = source === "micro";
-    // 48 layers plus a tiled vocabulary can encode thousands of passes per
-    // token when streaming is disabled. Cap real-model queries at 16K/phase.
-    const phases = micro ? ["projection"] : ["prefill", "head", "decode"];
-    const profiler = profile ? await createGemmaProfiler(device, phases, source === "model" ? 8 : 1) : null;
+    let profiler;
     const info = device.adapterInfo ?? {};
     const adapter = Object.fromEntries(["vendor", "architecture", "description", "isFallbackAdapter",
         "subgroupMinSize", "subgroupMaxSize"].map((key) => [key, info[key]]));
     const common = {
         started: new Date().toISOString(), browser: navigator.userAgent, adapter, powerPreference,
         source, repeats, experiment, subgroups: device.features.has("subgroups"),
-        profiling: profiler ? "gpu" : profile ? "host" : "off",
-        maxPassesPerPhase: profiler?.capacity ?? null, defaultStreamWindowBytes: weightUploadWindow / 2,
+        defaultStreamWindowBytes: weightUploadWindow / 2,
     };
-    const prepare = async (cache, gemmaTileLimit) => {
+    const prepare = async (cache, gemmaTileLimit, layers) => {
+        if (profile) {
+            const phases = micro ? ["projection"] : ["prefill", "head", "decode"];
+            profiler = await createGemmaProfiler(device, phases, source === "model" ? 8 : 1,
+                micro ? undefined : { layers, maxTokens: options.maxTokens });
+        }
+        common.profiling = profiler ? "gpu" : profile ? "host" : "off";
+        common.maxPassesPerPhase = profiler?.capacity ?? null;
+        if (profiler) common.initialPassesByPhase = profiler.initialPasses;
         const counters = benchmarkCounters(device, cache, profile, profiler, experiment === "wide" || experiment === "queue");
         const kernels = await createFlashKernels(device, signal, cache, { gemmaBenchmark: counters, gemmaTileLimit });
         return { kernels, counters };
@@ -261,7 +265,7 @@ async function runGenerationBenchmark(device, files, options, signal, send, comm
         signal, streamWindowBytes: common.defaultStreamWindowBytes,
         measureRam: available === null ? undefined : () => availableLocalRam(signal),
     });
-    const { kernels, counters } = await prepare(cache, synthetic ? 512 : Infinity);
+    const { kernels, counters } = await prepare(cache, synthetic ? 512 : Infinity, model.layers.length);
     kernels.gemmaAttention = await createGemmaAttention(device, signal, counters.profiler);
     const rowLimit = kernels.gemmaPrefillRows ?? 32;
     const wideRows = kernels.gemmaWideRows(model.shape.hidden);

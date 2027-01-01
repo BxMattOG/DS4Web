@@ -886,6 +886,22 @@ Compare the two returned logits rows by stage across builds. The first row is co
 
 For a deeper profile, count command submissions, buffer mappings, bytes copied in each direction and time in file reads per phase. Use GPU timestamp queries only on devices that support them. Keep wall-clock measurements as well to capture worker scheduling and queue waits. Avoid inserting a fence after each dispatch to collect timings.
 
+### GPU profiling overhead
+
+[GPU profiling](BENCHMARK.md#gpu-and-host-profiling) records pass times by operation and by 32-position decode range. Reserve it for diagnosis. Throughput measurements should keep profiling off because adding timestamps changes the command stream.
+
+A Chromium 156 SwiftShader test replayed the pass count of a fully resident 48-layer decoder with one atomic increment per dispatch. Each pass still ran when the [previous profiler](https://github.com/BxMattOG/DS4Web/tree/01022ba) ran out of queries. The final counter verified the dispatch count, and the sum of the new per-range counts and times matched each complete phase.
+
+| Output tokens | Decode passes | Previous valid timestamps (pairs) | New valid timestamps (pairs) |
+| ---: | ---: | ---: | ---: |
+| 100 | 28,611 | 16,384 | 28,611 |
+| 512 | 147,679 | 16,384 | 147,679 |
+
+For 100 outputs, eight warm trials per version alternated order. Median wall time for the dispatch workload rose from 657.4 to 705.4 ms (+7.3%). Median resolve and aggregation time outside the measured interval rose from 8.7 to 11.8 ms. The 512-output test was a single capacity check. These minimal dispatches exaggerate the relative cost of instrumentation compared with a large matrix operation.
+
+A separate two-layer **Synthetic · full** test used a 52-token prompt, 177 outputs and FP32 KV. Across four measured turns per version, all 708 generated IDs, first-token logits and final prompt activations matched. The updated profiler recorded 2,288 of 2,288 passes per turn, up from 2,048. Steady throughput ranged from 32.1 to 39.4 tok/s before and 35.9 to 38.4 tok/s after the change. These ranges overlap. The test establishes coverage and correctness on this fixture. Physical GPU performance still needs a hardware run.
+
+
 ### Check an optimization
 
 Repeat on a discrete GPU and a shared-memory device. Compare the same cache state and prompt. Verify greedy token IDs and stop reasons, sampled output with a fixed random stream, scalar tolerances, memory peaks and behavior at 127/128/129, 511/512/513 and 1,023/1,024/1,025 rows. Exercise abort, device loss, eviction, rejected drafts and exact and partial prefix hits. Publish tradeoffs when a faster steady state raises first-token latency or lowers the maximum usable context.

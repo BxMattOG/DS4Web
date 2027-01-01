@@ -379,6 +379,8 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                 }, Math.ceil(embedding / 128));
             }
             function enqueue(position, weights, readEmbedding, target, score, scoreBytes, offset = 0, reduce) {
+                // A chained pair encodes two positions before either output reaches the host.
+                profile?.position(position);
                 for (let first = 0; first < blocks.length; first += 8) {
                     signal?.throwIfAborted();
                     const end = Math.min(first + 8, blocks.length), last = end === blocks.length;

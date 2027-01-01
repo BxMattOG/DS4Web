@@ -97,7 +97,22 @@ Measure throughput with profiling off first. Then repeat a comparison with **Pro
 - **Between GPU passes** measures gaps between consecutive timestamp pairs. These intervals can include copies, queue scheduling and host delays. They cannot establish GPU idle time. Overlapping ranges suppress the gap metric. A browser can round short passes to zero.
 - **Host to first submit** measures preparation time from each phase's start. **Host queue writes** and **Host submissions** time the JavaScript WebGPU calls. **Mapped uploads** covers allocation through the first unmap, including the CPU copy. **Upload queue wait**, **Readback wait** and **Stream slot wait** measure existing waits. These intervals can overlap one another and GPU work. Avoid summing them.
 - When timestamps are unavailable or the optional device request fails, the worker keeps host timings. The header records `profiling` as `off`, `host` or `gpu`. If a later query read fails, the affected trials carry `profileError`. Missing values appear as dashes.
-- Each profiled trial resolves timestamps with one extra submission and mapping after its measured interval. These are excluded from the inference counters. Each phase can record 16,384 passes with a selected GGUF or 2,048 in synthetic tests. The JSON retains `passes`, `skipped`, `invalid`, `zero` and `overlaps`. Skipped or invalid pairs exclude that phase's GPU totals from the medians. Shorten the prompt or generation limit if needed.
+- **Decode coverage** counts valid GPU timestamp pairs against all attempted decode passes across measured runs. A skipped or invalid pair excludes that run's phase from GPU medians. Wall time and host counters remain available. The export retains `passes`, `skipped`, `invalid`, `zero` and `overlaps`.
+- **GPU decode by context position** breaks down GPU time for each 32-position range, including the first and last partial ranges. Positions are zero-based and include reused prompt tokens. Compare the same ranges across settings. For each run, the profiler divides each group's total by the number of positions in that range. The table shows medians of those averages across complete runs with matching ranges. The columns are independent medians and may not add up to the total.
+
+#### Reading the position breakdown
+
+GPU timestamps measure the passes for each encoded position. They include the first decode step and distinguish both rows of a chained greedy pair, even when it crosses a boundary. A stop token can leave an extra encoded row. If a retry moves backward, the profiler omits ambiguous ranges. The separate [wall-clock comparison](#testing-decode-attention-thresholds) uses token arrival times and excludes setup and pairs spanning a boundary.
+
+For a 52-token prompt and 100 output tokens, expect positions 52–63, 64–95, 96–127 and 128–150 when generation reaches the limit. The first output comes from prompt scoring. The other 99 positions each use 289 passes in the fully resident 48-layer decoder. Check for **28,611 of 28,611** valid passes per run before comparing attention and FFN costs. A 96-token follow-up starts at position 96 even if the worker reuses half its prompt.
+
+The JSON records totals for each range in `trials[].phases.decode.gpu.windows`. Each entry contains inclusive `first` and `last` positions, `passes`, `passMs` and per-operation `groups`. The per-step medians appear in `summary[].profile.decode.windows` alongside `profile.decode.coverage`.
+
+#### Timestamp capacity
+
+Before timing starts, the profiler reserves decode timestamps for six passes per layer plus vocabulary scoring for each possible decode step. It rounds up to sets of 2,048 passes. The minimum per generation phase is 16,384 passes for a GGUF and 2,048 for synthetic weights. If a phase needs more, for example when paging splits projections, that phase grows before the next trial using the observed count. The first overrun stays marked incomplete. The header records the starting reservations in `initialPassesByPhase` and the ceiling in `maxPassesPerPhase`. Each trial reports the actual `gpu.capacity` for each timed phase.
+
+Generation is limited to 262,144 passes per phase, or 4 MiB each of resolve and readback buffer space per phase at that limit. The standalone projection test retains its 2,048-pass budget. Each profiled trial resolves all phases with a single extra submission and mapping after measurement. Shorten the prompt or output if passes are still skipped at the ceiling. See [GPU profiling overhead](PERFORMANCE.md#gpu-profiling-overhead) for synthetic measurements.
 
 ## Reading the results
 
