@@ -298,7 +298,8 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
         matvecBatch,
         gemmaSetupStats: parameters.stats,
         gemmaQueryTile: (half) => createGemmaQueryTile(device, half, gemmaBenchmark?.profiler),
-        beginGemmaProjections() {
+        beginGemmaProjections(position) {
+            gemmaBenchmark?.profiler?.position(position);
             if (weightCache) gemmaPipelines.projectionCache ??= createGemmaProjectionCache(device);
         },
         endGemmaProjections() {

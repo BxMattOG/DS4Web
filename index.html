@@ -469,10 +469,18 @@
             <summary>Timing breakdown</summary>
             <div class="stack">
               <label>Measured setting<select id="benchmark-sample"></select></label>
+              <p class="quiet" id="benchmark-gpu-coverage" hidden></p>
               <div class="table-wrap" tabindex="0" role="region" aria-label="Profile medians in milliseconds">
                 <table id="benchmark-timings"></table>
               </div>
               <p class="quiet">Times are medians in milliseconds. Host waits can overlap GPU work. Gaps include transfers and other work outside compute passes. Incomplete GPU samples are excluded.</p>
+              <div class="stack" id="benchmark-gpu-windows" hidden>
+                <strong>GPU decode by context position</strong>
+                <p class="quiet">Each cell shows median GPU time in ms per step across complete runs. Both steps of a greedy pair count separately. The totals exclude transfers and gaps between passes.</p>
+                <div class="table-wrap" tabindex="0" role="region" aria-label="GPU decode milliseconds per step by position">
+                  <table id="benchmark-gpu-positions"></table>
+                </div>
+              </div>
             </div>
           </details>
         </section>

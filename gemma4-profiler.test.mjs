@@ -133,6 +133,153 @@ test("profiling caps each phase independently and resolves once outside measured
     assert.equal(calls.scopes, 0);
 });
 
+test("the 48-layer, 100-output resident profile records all 28,611 passes including paired positions", async () => {
+    const { device, calls } = mockDevice();
+    const profile = await createGemmaProfiler(device, ["prefill", "head", "decode"], 8, { layers: 48, maxTokens: 100 });
+    assert.deepEqual(profile.initialPasses, { prefill: 16384, head: 16384, decode: 28672 });
+    const phases = { prefill: {}, head: {}, decode: {} };
+    const encoder = device.createCommandEncoder();
+    for (const phase of ["prefill", "head"]) {
+        profile.phase(phase);
+        profile.begin(encoder, phase === "head" ? "vocabulary" : "qkv").end();
+    }
+    profile.phase("decode");
+    for (let position = 52; position <= 150; position++) {
+        profile.position(position);
+        for (let i = 0; i < 288; i++) profile.begin(encoder, i % 6 === 1 ? "attentionKv" : "other").end();
+        profile.begin(encoder, "vocabulary").end();
+    }
+    assert.equal(await profile.finish(phases), undefined);
+    const { gpu } = phases.decode;
+    assert.equal(gpu.passes, 28611);
+    assert.equal(gpu.skipped, 0);
+    assert.equal(gpu.invalid, 0);
+    assert.deepEqual(gpu.windows.map((w) => [w.first, w.last, w.passes, w.groups.attentionKv.passes]),
+        [[52, 63, 3468, 576], [64, 95, 9248, 1536], [96, 127, 9248, 1536], [128, 150, 6647, 1104]]);
+    assert.equal(gpu.windows.reduce((sum, w) => sum + w.passMs, 0), gpu.passMs);
+    assert.equal(phases.head.gpu.passMs, 1);
+    assert.equal(phases.prefill.gpu.windows, undefined);
+    assert.equal(calls.submits, 1);
+    assert.equal(calls.maps, 1);
+    assert.equal(calls.destroyed, 30);
+    profile.destroy();
+});
+
+test("profile reservations cover the longest resident reply and bound unusually large plans", async () => {
+    for (const [layers, maxTokens, sets] of [[48, 1, 8], [48, 512, 73], [512, 512, 128]]) {
+        const { device, calls } = mockDevice();
+        const profile = await createGemmaProfiler(device, ["decode"], 8, { layers, maxTokens });
+        assert.equal(profile.initialPasses.decode, sets * passesPerSet);
+        assert.equal(calls.sets, sets);
+        profile.destroy();
+        assert.equal(calls.destroyed, sets);
+    }
+});
+
+test("an overflowing phase grows before the next trial without allocating in measured work", async () => {
+    const { device, calls } = mockDevice();
+    const profile = await createGemmaProfiler(device, ["prefill", "head", "decode"], 1, { layers: 2, maxTokens: 8 });
+    const counters = benchmarkCounters(device, { stats: () => ({}) }, true, profile, true);
+    for (const round of [1, 2]) {
+        await profile.start();
+        const sets = calls.sets, phases = {}, encoder = device.createCommandEncoder();
+        counters.phase(phases, "prefill");
+        for (let i = 0; i < passesPerSet + 1; i++) profile.begin(encoder, "qkv").end();
+        counters.phase(phases, "head");
+        profile.begin(encoder, "vocabulary").end();
+        counters.phase(phases, "decode");
+        profile.position(95);
+        for (let i = 0; i < passesPerSet; i++) profile.begin(encoder, "qkv").end();
+        profile.position(96);
+        profile.begin(encoder, "attentionKv").end();
+        // Both the resident prefix and the paged suffix report the same step.
+        profile.position(96);
+        profile.begin(encoder, "vocabulary").end();
+        counters.phase(phases);
+        assert.equal(calls.sets, sets);
+        assert.equal(await profile.finish(phases), undefined);
+        assert.equal(phases.head.gpu.capacity, passesPerSet);
+        assert.equal(phases.prefill.gpu.capacity, passesPerSet * round);
+        assert.equal(phases.decode.gpu.capacity, passesPerSet * round);
+        assert.equal(phases.decode.gpu.skipped, round === 1 ? 2 : 0);
+        assert.equal(phases.prefill.gpu.skipped, round === 1 ? 1 : 0);
+        assert.equal(phases.head.gpu.passMs, 1);
+        assert.equal(phases.decode.peakBufferBytes, 0);
+        if (round === 1) assert.equal(phases.decode.gpu.windows, undefined);
+        else assert.deepEqual(phases.decode.gpu.windows.map((w) => [w.first, w.last, w.passMs]),
+            [[95, 95, passesPerSet], [96, 96, 2]]);
+        assert.equal(calls.maps, round);
+        assert.equal(calls.submits, round);
+        assert.equal(calls.destroyed, calls.sets);
+    }
+    profile.destroy();
+});
+
+test("a replay keeps whole-phase timings but suppresses ambiguous GPU windows", async () => {
+    const { device } = mockDevice();
+    const profile = await createGemmaProfiler(device, ["decode"]);
+    const phases = { decode: {} };
+    const encoder = device.createCommandEncoder();
+    profile.phase("decode");
+    for (const position of [127, 128, 127, 128]) {
+        profile.position(position);
+        profile.begin(encoder, "attentionKv").end();
+    }
+    await profile.finish(phases);
+    assert.equal(phases.decode.gpu.passMs, 4);
+    assert.equal(phases.decode.gpu.windows, undefined);
+    profile.destroy();
+});
+
+test("allocation failure during growth releases query sets and leaves host measurements available", async () => {
+    const { device, calls } = mockDevice();
+    const profile = await createGemmaProfiler(device, ["decode"], 1, { layers: 2, maxTokens: 8 });
+    const encoder = device.createCommandEncoder();
+    profile.phase("decode");
+    for (let i = 0; i <= passesPerSet; i++) profile.begin(encoder, "qkv").end();
+    await profile.finish({ decode: {} });
+    const create = device.createQuerySet;
+    device.createQuerySet = (desc) => {
+        if (calls.sets === 2) throw new Error("No more query sets");
+        return create(desc);
+    };
+    await profile.start();
+    const phases = {}, counters = benchmarkCounters(device, { stats: () => ({}) }, true, profile);
+    counters.phase(phases, "decode");
+    profile.position(1);
+    profile.begin(encoder, "qkv").end();
+    device.queue.submit([]);
+    counters.phase(phases);
+    assert.equal(await profile.finish(phases), "GPU timing unavailable");
+    assert.equal(phases.decode.gpu, undefined);
+    assert.ok(phases.decode.host.firstSubmitMs >= 0);
+    assert.equal(calls.destroyed, calls.sets);
+    assert.equal(calls.scopes, 0);
+    profile.destroy();
+});
+
+test("GPU windows report medians of per-step times only for matching, complete ranges", () => {
+    const trial = (duration, skipped = 0, last = 33) => ({
+        stage: "measured", variant: "default", turn: "opening", rates: { steadyTps: 1 }, fresh: 32, result: { generated: 3 },
+        comparison: { idsMatch: true, maxAbsLogitDiff: 0, maxAbsHiddenDiff: 0 }, optimizations: [], cache: {},
+        phases: { prefill: { host: {} }, decode: { host: {}, gpu: summarizeTimestamps(["qkv", "attentionKv"],
+            [1n, 1000001n, 1000002n, 1000002n + BigInt(duration) * 1000000n], skipped,
+            [{ first: 32, last, offset: 0 }]) } },
+    });
+    const trials = [trial(3), trial(7), trial(15, 4)];
+    const rows = () => benchmarkSummary({ variants: [{ id: "default" }], turns: [{ turn: "opening" }], trials });
+    const { profile, notes } = rows()[0];
+    assert.deepEqual(notes, ["Incomplete GPU samples excluded"]);
+    assert.deepEqual(profile.decode.coverage, { valid: 6, total: 10, completeRuns: 2, runs: 3 });
+    assert.equal(profile.decode.passMs.median, 6);
+    assert.deepEqual(profile.decode.windows[0].passMs, { min: 2, max: 4, n: 2, median: 3 });
+    assert.equal(profile.decode.windows[0].groups.attentionKv.median, 2.5);
+    trials.push(trial(1, 0, 32));
+    assert.deepEqual(rows()[0].profile.decode.windows, []);
+    const invalid = summarizeTimestamps(["qkv"], [0n, 0n], 0, [{ first: 32, last: 32, offset: 0 }]);
+    assert.equal(invalid.windows, undefined);
+});
+
 test("normal and host-only runs work without timestamp support or profiling allocations", async () => {
     const { device, calls } = mockDevice();
     device.features.clear();

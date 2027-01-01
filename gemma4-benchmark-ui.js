@@ -47,6 +47,32 @@ function settings(files) {
     };
 }
 
+function renderGpuWindows(decode, labels) {
+    const coverage = field("gpu-coverage"), table = field("gpu-positions");
+    coverage.hidden = !decode?.coverage;
+    const windows = decode?.windows ?? [];
+    field("gpu-windows").hidden = !windows.length;
+    if (!decode?.coverage) return;
+    const { valid, total, completeRuns, runs } = decode.coverage;
+    coverage.textContent = `Valid GPU timings for ${valid.toLocaleString()} of ${total.toLocaleString()} decode passes · ` +
+        `${completeRuns} of ${runs} runs complete`;
+    table.replaceChildren();
+    if (!windows.length) return;
+    const keys = Object.keys(labels).filter((key) => windows.some((w) => w.groups[key]));
+    const header = table.createTHead().insertRow(), body = table.createTBody();
+    for (const label of ["Positions", "Total", ...keys.map((key) => labels[key])]) {
+        const th = document.createElement("th");
+        th.textContent = label;
+        header.append(th);
+    }
+    for (const { first, last, passMs, groups } of windows) {
+        const row = body.insertRow();
+        row.insertCell().textContent = first === last ? first : first + "–" + last;
+        renderMetric(row.insertCell(), passMs, 3);
+        for (const key of keys) renderMetric(row.insertCell(), groups[key], 3);
+    }
+}
+
 function renderProfile(rows) {
     const select = field("sample"), table = field("timings");
     field("breakdown").hidden = !rows[0]?.profile;
@@ -81,6 +107,7 @@ function renderProfile(rows) {
         const groups = { qkv: "QKV", attentionKv: "Attention and KV", attentionOutput: "Attention output",
             ffnGate: "FFN gate", ffnUp: "FFN up and activation", ffnGateUp: "FFN gate and up",
             ffnDown: "FFN down", vocabulary: "Vocabulary scores", projection: "Other projection" };
+        renderGpuWindows(profile.decode, groups);
         for (const [key, title] of Object.entries(groups)) line(title, (p) => p.groups[key]);
         line("Between GPU passes", (p) => p.gapMs);
         line("Host to first submit", (p) => p.host.firstSubmitMs);
@@ -103,7 +130,8 @@ function renderMetric(cell, metric, digits = 2) {
         change.textContent = (metric.changePct > 0 ? "+" : "") + metric.changePct.toFixed(1) + "%";
         cell.append(change);
     }
-    cell.title = `${metric.min.toFixed(2)} – ${metric.max.toFixed(2)} (${metric.n} samples)`;
+    const precision = Math.max(digits, 2);
+    cell.title = `${metric.min.toFixed(precision)} – ${metric.max.toFixed(precision)} (${metric.n} samples)`;
 }
 
 function renderDecodeWindows(rows) {
