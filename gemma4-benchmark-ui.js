@@ -6,6 +6,7 @@ const hints = {
     queue: "Compare 2, 4 and 6 weight windows in flight using two buffers. Use RAM weights or a partial GPU cache. Peak counts live GPU buffers. Check elapsed time as well as waits.",
     wide: "Compare adaptive prefill with fixed caps of up to 128, 160 and 192 rows. Use a partial GPU cache and more than 96 new tokens. Peak shows the size of live GPU buffers during prefill.",
     "four-query": "Share keys and values across four queries in text prefill. Use at least eight fresh tokens. Compare warm prefill time and output agreement. The first run includes shader setup.",
+    "prefill-tail": "Skip unused projection work when the last 16-token tile holds 1–8 rows. Try 52 fresh rows, then 48 as a control. Requires tiled prefill.",
     batch: "Compare 32, 48, 64 and 96 rows where supported. Use at least 96 new tokens to exercise all sizes.",
     "decode-tiles": "Start tiled resident attention at position 32, 64 or 96 instead of 128. Try a short prompt and 100 outputs with profiling off. Prompts of 128 tokens or more already start on the default tiled path.",
     partial: "Disable partial GPU decode while keeping the weight cache. Full GPU decode stays enabled.",
@@ -195,6 +196,12 @@ function render(report) {
             activity.textContent = n + " early tiled step" + (n === 1 ? "" : "s");
             setting.append(activity);
         }
+        if (metrics.tailDispatches?.median) {
+            const activity = document.createElement("small");
+            const n = metrics.tailDispatches.median;
+            activity.textContent = n + " compact dispatch" + (n === 1 ? "" : "es");
+            setting.append(activity);
+        }
         if (notes.length) {
             const caveat = document.createElement("small");
             caveat.textContent = notes.join(", ");
@@ -233,7 +240,9 @@ export function setupGemmaBenchmark(run, fileInput) {
             for (const name of ["stream", "queue"]) {
                 sweep.querySelector(`[value="${name}"]`).disabled = value("location") === "gpu";
             }
-            sweep.querySelector('[value="packed"]').disabled = Number(value("batch")) < 8;
+            for (const name of ["packed", "prefill-tail"]) {
+                sweep.querySelector(`[value="${name}"]`).disabled = Number(value("batch")) < 8;
+            }
             if (sweep.selectedOptions[0]?.disabled) sweep.value = "default";
             field("size").textContent = "Generating dimensions…";
             import("./gemma4-microbenchmark.js").then(({ projectionPlan }) => {

@@ -32,6 +32,10 @@ test("projection shapes, block quantization and cache budgets match Gemma 4 12B"
     assert.deepEqual(plan("ffn", { experiment: "queue" }), ffn);
     assert.throws(() => plan("ffn", { location: "gpu", experiment: "queue" }), /RAM/);
     assert.throws(() => plan("down", { experiment: "packed" }), /eight/);
+    assert.throws(() => plan("down", { batch: 7, experiment: "prefill-tail" }), /eight/);
+    for (const batch of [8, 48, 49, 52, 56, 64, 65]) {
+        assert.deepEqual(plan("ffn", { batch, experiment: "prefill-tail" }), plan("ffn", { batch }));
+    }
     assert.throws(() => plan("down", { batch: 97 }), /Invalid/);
     assert.throws(() => plan("other"), /Unknown/);
 });

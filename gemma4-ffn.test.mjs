@@ -24,7 +24,7 @@ async function fixture(t, { tiled = false, gemmaTileLimit, limits, gemmaBenchmar
         createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
         async createComputePipelineAsync({ compute }) {
             builds.push(compute.entryPoint);
-            return { name: compute.entryPoint, getBindGroupLayout: () => ({}) };
+            return { name: compute.entryPoint, constants: compute.constants, getBindGroupLayout: () => ({}) };
         },
         pushErrorScope() {}, async popErrorScope() { return null; },
         createBuffer(options) {
@@ -45,14 +45,14 @@ async function fixture(t, { tiled = false, gemmaTileLimit, limits, gemmaBenchmar
             return {
                 copyBufferToBuffer(from, offset, to) { copies.push({ from, to }); }, finish() {},
                 beginComputePass() {
-                    let name, resources;
+                    let name, constants, resources;
                     return {
-                        setPipeline(pipeline) { name = pipeline.name; },
+                        setPipeline(pipeline) { name = pipeline.name; constants = pipeline.constants; },
                         setBindGroup(index, entries) { resources = entries; },
                         dispatchWorkgroups(x, y = 1) {
                             const last = resources.at(-1);
                             const span = last.size === 16 ? [...new Uint32Array(last.buffer.data, last.offset, 4)] : null;
-                            calls.push({ name, x, y, span, resources, input: resources[1].buffer, output: resources[2]?.buffer });
+                            calls.push({ name, constants, x, y, span, resources, input: resources[1].buffer, output: resources[2]?.buffer });
                         },
                         end() {},
                     };
@@ -278,6 +278,33 @@ test("shared-memory tiled prefill keeps its own projection and activation path",
     assert.equal(calls[1].y, 2);
     assert.equal(calls[1].span[0], 0);
     assert.notEqual(calls[0].output, calls[1].output);
+});
+
+test("compact prefill changes only eligible tiled dispatches and reuses both pipeline builds", async (t) => {
+    const seen = [];
+    const gemmaBenchmark = { variant: {}, projection: (kind) => seen.push(kind) };
+    const { kernels, calls, builds } = await fixture(t, { tiled: true, gemmaBenchmark });
+    for (const batch of [8, 9, 15, 16, 17, 20, 24, 25, 32, 47, 48, 49, 52, 56, 63, 64, 65, 96]) {
+        for (const compactTail of [true, false]) {
+            gemmaBenchmark.variant = { compactTail };
+            await kernels.gemmaMatvec(tensor(Q4_0), input(batch));
+            const active = compactTail && [8, 17, 20, 24, 49, 52, 56, 65].includes(batch);
+            assert.equal(calls.length, 1);
+            const { name, x, y, constants } = calls.pop();
+            assert.deepEqual([name, x, y], ["gemma_packed_prefill", 10, Math.ceil(batch / 16)]);
+            assert.deepEqual(constants, active ? { compact_prefill_tail: true } : undefined);
+            assert.equal(seen.pop(), active ? "tiledTail" : "tiled");
+        }
+    }
+    assert.deepEqual(builds, ["gemma_packed_prefill", "gemma_packed_prefill"]);
+    gemmaBenchmark.variant = { compactTail: true };
+    await kernels.gemmaFfn(tensor(Q4_0), tensor(Q8_0), tensor(Q4_0, 160, 96), input(52));
+    assert.deepEqual(calls.map((c) => c.constants?.compact_prefill_tail), [true, true, undefined, true]);
+    assert.equal(calls[2].name, "gemma_geglu");
+    for (const batch of [1, 7]) await kernels.gemmaMatvec(tensor(Q4_0), input(batch));
+    const portable = await fixture(t, { gemmaBenchmark });
+    await portable.kernels.gemmaMatvec(tensor(Q4_0), input(52));
+    assert.deepEqual(seen, ["tiledTail", "tiledTail", "tiledTail", "single", "packed4", "packed8"]);
 });
 
 test("benchmark portable rows override a tiled adapter and reset between turns", async (t) => {

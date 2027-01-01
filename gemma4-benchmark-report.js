@@ -3,7 +3,7 @@ import { decodeTileRows, decodeTileThreshold, earlierDecodeThresholds } from "./
 
 const MiB = 1024 ** 2;
 
-export function benchmarkVariants(experiment, rowLimit, intelFfn, wideRows = []) {
+export function benchmarkVariants(experiment, rowLimit, { packedFfn, tiledPrefill } = {}, wideRows = []) {
     const variants = [{ id: "default", label: "Default" }], skipped = [];
     const include = (name) => experiment === name || experiment === "all";
     if (include("stream")) {
@@ -31,6 +31,10 @@ export function benchmarkVariants(experiment, rowLimit, intelFfn, wideRows = [])
         } else skipped.push("Wide prefill exceeds the device limit.");
     }
     if (include("four-query")) variants.push({ id: "four-query", label: "Four queries", fourQuery: true });
+    if (include("prefill-tail")) {
+        if (tiledPrefill) variants.push({ id: "prefill-tail", label: "Compact final tile", compactTail: true });
+        else skipped.push("Partial prefill tiles require the tiled projection path on this device.");
+    }
     if (include("decode-tiles")) {
         if (experiment === "decode-tiles") variants[0].label = "Default (" + decodeTileThreshold + ")";
         for (const threshold of earlierDecodeThresholds) {
@@ -46,7 +50,7 @@ export function benchmarkVariants(experiment, rowLimit, intelFfn, wideRows = [])
     }
     if (include("kv")) variants.push({ id: "kv-off", label: "KV reuse off", retainKv: false });
     if (include("intel")) {
-        if (intelFfn) variants.push({ id: "intel-off", label: "Intel FFN off", intelFfn: false });
+        if (packedFfn) variants.push({ id: "intel-off", label: "Intel FFN off", intelFfn: false });
         else skipped.push("The Intel FFN comparison requires the Xe-LPG portable path.");
     }
     if (variants.length === 1 && experiment !== "default") {
@@ -234,6 +238,15 @@ function relativeMetrics(samples, defaults) {
     return metrics;
 }
 
+// A batch cap or a reused prefix can leave the final tile completely full.
+// Count actual weight-tile dispatches, including those in fused layers.
+function reportTail(group, phase, metrics, notes) {
+    const counts = group.map((t) => t.phases[phase].projections.tiledTail ?? 0);
+    metrics.tailDispatches = stats(counts);
+    if (!metrics.tailDispatches.max) notes.push("No compact final tile");
+    else if (!metrics.tailDispatches.min) notes.push("Compact final tile inactive in some runs");
+}
+
 function projectionSummary({ variants, trials }) {
     const rows = [];
     const measured = trials.filter((t) => t.stage === "measured");
@@ -255,6 +268,7 @@ function projectionSummary({ variants, trials }) {
             notes.push("Same stream window count");
         }
         if (group.some((t) => t.streamReduced)) notes.push("Streaming fallback");
+        if (variant.compactTail) reportTail(group, "projection", metrics, notes);
         if (variant.packedRows) {
             const kernel = "packed" + variant.packedRows;
             if (!group.some((t) => t.phases.projection.projections[kernel])) notes.push("Requested kernel inactive");
@@ -336,6 +350,7 @@ export function benchmarkSummary(report) {
             if (variant.decodeTileThreshold) metrics.earlyTileSteps = stats(group.map((t) => t.result.earlyTileSteps));
             if (variant.id === "default") defaults = metrics;
             const notes = caveats(variant, group, baseline);
+            if (variant.compactTail) reportTail(group, "prefill", metrics, notes);
             const windows = thresholds && (variant.id === "default" || variant.decodeTileThreshold)
                 ? windowSummary(group, baseline) : undefined;
             rows.push({ turn, windows, variant: variant.id, label: variant.label, runs: group.length, metrics,
