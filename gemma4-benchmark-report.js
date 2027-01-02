@@ -43,6 +43,8 @@ export function benchmarkVariants(experiment, rowLimit, paths = {}, wideRows = [
             variants.push({ id: "decode-" + threshold, label: "Tile at " + threshold, decodeTileThreshold: threshold });
         }
     }
+    // The second weight layout needs a dedicated cache reservation. Exclude it from "all".
+    if (experiment === "paired-scales") variants.push({ id: "paired-scales", label: "Paired scales", pairedScales: true });
     if (include("partial")) variants.push({ id: "partial-off", label: "Partial off", partial: false });
     if (include("fusion")) variants.push({ id: "fusion-on", label: "Paged fusion", pagedFusion: true });
     if (include("packed")) {
@@ -340,6 +342,10 @@ export function benchmarkSummary(report) {
             const group = measured.filter((t) => t.variant === variant.id);
             if (!group.length) continue;
             const metrics = relativeMetrics(group.map((t) => {
+                if (report.experiment === "paired-scales") {
+                    const peakBufferBytes = Math.max(...Object.values(t.phases).map((p) => p.peakBufferBytes));
+                    return { ...t.rates, elapsedMs: t.elapsedMs, peakBufferBytes };
+                }
                 if (report.experiment === "queue") {
                     const phases = Object.values(t.phases);
                     const total = (key) => phases.reduce((sum, p) => sum + p[key], 0);
@@ -352,6 +358,11 @@ export function benchmarkSummary(report) {
             if (variant.decodeTileThreshold) metrics.earlyTileSteps = stats(group.map((t) => t.result.earlyTileSteps));
             if (variant.id === "default") defaults = metrics;
             const notes = caveats(variant, group, baseline);
+            if (variant.pairedScales) {
+                const counts = group.map((t) => t.phases.decode?.projections.pairedDown ?? 0);
+                metrics.pairedDispatches = stats(counts);
+                if (counts.includes(0)) notes.push("Paired FFN inactive");
+            }
             if (variant.compactTail) reportTail(group, "prefill", metrics, notes);
             const windows = thresholds && (variant.id === "default" || variant.decodeTileThreshold)
                 ? windowSummary(group, baseline) : undefined;

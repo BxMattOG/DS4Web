@@ -305,3 +305,25 @@ test("device counters separate submissions, typed writes, mapped bytes, readback
     assert.equal(phases.head.readbacks, 2);
     assert.equal(phases.head.uploadBytes, 0);
 });
+
+test("paired-scale timing is opt-in and reports peak memory across all phases and actual dispatches", () => {
+    const experiment = "paired-scales";
+    const { variants } = benchmarkVariants(experiment, 96);
+    assert.deepEqual(variants.map((v) => v.id), ["default", experiment]);
+    assert.equal(variants[1].pairedScales, true);
+    assert.equal(benchmarkVariants("all", 96).variants.some((v) => v.pairedScales), false);
+    const trials = variants.map(({ id }, i) => ({
+        turn: "opening", stage: "measured", variant: id, elapsedMs: 200 - i * 10, result: { generated: 5 },
+        comparison: { idsMatch: true, maxAbsLogitDiff: 0, maxAbsHiddenDiff: 0 }, rates: { steadyTps: 10 },
+        cache: {}, optimizations: [], phases: { prefill: { peakBufferBytes: 5 }, head: { peakBufferBytes: 8 },
+            decode: { peakBufferBytes: 7 + 4 * i, projections: i ? { pairedDown: 8 } : {} } },
+    }));
+    const rows = () => benchmarkSummary({ experiment, variants, turns: [{ turn: "opening" }], trials });
+    assert.equal(rows()[0].metrics.peakBufferBytes.median, 8);
+    assert.equal(rows()[1].metrics.peakBufferBytes.median, 11);
+    assert.equal(rows()[1].metrics.elapsedMs.median, 190);
+    assert.equal(rows()[1].metrics.pairedDispatches.median, 8);
+    assert.deepEqual(rows()[1].notes, []);
+    delete trials[1].phases.decode.projections.pairedDown;
+    assert.deepEqual(rows()[1].notes, ["Paired FFN inactive"]);
+});

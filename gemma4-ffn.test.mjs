@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createFlashKernels, flashRowBytes, prepareGemmaHead, F16, Q4_0, Q8_0 } from "./flash-kernels.js";
 import { createGemmaAttention, createGemmaHistory } from "./gemma4-attention.js";
-import { createWeightCache } from "./weight-cache.js";
+import { checkPairedScaleBudget, pairedScalePlan, preparePairedScales } from "./gemma4-paired.js";
+import { gemmaLayouts, gemmaShape } from "./gemma4-weights.js";
+import { createWeightCache, planWeightCache } from "./weight-cache.js";
 import { computeShader } from "./gpu-dispatch.js";
 
 globalThis.GPUBufferUsage ??= { STORAGE: 128, UNIFORM: 64, COPY_DST: 8, COPY_SRC: 4, MAP_READ: 1 };
@@ -511,4 +513,107 @@ test("paged fusion does not retry cancellation as an unfused layer", async (t) =
     assert.equal(submit.mock.callCount(), 1);
     assert.ok(buffers.every((b) => b.destroyed === 1));
     kernels.endGemmaProjections();
+});
+
+test("12B paired scales fit the selected 10 GiB budget and reject 8 GiB or automatic caching", () => {
+    const { head, layers } = gemmaLayouts(gemmaShape);
+    const bind = (layout) => ({ tensor(id) {
+        const { dims: [columns, rows] } = layout.find((spec) => spec.id === id);
+        return tensor(id === "token_embd" ? Q8_0 : Q4_0, columns, rows);
+    } });
+    const limits = { maxComputeWorkgroupSizeX: 256, maxComputeInvocationsPerWorkgroup: 256, maxComputeWorkgroupStorageSize: 16384 };
+    const plan = pairedScalePlan({ shape: gemmaShape, head: bind(head), layers: layers.map(bind), tied: true }, limits);
+    assert.equal(plan.bytes, 1592524800);
+    const fileBytes = 7219673216;
+    const tileRows = (stride) => Math.floor(16 * 1024 ** 2 / stride);
+    const reserve = (gpuGiB) => checkPairedScaleBudget(plan, planWeightCache(fileBytes + plan.bytes, null, { gpuGiB }), tileRows);
+    assert.equal(reserve(10), 8793292800);
+    for (const limit of [null, 0, 2, 8]) assert.throws(() => reserve(limit), /8.19 GiB/);
+});
+
+test("paired down layout reserves both weight copies and rejects unsupported projections", () => {
+    const limits = { maxComputeWorkgroupSizeX: 128, maxComputeInvocationsPerWorkgroup: 128, maxComputeWorkgroupStorageSize: 512 };
+    const down = tensor(Q4_0, 15360, 3840), other = tensor(Q4_0, 3840, 15360), head = tensor(Q8_0, 3840, 262144);
+    const model = { shape: { hidden: 15360, embedding: 3840, sliding: [false] }, tied: true, head: { tensor: () => head },
+        layers: [{ tensor: (id) => id === "ffn_down" ? down : other }] };
+    const plan = pairedScalePlan(model, limits);
+    assert.equal(plan.stride, 8640);
+    assert.equal(plan.blocks, 480);
+    assert.equal(plan.bytes, 33177600);
+    const minimum = 7 * 33177600 + 262144 * 4080;
+    assert.equal(checkPairedScaleBudget(plan, { gpuLimit: minimum }, () => 100), minimum);
+    assert.throws(() => checkPairedScaleBudget(plan, { gpuLimit: minimum - 1 }, () => 100), /GPU weight cache/);
+    assert.throws(() => pairedScalePlan(model, { ...limits, maxComputeWorkgroupSizeX: 64 }), /128-thread/);
+    head.type = F16;
+    assert.throws(() => pairedScalePlan(model, limits), /output head/);
+    head.type = Q8_0;
+    down.type = Q8_0;
+    assert.throws(() => pairedScalePlan(model, limits), /Q4_0 FFN down/);
+    down.type = Q4_0;
+    down.columns = model.shape.hidden = 15328;
+    assert.throws(() => pairedScalePlan(model, limits), /512 columns/);
+});
+
+test("the weight budget counts alignment for each tile and the final short tile", () => {
+    const plan = { bytes: 288, original: [tensor(Q4_0, 32, 7)] };
+    // Two three-row tiles and one single-row tile. Rounding just the whole tensor misses four bytes.
+    assert.equal(checkPairedScaleBudget(plan, { gpuLimit: 420 }, () => 3), 288 + 56 + 56 + 20);
+    assert.throws(() => checkPairedScaleBudget(plan, { gpuLimit: 416 }, () => 3), /GPU weight cache/);
+    assert.throws(() => checkPairedScaleBudget(plan, { gpuLimit: 420 }, () => 0), /tile limit/);
+});
+
+test("paired preparation uses original tiles, including a short tail, and releases only the new buffers", async (t) => {
+    const { device, calls, buffers, modules } = await fixture(t);
+    const signal = new AbortController().signal;
+    const down = tensor(Q4_0, 1024, 7), original = [{}, {}, {}];
+    const plan = { down: [down], stride: 576, blocks: 32, bytes: 7 * 576 };
+    const cache = { async useResidentBatch(batch, submit) {
+        assert.deepEqual(batch, [{ tensor: down, rows: 7, stride: 576, tile: 3 }]);
+        submit([original]);
+        return true;
+    } };
+    let waits = 0;
+    device.queue.onSubmittedWorkDone = async () => { waits++; };
+    const paired = await preparePairedScales(device, cache, () => 3, plan, signal);
+    assert.equal(waits, 1);
+    assert.deepEqual(modules, ["gemma4-paired.wgsl"]);
+    assert.equal(paired.pipeline.name, "gemma_paired_down");
+    assert.equal(paired.setup.tiles, 3);
+    assert.equal(paired.setup.bytes, plan.bytes);
+    assert.deepEqual(calls.map((c) => c.x), [3, 3, 1]);
+    assert.deepEqual(buffers.map((b) => b.size), [3 * 576, 3 * 576, 576]);
+    for (const [i, call] of calls.entries()) {
+        assert.equal(call.name, "gemma_pair_scales");
+        assert.deepEqual(call.constants, { blocks: 32 });
+        assert.equal(call.resources[0].buffer, original[i]);
+        assert.equal(call.resources[1].buffer, paired.weights.get(down)[i]);
+    }
+    paired.destroy();
+    paired.destroy();
+    assert.equal(paired.weights.size, 0);
+    assert.ok(buffers.every((b) => b.destroyed === 1));
+});
+
+test("paired setup stops on cancellation, cache loss or failed allocation without retaining partial copies", async (t) => {
+    const { device, buffers, modules } = await fixture(t, { tiled: true });
+    const plan = { down: Array.from({ length: 5 }, () => tensor(Q4_0, 512, 1)), stride: 288, blocks: 16, bytes: 1440 };
+    for (const mode of ["cancel", "evict", "fail"]) {
+        const controller = new AbortController();
+        let batches = 0;
+        const cache = { async useResidentBatch(batch, submit) {
+            if (++batches === 2) {
+                if (mode === "evict") return false;
+                throw Error("failed allocation");
+            }
+            assert.equal(batch.length, 4);
+            submit(batch.map(() => [{}]));
+            return true;
+        } };
+        device.queue.onSubmittedWorkDone = async () => { if (mode === "cancel") controller.abort(); };
+        await assert.rejects(preparePairedScales(device, cache, () => 4, plan, controller.signal),
+            mode === "cancel" ? /aborted/ : mode === "evict" ? /left the GPU/ : /failed allocation/);
+        assert.equal(batches, mode === "cancel" ? 1 : 2);
+        assert.ok(buffers.every((b) => b.destroyed === 1));
+    }
+    assert.ok(modules.includes("gemma4-paired-subgroup.wgsl"));
 });
