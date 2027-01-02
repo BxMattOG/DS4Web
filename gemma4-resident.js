@@ -178,11 +178,17 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
             const positionBuffer = allocate(16, uniform | io);
             const normalizedParams = fixed.uniform(Float32Array.of(epsilon, 1, 0, 0));
             const activate = subgroup ? work(gelu, { 0: up, 2: gate }, Math.ceil(hidden / 128)) : null;
-            const alignment = Math.max(16, device.limits.minUniformBufferOffsetAlignment), layout = packed.getBindGroupLayout(0);
+            const alignment = Math.max(16, device.limits.minUniformBufferOffsetAlignment);
+            const paired = pipelines.benchmark?.variant.pairedScales ? pipelines.benchmark.paired : null;
+            const defaultLayout = packed.getBindGroupLayout(0), pairedLayout = paired?.pipeline.getBindGroupLayout(0);
             let planIndex = 0;
-            function project(from, to, gated = false) {
+            function project(from, to, gated = false, replacement = null) {
                 const index = planIndex++, { tensor, rows, tile, stride } = plans[index];
-                const tiles = Math.ceil(rows / tile);
+                const tiles = Math.ceil(rows / tile), buffers = replacement?.weights.get(tensor);
+                if (replacement && buffers?.length !== tiles) throw new Error("Missing paired FFN tiles.");
+                const layout = replacement ? pairedLayout : defaultLayout;
+                const pipeline = replacement?.pipeline ?? packed;
+                const fourRows = subgroup || !!replacement;
                 const params = fixed.table(`decode:${tensor.type}:${tensor.columns}:${stride}:${rows}:${tile}:${+gated}`, () => {
                     const data = new Uint32Array((tiles + 1) * alignment / 4);
                     data.set([tensor.columns, stride, tensor.type, 1]);
@@ -191,16 +197,17 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                 });
                 let groups;
                 return (pass, weights) => {
-                    groups ??= weights[index].map((buffer, i) => device.createBindGroup({ layout, entries: [
+                    groups ??= (buffers ?? weights[index]).map((buffer, i) => device.createBindGroup({ layout, entries: [
                         ...items([buffer, from, to]),
                         { binding: 3, resource: { buffer: params, size: 16 } },
                         { binding: 4, resource: { buffer: params, offset: (i + 1) * alignment, size: 16 } },
                     ] }));
-                    pass.setPipeline(packed);
+                    pass.setPipeline(pipeline);
+                    if (replacement) pipelines.benchmark.projection("pairedDown", groups.length);
                     for (const [i, group] of groups.entries()) {
                         pass.setBindGroup(0, group);
                         const count = Math.min(tile, rows - i * tile);
-                        pass.dispatchWorkgroups(subgroup ? Math.ceil(count / 4) : count);
+                        pass.dispatchWorkgroups(fourRows ? Math.ceil(count / 4) : count);
                     }
                 };
             }
@@ -233,7 +240,7 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                 ];
                 const gateStep = project(normalized, gate), upStep = project(normalized, up, !subgroup);
                 const down = [
-                    project(gate, projected),
+                    project(gate, projected, false, paired),
                     normalize(residual, projected, x, postFfn, layerParams),
                 ];
                 const pages = [], readOffset = offset;

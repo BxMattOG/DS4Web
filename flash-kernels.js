@@ -280,6 +280,7 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
         gelu: () => pipeline("packed", "gemma_geglu"),
         generic: () => flash.pipeline("expert_project"),
     };
+    if (gemmaBenchmark) gemmaBenchmark.tileRows = gemmaPipelines.tileRows;
     let prefillWeightLimit;
     function checkGemmaWeightCache() {
         const stats = weightCache?.stats();

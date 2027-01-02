@@ -818,6 +818,27 @@ Full residency in [`createGemmaResident`](../gemma4-resident.js) requires Q4_0 o
 - The **resident attention** path already splits longer histories into 32-row tiles and merges the summaries on device. Compare [decode thresholds](#resident-decode-attention-threshold) at the same context positions before tuning tile width. The portable [attention shader](../gemma4-attention.wgsl) performs a barrier-based reduction for each key. A subgroup variant should retain the portable fallback and compare logits around ring wrap and global page transitions.
 - For **sampling** at positive temperatures, full logits return to the CPU for softcapping, probability mass and sorting in [`sampleFlashToken`](../flash-engine.js). The initial output head also returns full logits at temperature zero. First reuse compact greedy selection for that head. Then profile sampled output. A GPU shortlist needs exact mass accounting and a full-row fallback whenever top-p, min-p, suppression or rounded ties could change the winner. Compare seeded samples and random draw counts.
 
+### Experimental paired FFN scales
+
+The [dedicated comparison](BENCHMARK.md#testing-paired-ffn-scales) tests a different read pattern for the resident Q4_0 down projection. A GGUF block stores a two-byte half scale followed by 16 payload bytes. This puts half the payloads between word boundaries. The [GPU packing pass](../gemma4-paired.wgsl) moves the scales to the front of each row and aligns the payloads. In groups of 16 blocks, it stores the scales for blocks `b` and `b + 8` in a single word. Each lane can load both scales at once and accumulate two successive blocks in the original order. Both the portable and [32-lane subgroup](../gemma4-paired-subgroup.wgsl) shaders handle four rows per workgroup, including partial last groups.
+
+The 12B down projection has 3,840 rows of 480 blocks, or 33,177,600 bytes per layer. The layout preserves the encoded values and size. Keeping a second copy for 48 layers costs 1,592,524,800 bytes. The [benchmark worker](../gemma4-paired.js) reserves this within the chosen GPU weight limit, packs up to four layers per submission, waits for completion and checks cancellation. It releases the extra buffers when the run finishes or fails. This avoids changing any cached GGUF tile shared with prefill.
+
+**Earlier hardware evidence.** A standalone synthetic FFN test on AMD Strix Halo used the portable path and four rotating down buffers. Over 26 balanced rounds the median FFN time fell from 917.5 to 770.0 µs and the down operation from 311.3 to 163.8 µs. That probe repacked on the CPU outside the timed interval. The paired shader also changes workgroup geometry and specializes the Q4_0 loop, so the timings cannot isolate the contribution of the paired scale load alone.
+
+**Integrated shader checks.** Chromium 156 on Linux with SwiftShader ran the full-width 15,360 → 3,840 down operation. Every repacked byte matched an independent CPU implementation. Across ten alternating timed pairs after two warm-ups, all 38,400 output values matched exactly. Median wall time from encoding through readback was 599.60 ms for the default and 241.05 ms for paired scales. The subgroup pipeline compiled on this adapter. Execution used the portable path.
+
+On the two-layer fixture, 40 single steps and 32 paired greedy decisions with FP32 and FP16 KV matched across decoders, including sliding-window wrap. Single-step logits and appended KV rows had zero maximum absolute difference. These software tests verify the implementation. A full-size GGUF run on each target GPU is needed to evaluate end-to-end performance and setup cost.
+
+Two unprofiled runs used a 28-token opening, a 48-token follow-up with 16 reused tokens, 16 outputs per turn and four measured rounds. All 256 measured output IDs matched per run. The first run preceded a correction to the reported per-tile padding. Both used the same shaders and fully resident fixture. Steady throughput varied enough to reverse the result.
+
+| SwiftShader run | Opening tok/s, default → paired | Follow-up tok/s, default → paired |
+| --- | ---: | ---: |
+| Initial | 13.29 → 13.54 (+1.8%) | 12.47 → 13.57 (+8.7%) |
+| Repeat | 11.55 → 10.79 (−6.5%) | 11.43 → 10.56 (−7.6%) |
+
+The reduced model has only 32 output rows per down matrix, split into 11 small dispatches to exercise uneven tiles. Gemma 4 12B normally uses two dispatches for 3,840 rows with a 16 MiB tile limit. The reduced model cannot predict the full model's speedup.
+
 ### Resident decode attention threshold
 
 With one KV page, [resident attention](../gemma4-resident.js) now switches from direct attention to parallel 32-row tiles at zero-based position **32**. Adapters explicitly marked as fallback by WebGPU keep **128**. The [threshold sweep](BENCHMARK.md#testing-decode-attention-thresholds) still tests 32, 64, 96 and 128. Scratch space, page alignment, workgroup limits and multi-page handling retain their existing checks. This affects the resident layers of full and partial decode. A prompt starting at 128 or later takes the same path under either cutoff.
