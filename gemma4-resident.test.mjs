@@ -27,16 +27,16 @@ function plan(model, available, { end = 0, device = limits } = {}) {
     return planGemmaResident(model, histories, model.context, device, cache, () => 128);
 }
 
-test("early decode changes only the threshold for eligible resident tile plans", () => {
+test("resident attention defaults to position 32 and guards all benchmark thresholds", () => {
     const histories = [{ width: 256, window: 1024 }, { width: 512, window: 0 }];
     const check = (capacity, override, pageRows = 512, max = 1024 ** 2, limit = 65535) =>
         decodeTilePlan({ capacity, pageRows, partialBytes: 33024 }, histories, 16, max, limit, override);
-    for (const override of [undefined, null, 0, -1, 48, "32", 128]) {
-        assert.equal(check(128, override).tiled, false);
-        assert.equal(check(129, override).threshold, 128);
-        assert.equal(check(129, override).tiled, true);
+    for (const override of [undefined, null, 0, -1, 48, "128", 160]) {
+        assert.equal(check(32, override).tiled, false);
+        assert.equal(check(33, override).threshold, 32);
+        assert.equal(check(33, override).tiled, true);
     }
-    for (const threshold of [32, 64, 96]) {
+    for (const threshold of [32, 64, 96, 128]) {
         assert.equal(check(threshold, threshold).tiled, false);
         const plan = check(threshold + 1, threshold);
         assert.equal(plan.threshold, threshold);
@@ -46,6 +46,13 @@ test("early decode changes only the threshold for eligible resident tile plans",
         assert.equal(check(129, threshold, 512, plan.tileScratchBytes - 1).tiled, false);
         assert.equal(check(129, threshold, 512, plan.tileScratchBytes, 4).tiled, false);
     }
+    const fallback = (requested, isFallbackAdapter = true) => decodeTilePlan(
+        { capacity: 52, pageRows: 512, partialBytes: 33024 }, histories, 16, 1024 ** 2, 65535, requested, { isFallbackAdapter });
+    assert.equal(fallback(undefined, false).tiled, true);
+    assert.equal(fallback().threshold, 128);
+    assert.equal(fallback().tiled, false);
+    assert.equal(fallback(32).tiled, true);
+    assert.equal(fallback(128, false).tiled, false);
     const ring = decodeTilePlan({ capacity: 65, pageRows: 512, partialBytes: 0 }, histories.slice(0, 1), 16, 65536, 3, 64);
     assert.equal(ring.tiled, true);
     assert.equal(ring.tileScratchBytes, 3 * 258 * 16 * 4);

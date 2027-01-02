@@ -1,5 +1,5 @@
 import { benchmarkSummary } from "./gemma4-benchmark-report.js";
-import { earlierDecodeThresholds, decodeTileThreshold } from "./gemma4-decode-tiles.js";
+import { decodeTileThresholds } from "./gemma4-decode-tiles.js";
 
 const hints = {
     stream: "Compare the default 16 MiB stream window with 4 MiB, 8 MiB and streaming off. Use a GPU cache smaller than the model.",
@@ -8,7 +8,7 @@ const hints = {
     "four-query": "Share keys and values across four queries in text prefill. Use at least eight fresh tokens. Compare warm prefill time and output agreement. The first run includes shader setup.",
     "prefill-tail": "Skip unused projection work when the last 16-token tile holds 1–8 rows. Try 52 fresh rows, then 48 as a control. Requires tiled prefill.",
     batch: "Compare 32, 48, 64 and 96 rows where supported. Use at least 96 new tokens to exercise all sizes.",
-    "decode-tiles": "Start tiled resident attention at position 32, 64 or 96 instead of 128. Try a short prompt and 100 outputs with profiling off. Prompts of 128 tokens or more already start on the default tiled path.",
+    "decode-tiles": "Compare tiled resident attention starting at 32, 64, 96 and 128. Hardware defaults to 32 and fallback adapters to 128. Try a prompt under 32 tokens and 160 outputs with profiling off.",
     partial: "Disable partial GPU decode while keeping the weight cache. Full GPU decode stays enabled.",
     fusion: "Keep the attention output and feed-forward block on the GPU for paged layers. Compare prefill and decode readbacks with a partial or zero GPU weight cache.",
     packed: "Compare the automatic path with the portable four- and eight-row projection kernels.",
@@ -144,7 +144,7 @@ function renderDecodeWindows(rows) {
         const row = table.insertRow();
         if (variant === "default") row.className = "baseline";
         row.insertCell().textContent = (turn === "opening" ? "Opening" : "Follow-up") + " · " + label;
-        for (const band of [...earlierDecodeThresholds, decodeTileThreshold]) {
+        for (const band of decodeTileThresholds) {
             const cell = row.insertCell(), sample = windows[band];
             renderMetric(cell, sample?.ms);
             if (sample) cell.title = `Positions ${sample.first}–${sample.last} · ` + cell.title;

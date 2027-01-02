@@ -815,12 +815,25 @@ Full residency in [`createGemmaResident`](../gemma4-resident.js) requires Q4_0 o
 - **Resident initialization** follows the first emitted token. Even with [warm pipelines and parameters](#reusing-gpu-setup-across-replies), the engine still checks residency, allocates mutable state, creates bind groups and reuses or seeds KV. Profile this work separately from the first decode step. Any reuse of bind groups must account for eviction and changes to KV, scratch and weight buffers.
 - To maintain the **host KV mirror**, each step submits six eight-layer groups, copies the new KV for all 48 layers and maps a combined result. Compact greedy selection reduces a 1 MiB logits row to 4 KiB of candidates, but still returns 672 KiB of FP32 KV or 336 KiB of FP16 KV. Greedy pairing can reduce the score component to 16 bytes per step and share a mapping across two steps. The KV copy remains. Test asynchronous double-buffered host snapshots with bounded lag. Never release the only valid copy of a dirty page. Require eviction, wrap, cancellation and rejected-pair tests before delaying a commit.
 - **Submission overhead** includes scanning the resident tile map and encoding the layer passes again at each step. Test fewer submits per token and a cache generation counter to avoid rebuilding tile lists when unchanged. Preserve synchronous validation before submission, cooperative cancellation and watchdog headroom on slower devices.
-- The **resident attention** path already splits longer histories into 32-row tiles and merges the summaries on device. Compare [earlier thresholds](#resident-decode-attention-threshold) at the same context positions before tuning tile width. The portable [attention shader](../gemma4-attention.wgsl) performs a barrier-based reduction for each key. A subgroup variant should retain the portable fallback and compare logits around ring wrap and global page transitions.
+- The **resident attention** path already splits longer histories into 32-row tiles and merges the summaries on device. Compare [decode thresholds](#resident-decode-attention-threshold) at the same context positions before tuning tile width. The portable [attention shader](../gemma4-attention.wgsl) performs a barrier-based reduction for each key. A subgroup variant should retain the portable fallback and compare logits around ring wrap and global page transitions.
 - For **sampling** at positive temperatures, full logits return to the CPU for softcapping, probability mass and sorting in [`sampleFlashToken`](../flash-engine.js). The initial output head also returns full logits at temperature zero. First reuse compact greedy selection for that head. Then profile sampled output. A GPU shortlist needs exact mass accounting and a full-row fallback whenever top-p, min-p, suppression or rounded ties could change the winner. Compare seeded samples and random draw counts.
 
 ### Resident decode attention threshold
 
-For a single KV page, [resident attention](../gemma4-resident.js) normally uses one workgroup per query head up to position 127. From position 128 it can split the history into 32-row tiles, run workgroups in parallel and merge their softmax summaries. At short lengths the extra dispatch and scratch traffic can cost more than the parallelism saves. The [threshold experiment](BENCHMARK.md#testing-decode-attention-thresholds) changes both scratch planning and dispatch for resident layers. Existing device limits and multi-page handling still apply.
+With one KV page, [resident attention](../gemma4-resident.js) now switches from direct attention to parallel 32-row tiles at zero-based position **32**. Adapters explicitly marked as fallback by WebGPU keep **128**. The [threshold sweep](BENCHMARK.md#testing-decode-attention-thresholds) still tests 32, 64, 96 and 128. Scratch space, page alignment, workgroup limits and multi-page handling retain their existing checks. This affects the resident layers of full and partial decode. A prompt starting at 128 or later takes the same path under either cutoff.
+
+#### Hardware measurements
+
+The following full-model runs compared the previous 128 cutoff with 32 in Edge 159 with GPU profiling. Both used fully resident Gemma 4 12B Q4_0 weights, FP32 KV, the same prompt IDs, a 52-token opening and a 96-token follow-up with 48 reused tokens. Each turn generated 100 tokens. The rates are steady medians. Decode time adds the two first-to-last-token intervals per round before taking the median.
+
+| Adapter | Measured rounds | Opening tok/s, 128 → 32 | Follow-up tok/s, 128 → 32 | Decode time, 128 → 32 |
+| --- | ---: | ---: | ---: | ---: |
+| AMD Strix Halo, portable | 5 | 10.54 → 11.89 | 11.04 → 11.83 | 18.37 → 16.74 s |
+| NVIDIA Blackwell, subgroups | 3 | 14.45 → 17.84 | 15.77 → 17.79 | 13.30 → 11.30 s |
+
+The earlier setting improved steady throughput on both turns in every paired round. On AMD, opening attention and KV time at positions 96–127 fell from 30.69 to 9.68 ms per step. At 128–150 both paths used tiles and took 9.73 and 9.76 ms. Only positions 52–63 distinguished 32 from 64 on these prompts. Shorter positions, other adapters and partial residency need separate hardware measurements. Generated IDs matched the warm reference for each turn. The model benchmark compares logits at the end of prefill, before the first decode step.
+
+#### Software checks
 
 On Chromium 156 with SwiftShader, the isolated FP32 tiled path took longer in **16 of 18** comparisons between positions 32 and 127. The median change across the 18 latency ratios was **+12.3%**. Each trial timed one layer from command encoding through readback with the same generated input already on the GPU. The two shapes used 16 query heads, eight KV heads at width 256 for sliding attention and one KV head at width 512 for global attention. These are medians of eight trials per path after two warm-ups, alternating order.
 
@@ -834,14 +847,16 @@ A separate **Synthetic · full** test used the portable decoder, two layers, an 
 
 | Threshold | Opening tok/s | Follow-up tok/s | Opening 96–127 ms/token | Follow-up 97–127 ms/token |
 | ---: | ---: | ---: | ---: | ---: |
-| 128 (default) | 42.28 | 38.50 | 23.28 | 21.85 |
+| 128 (fallback default) | 42.28 | 38.50 | 23.28 | 21.85 |
 | 32 | 41.58 | 37.77 | 23.23 | 23.05 |
 | 64 | 42.73 | 36.21 | 22.55 | 23.25 |
 | 96 | 42.37 | 37.59 | 22.10 | 23.50 |
 
 All 3,200 measured output IDs matched the warm default for their turn. Separate tests with fixed inputs near the four thresholds compared the full decode logits and new KV rows. With FP32 KV, the largest absolute differences were 3.73 × 10⁻⁷ in logits and 1.08 × 10⁻⁶ in KV. The isolated full-width attention outputs differed by at most 1.20 × 10⁻⁷ with FP32 KV and 3.58 × 10⁻⁷ with FP16 KV. Equal greedy choices do not guarantee identical scores.
 
-On the follow-up, all variants used the same tiled path at 128–159, yet the medians in this control range varied by up to 14.3% from the default. These software measurements show no reliable overall gain. Keep the default at 128 pending tests on physical adapters with the full model.
+On the follow-up, all variants used the same tiled path at 128–159, yet the medians in this control range varied by up to 14.3% from the default. These software measurements show no reliable overall gain. A separate short-context check at positions 32, 33, 40, 47, 48 and 51 found tiling slower in 10 of 12 FP32 comparisons on SwiftShader, with a median latency increase of 10.0%. This is why fallback adapters retain the later cutoff. These timings do not predict hardware throughput.
+
+With a 28-token opening and 48-token follow-up, all 896 measured synthetic IDs matched across four rounds of the four cutoffs with profiling off. At 128 and 32 respectively, steady rates were 46.54 and 45.45 tok/s on opening and 49.13 and 45.36 tok/s on follow-up. Separate single-step and paired greedy checks for 32 versus 128 started at positions 31, 47, 51, 63, 95 and 127 and included a 65-row sliding window. The maximum absolute differences were 5.78 × 10⁻⁷ in single-step logits and 2.27 × 10⁻⁶ in appended KV rows across both precisions. All 108 predictions matched.
 
 ### Draft verification
 
