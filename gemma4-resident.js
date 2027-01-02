@@ -4,7 +4,7 @@ import { filterGemmaLogits, gemmaEmbedding, gemmaFrequencies, gemmaGreedyCandida
 import { gemmaShaders } from "./gemma4-setup.js";
 import { storageLimit, withGpuErrors } from "./gpu-dispatch.js";
 import { gemmaGlobalPageRows, gemmaGpuKvBudget, gemmaRingRows, uploadGemmaKv } from "./gemma4-prefill.js";
-import { decodeTilePlan, decodeTileRows as tileRows, decodeTileThreshold } from "./gemma4-decode-tiles.js";
+import { decodeTilePlan, decodeTileRows as tileRows, decodeTileReference } from "./gemma4-decode-tiles.js";
 
 export function gemmaResidentKvPlan(histories, heads, limits, total) {
     const max = storageLimit(limits);
@@ -88,7 +88,7 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
         device.limits.maxComputeInvocationsPerWorkgroup >= 128 && device.limits.maxComputeWorkgroupSizeX >= 128;
     const paged = partialBytes > 0 && capacity > pageRows;
     const { threshold, tilePageBytes, tileScratchBytes, tiled } = decodeTilePlan(
-        plan, histories, heads, max, limit, pipelines.benchmark?.variant.decodeTileThreshold);
+        plan, histories, heads, max, limit, pipelines.benchmark?.variant.decodeTileThreshold, device.adapterInfo);
     const earlyTiles = pipelines.benchmark?.earlyTiles;
 
     const storage = GPUBufferUsage.STORAGE, uniform = GPUBufferUsage.UNIFORM;
@@ -306,8 +306,8 @@ export async function createGemmaResident(device, cache, pipelines, model, allHi
                                 page.partial(pass, heads, Math.ceil(Math.min(position + 1 - page.first, page.rows) / tileRows));
                             }
                             merge(pass);
-                            // Count changed positions once across layers, including both rows in a greedy pair.
-                            if (earlyTiles && position < decodeTileThreshold && pages.length <= 1) earlyTiles.add(position);
+                            // Count positions tiled before the old cutoff once across layers, including both rows in a greedy pair.
+                            if (earlyTiles && position < decodeTileReference && pages.length <= 1) earlyTiles.add(position);
                         } else if (pages.length > 1) {
                             for (const page of pages) page.partial(pass);
                             merge(pass);

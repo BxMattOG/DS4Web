@@ -1,9 +1,10 @@
 // Shared by the worker, the diagnostics view and model-free tests.
-import { decodeTileRows, decodeTileThreshold, earlierDecodeThresholds } from "./gemma4-decode-tiles.js";
+import { decodeTileReference, decodeTileRows, decodeTileThresholds, defaultDecodeTileThreshold } from "./gemma4-decode-tiles.js";
 
 const MiB = 1024 ** 2;
 
-export function benchmarkVariants(experiment, rowLimit, { packedFfn, tiledPrefill } = {}, wideRows = []) {
+export function benchmarkVariants(experiment, rowLimit, paths = {}, wideRows = []) {
+    const { packedFfn, tiledPrefill, decodeTileThreshold = defaultDecodeTileThreshold() } = paths;
     const variants = [{ id: "default", label: "Default" }], skipped = [];
     const include = (name) => experiment === name || experiment === "all";
     if (include("stream")) {
@@ -36,8 +37,9 @@ export function benchmarkVariants(experiment, rowLimit, { packedFfn, tiledPrefil
         else skipped.push("Partial prefill tiles require the tiled projection path on this device.");
     }
     if (include("decode-tiles")) {
-        if (experiment === "decode-tiles") variants[0].label = "Default (" + decodeTileThreshold + ")";
-        for (const threshold of earlierDecodeThresholds) {
+        variants[0] = { id: "default", label: "Default (" + decodeTileThreshold + ")", decodeTileThreshold };
+        for (const threshold of decodeTileThresholds) {
+            if (threshold === decodeTileThreshold) continue;
             variants.push({ id: "decode-" + threshold, label: "Tile at " + threshold, decodeTileThreshold: threshold });
         }
     }
@@ -147,7 +149,7 @@ function caveats(variant, trials, baseline) {
         notes.push("Same batches");
     }
     if (variant.fourQuery && !trials.some((t) => t.result.fourQueryBatches)) notes.push("Four-query attention inactive");
-    if (variant.decodeTileThreshold) {
+    if (variant.decodeTileThreshold && variant.decodeTileThreshold < decodeTileReference) {
         const active = trials.filter((t) => t.result.earlyTileSteps > 0).length;
         if (!active) notes.push("No earlier tiled steps");
         else if (active < trials.length) notes.push("Earlier tiling inactive in some runs");
@@ -294,7 +296,7 @@ export function decodeWindows({ tokenMs, result, decodeMode, comparison }) {
         const pos = result.promptTokens + i;
         const band = Math.floor(pos / decodeTileRows) * decodeTileRows;
         // Never split the time of a pair between two position ranges.
-        if (pos + size > band + decodeTileRows || band < decodeTileRows || band > decodeTileThreshold) continue;
+        if (pos + size > band + decodeTileRows || band < decodeTileRows || band > decodeTileReference) continue;
         const sample = windows[band] ??= { first: pos, size, intervals: [] };
         sample.last = pos + size - 1;
         sample.intervals.push((tokenMs[i + size] - tokenMs[i]) / size);
@@ -308,7 +310,7 @@ function windowSummary(group, baseline) {
     const trials = group.map(decodeWindows);
     const defaults = baseline.map(decodeWindows);
     const windows = {};
-    for (const band of [...earlierDecodeThresholds, decodeTileThreshold]) {
+    for (const band of decodeTileThresholds) {
         const reference = defaults[0]?.[band];
         if (!reference) continue;
         const { first, last, size } = reference;

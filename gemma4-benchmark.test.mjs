@@ -10,7 +10,8 @@ test("the sweep changes one option at a time and skips unsupported comparisons",
     assert.deepEqual(skipped, []);
     assert.deepEqual(variants.map((v) => v.id), ["default", "stream-0", "stream-4", "stream-8", "queue-4", "queue-6", "batch-32",
         "batch-48", "batch-64", "wide-auto", "batch-128", "batch-160", "batch-192",
-        "four-query", "prefill-tail", "decode-32", "decode-64", "decode-96", "partial-off", "fusion-on", "packed-4", "packed-8", "kv-off", "intel-off"]);
+        "four-query", "prefill-tail", "decode-64", "decode-96", "decode-128", "partial-off", "fusion-on", "packed-4", "packed-8", "kv-off", "intel-off"]);
+    assert.deepEqual(variants[0], { id: "default", label: "Default (32)", decodeTileThreshold: 32 });
     for (const variant of variants.slice(1)) assert.equal(Object.keys(variant).length, 3);
     const limited = benchmarkVariants("all", 32);
     assert.equal(limited.skipped.length, 6);
@@ -70,19 +71,32 @@ test("decode timing uses total prompt length, keeps the control band and skips u
     assert.deepEqual(decodeWindows(trial), {});
 });
 
+test("fallback adapters keep the 128 baseline and can exercise the hardware default", () => {
+    const { variants } = benchmarkVariants("decode-tiles", 96, { decodeTileThreshold: 128 });
+    assert.deepEqual(variants.map((v) => v.id), ["default", "decode-32", "decode-64", "decode-96"]);
+    assert.deepEqual(variants.map((v) => v.decodeTileThreshold), [128, 32, 64, 96]);
+    assert.equal(variants[0].label, "Default (128)");
+    const other = benchmarkVariants("partial", 96, { decodeTileThreshold: 128 });
+    assert.deepEqual(other.variants[0], { id: "default", label: "Default" });
+    assert.equal(other.variants[1].decodeTileThreshold, undefined);
+});
+
 test("decode sweep checks actual activity and compares matching per-run medians only", () => {
     const { variants } = benchmarkVariants("decode-tiles");
-    assert.deepEqual(variants.map((v) => v.decodeTileThreshold), [undefined, 32, 64, 96]);
+    assert.deepEqual(variants.map((v) => v.decodeTileThreshold), [32, 64, 96, 128]);
     const trials = variants.map(({ id }, i) => ({
         variant: id, turn: "opening", stage: "measured", rates: { steadyTps: 100 }, decodeMode: "full", residentLayers: 2,
         comparison: { idsMatch: true, maxAbsLogitDiff: 0, maxAbsHiddenDiff: 0 },
-        fresh: 61, cache: {}, optimizations: [], result: { promptTokens: 61, generated: 6, earlyTileSteps: [0, 5, 2, 0][i] },
+        fresh: 61, cache: {}, optimizations: [], result: { promptTokens: 61, generated: 6, earlyTileSteps: [5, 2, 0, 0][i] },
         phases: { prefill: {} }, tokenMs: [1, 200, 202, 206, 210, 214],
     }));
     const rows = () => benchmarkSummary({ variants, turns: [{ turn: "opening" }], trials });
-    assert.deepEqual(rows()[3].notes, ["No earlier tiled steps"]);
+    assert.deepEqual(rows()[2].notes, ["No earlier tiled steps"]);
+    assert.deepEqual(rows()[3].notes, []);
+    assert.equal(rows()[3].metrics.earlyTileSteps.median, 0);
+    assert.equal(rows()[0].metrics.earlyTileSteps.median, 5);
     assert.deepEqual(rows()[1].notes, []);
-    assert.equal(rows()[1].metrics.earlyTileSteps.median, 5);
+    assert.equal(rows()[1].metrics.earlyTileSteps.median, 2);
     trials.push({ ...trials[1], tokenMs: [1, 100, 102, 106, 108, 110] });
     assert.deepEqual(rows()[1].windows[64], { first: 64, last: 65, size: 1,
         ms: { n: 2, median: 3, min: 2, max: 4, changePct: -25 } });

@@ -3,6 +3,7 @@ import { loadModel } from "./flash-weights.js";
 import { createGemmaAttention } from "./gemma4-attention.js";
 import { benchmarkComparison, benchmarkDecode, benchmarkRates, benchmarkSchedule, benchmarkVariants } from "./gemma4-benchmark-report.js";
 import { generateGemma } from "./gemma4-engine.js";
+import { defaultDecodeTileThreshold } from "./gemma4-decode-tiles.js";
 import { createGemmaProfiler } from "./gemma4-profiler.js";
 import { createGemmaTokenizer } from "./gemma4-tokenizer.js";
 import { availableLocalRam, createWeightCache, planWeightCache, weightUploadWindow } from "./weight-cache.js";
@@ -269,14 +270,15 @@ async function runGenerationBenchmark(device, files, options, signal, send, comm
     kernels.gemmaAttention = await createGemmaAttention(device, signal, counters.profiler);
     const rowLimit = kernels.gemmaPrefillRows ?? 32;
     const wideRows = kernels.gemmaWideRows(model.shape.hidden);
-    const { variants, skipped } = benchmarkVariants(experiment, rowLimit, counters.paths, wideRows);
+    const paths = { ...counters.paths, decodeTileThreshold: defaultDecodeTileThreshold(common.adapter) };
+    const { variants, skipped } = benchmarkVariants(experiment, rowLimit, paths, wideRows);
     const schedule = [...benchmarkSchedule(variants, repeats)];
     const turns = await Promise.all(prompts.map(async ({ turn, chat }) => ({
         turn, tokens: chat.ids.length, sha256: await promptHash(chat.ids),
     })));
     const total = schedule.length * turns.length;
     const header = {
-        ...common, schema: "ds4web-gemma-benchmark/1", paths: counters.paths, fileBytes, layers: model.layers.length,
+        ...common, schema: "ds4web-gemma-benchmark/1", paths, fileBytes, layers: model.layers.length,
         quantization: model.quantization, context: model.context,
         ffnGgmlTypes: [...new Set(model.layers.map((l) => l.tensor("ffn_gate").type))],
         precision: options.half ? "FP16" : "FP32", maxTokens, exact: options.exact,
