@@ -3,6 +3,11 @@ import { decodeTileReference, decodeTileRows, decodeTileThresholds, defaultDecod
 
 const MiB = 1024 ** 2;
 
+export function supportsFfnPairTest(operation, format, batch) {
+    return ["gate", "down", "ffn"].includes(operation) && format === "Q4_0" &&
+        batch >= 8 && (batch % 8 === 0 || batch > 32);
+}
+
 export function benchmarkVariants(experiment, rowLimit, paths = {}, wideRows = []) {
     const { packedFfn, tiledPrefill, decodeTileThreshold = defaultDecodeTileThreshold() } = paths;
     const variants = [{ id: "default", label: "Default" }], skipped = [];
@@ -32,6 +37,12 @@ export function benchmarkVariants(experiment, rowLimit, paths = {}, wideRows = [
         } else skipped.push("Wide prefill exceeds the device limit.");
     }
     if (include("four-query")) variants.push({ id: "four-query", label: "Four queries", fourQuery: true });
+    if (experiment === "prefill-pairs") {
+        // Repeat the exact automatic path under a second label to expose timing variation.
+        variants.push({ id: "repeat", label: "Default repeat" });
+        if (tiledPrefill || packedFfn) variants.push({ id: "ffn-single", label: "Portable FFN ×8", ffnRows: 1 });
+        variants.push({ id: "prefill-pairs", label: "Two FFN rows", ffnRows: 2 });
+    }
     if (include("prefill-tail")) {
         if (tiledPrefill) variants.push({ id: "prefill-tail", label: "Compact final tile", compactTail: true });
         else skipped.push("Partial prefill tiles require the tiled projection path on this device.");
@@ -252,6 +263,21 @@ function reportTail(group, phase, metrics, notes) {
     else if (!metrics.tailDispatches.min) notes.push("Compact final tile inactive in some runs");
 }
 
+function reportFfnRows(variant, group, baseline, phase, metrics, notes) {
+    const key = variant.ffnRows === 2 ? "ffnPairs" : "ffnSingle";
+    const counts = group.map((t) => t.phases[phase].projections[key] ?? 0);
+    metrics.ffnRowDispatches = stats(counts);
+    if (!metrics.ffnRowDispatches.max) notes.push("No eligible Q4_0 FFN batches");
+    else if (!metrics.ffnRowDispatches.min) notes.push("FFN test inactive in some runs");
+    if (phase === "prefill" && baseline.length &&
+        [...group, ...baseline].some((t) => t.batches.join() !== baseline[0].batches.join())) notes.push("Different prefill batches");
+    if (metrics.ffnRowDispatches.min && group.every((t) => t.portableComparison)) {
+        const comparisons = group.map((t) => t.portableComparison);
+        metrics.portableDiff = stats(comparisons.map((c) => c.maxAbsDiff ?? c.maxAbsLogitDiff));
+        if (comparisons.some((c) => c.idsMatch === false)) notes.push("Portable token mismatch");
+    }
+}
+
 function projectionSummary({ variants, trials }) {
     const rows = [];
     const measured = trials.filter((t) => t.stage === "measured");
@@ -273,6 +299,7 @@ function projectionSummary({ variants, trials }) {
             notes.push("Same stream window count");
         }
         if (group.some((t) => t.streamReduced)) notes.push("Streaming fallback");
+        if (variant.ffnRows) reportFfnRows(variant, group, baseline, "projection", metrics, notes);
         if (variant.compactTail) reportTail(group, "projection", metrics, notes);
         if (variant.packedRows) {
             const kernel = "packed" + variant.packedRows;
@@ -365,6 +392,7 @@ export function benchmarkSummary(report) {
                 metrics[variant.fixedQ4 ? "fixedQ4Dispatches" : "pairedDispatches"] = stats(counts);
                 if (counts.includes(0)) notes.push(variant.fixedQ4 ? "Fixed Q4 inactive" : "Paired FFN inactive");
             }
+            if (variant.ffnRows) reportFfnRows(variant, group, baseline, "prefill", metrics, notes);
             if (variant.compactTail) reportTail(group, "prefill", metrics, notes);
             const windows = thresholds && (variant.id === "default" || variant.decodeTileThreshold)
                 ? windowSummary(group, baseline) : undefined;

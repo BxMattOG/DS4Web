@@ -273,6 +273,7 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
         parameters,
         packed: () => pipeline("packed", "gemma_packed"),
         packedEight: () => pipeline("packed", "gemma_packed_eight"),
+        ffnPairs: () => pipeline("packed", "gemma_ffn_pairs"),
         packedDecode: () => pipeline("packed", "gemma_packed_decode"),
         packedPrefill: tiledPrefill ? (compact) => pipeline("packed", "gemma_packed_prefill",
             compact ? { compact_prefill_tail: true } : undefined) : null,
@@ -437,7 +438,8 @@ export async function createFlashKernels(device, signal, weightCache, { gemmaTil
 
 function encodeGemmaProjection(device, pass, plan, from, to, params, offsets, batch, align, first, last, weightAt, grid, scratch) {
     const { rows, packed, tiled, tile, layout, pipeline } = plan;
-    plan.benchmark?.projection(tiled ? (plan.compact ? "tiledTail" : "tiled") : !packed ? "plain" : batch === 1 ? "single" :
+    plan.benchmark?.projection(plan.ffnRows === 2 ? "ffnPairs" : plan.ffnRows === 1 ? "ffnSingle" :
+        tiled ? (plan.compact ? "tiledTail" : "tiled") : !packed ? "plain" : batch === 1 ? "single" :
         plan.tokens === 8 ? "packed8" : "packed4", last - first);
     pass.setPipeline(pipeline);
     for (let i = first; i < last; i++) {
@@ -451,7 +453,7 @@ function encodeGemmaProjection(device, pass, plan, from, to, params, offsets, ba
         pass.setBindGroup(0, scratch ? scratch.bind(pipeline, offsets, i, weight, create) : create());
         const count = Math.min(tile, rows - i * tile);
         if (tiled) pass.dispatchWorkgroups(Math.ceil(count / 16), Math.ceil(batch / 16));
-        else pass.dispatchWorkgroups(count, packed ? Math.ceil(batch / plan.tokens) : batch);
+        else pass.dispatchWorkgroups(plan.ffnRows === 2 ? Math.ceil(count / 2) : count, packed ? Math.ceil(batch / plan.tokens) : batch);
     }
 }
 
@@ -534,7 +536,7 @@ async function runGemmaResidentPrefill(device, signal, cache, parts, input, batc
             const elements = batch * plans[attentionOut + 1].rows;
             const gate = scratch("gate", elements * 4);
             const g = plans[attentionOut + 1], u = plans[attentionOut + 2];
-            if (layer.packedGateUp && g.tensor.type === Q4_0 && u.tensor.type === Q4_0) {
+            if (layer.packedGateUp && !g.ffnRows && g.tensor.type === Q4_0 && u.tensor.type === Q4_0) {
                 if (profile) pass = profile.begin(encoder, "ffnGateUp", pass);
                 pipelines.benchmark?.projection("intelGateUp", g.tiles);
                 const params = fixed.uniform(g.shape), gateSpans = spans(g);
@@ -697,22 +699,31 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
         // The last 16-token group can use just the low accumulator in each lane.
         const tail = batch % 16;
         const compactTail = benchmark?.variant.compactTail && tail > 0 && tail <= 8;
+        // The dedicated experiment changes only Q4_0 FFN projections at
+        // eight-token batch sizes. Keep attention and shorter tails on auto.
+        const autoEight = batch % 8 === 0 || batch > 32;
+        const testRows = benchmark?.variant.ffnRows;
+        const ffnStart = ffn ? tilesToRead.length - 3 : benchmark?.singleFfn ? 0 : tilesToRead.length;
+        const eligible = testRows && autoEight && ffnStart < tilesToRead.length &&
+            tilesToRead.slice(ffnStart).every(({ tensor }) => tensor.type === Q4_0);
         for (const { tensor, rows, stride, tile } of tilesToRead) {
             const { type, columns } = tensor, packed = isPacked(type);
             if (tile < 1 || !(packed || [F32, F16, BF16].includes(type))) throw new Error("Unsupported Gemma matrix layout.");
-            const portableRows = benchmark?.variant.packedRows;
+            const ffnRows = eligible && plans.length >= ffnStart ? testRows : undefined;
+            const portableRows = ffnRows ? 8 : benchmark?.variant.packedRows;
             const tiled = packed && batch >= 8 && !portableRows && gemmaPipelines.packedPrefill !== null;
             // Standalone FFNs and fused layers both end in gate, up, down.
             // Only the portable packed shader interprets span.x as a GeGLU flag.
             const portable = packed && !tiled;
             // Limit overlapping tail work to wide batches. Short uneven batches
             // keep their four-token kernel and single-token decode is unchanged.
-            const eight = portableRows ? portableRows === 8 && batch >= 8 : batch % 8 === 0 || batch > 32;
+            const eight = portableRows ? portableRows === 8 && batch >= 8 : autoEight;
             const tokens = portable && eight ? 8 : 4;
             const gated = portable && ffn && plans.length === tilesToRead.length - 2;
             const compact = tiled && compactTail;
             const pipeline = tiled ? await gemmaPipelines.packedPrefill(compact)
                 : portable && batch === 1 ? await gemmaPipelines.packedDecode()
+                : ffnRows === 2 ? await gemmaPipelines.ffnPairs()
                 : tokens === 8 ? await gemmaPipelines.packedEight()
                 : packed ? await gemmaPipelines.packed() : await gemmaPipelines.generic();
             const tiles = Math.ceil(rows / tile);
@@ -721,7 +732,7 @@ function createGemmaProjection(device, signal, cache, gemmaPipelines) {
                 for (let i = 0; i < tiles; i++) table.set([+gated, i * tile, rows, 0xbf800000], i * offsetStride / 4);
                 return table;
             };
-            plans.push({ benchmark, tensor, rows, packed, tiled, compact, stride, tile, tiles, spans, pipeline, tokens, gated, layout: pipeline.getBindGroupLayout(0),
+            plans.push({ benchmark, tensor, rows, packed, tiled, compact, stride, tile, tiles, spans, pipeline, tokens, gated, ffnRows, layout: pipeline.getBindGroupLayout(0),
                 shape: Uint32Array.of(columns, stride, type, packed ? batch : 1) });
         }
         return plans;

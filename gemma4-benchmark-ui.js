@@ -1,4 +1,4 @@
-import { benchmarkSummary } from "./gemma4-benchmark-report.js";
+import { benchmarkSummary, supportsFfnPairTest } from "./gemma4-benchmark-report.js";
 import { decodeTileThresholds } from "./gemma4-decode-tiles.js";
 
 const hints = {
@@ -6,6 +6,7 @@ const hints = {
     queue: "Compare 2, 4 and 6 weight windows in flight using two buffers. Use RAM weights or a partial GPU cache. Peak counts live GPU buffers. Check elapsed time as well as waits.",
     wide: "Compare adaptive prefill with fixed caps of up to 128, 160 and 192 rows. Use a partial GPU cache and more than 96 new tokens. Peak shows the size of live GPU buffers during prefill.",
     "four-query": "Share keys and values across four queries in text prefill. Use at least eight fresh tokens. Compare warm prefill time and output agreement. The first run includes shader setup.",
+    "prefill-pairs": "Share eight tokens of input between two Q4_0 FFN output rows. Try 96 or 52 fresh rows and six runs. Default repeat measures timing variation.",
     "prefill-tail": "Skip unused projection work when the last 16-token tile holds 1–8 rows. Try 52 fresh rows, then 48 as a control. Requires tiled prefill.",
     batch: "Compare 32, 48, 64 and 96 rows where supported. Use at least 96 new tokens to exercise all sizes.",
     "decode-tiles": "Compare tiled resident attention starting at 32, 64, 96 and 128. Hardware defaults to 32 and fallback adapters to 128. Try a prompt under 32 tokens and 160 outputs with profiling off.",
@@ -16,7 +17,7 @@ const hints = {
     packed: "Compare the automatic path with the portable four- and eight-row projection kernels.",
     kv: "Disable GPU KV retention across prefill batches and the handoff to decode. Prompt prefix reuse stays enabled.",
     intel: "Disable the combined gate and up projection on the Intel Xe-LPG portable path.",
-    all: "Run the shared comparisons against one default. Fixed Q4 and paired FFN scales run separately. Unsupported comparisons are listed in the report.",
+    all: "Run the shared comparisons against one default. Two-row FFN prefill, Fixed Q4 and paired FFN scales run separately. Unsupported comparisons are listed in the report.",
     default: "Measure the current automatic kernels with the selected cache budgets.",
 };
 const field = (name) => document.getElementById("benchmark-" + name);
@@ -164,6 +165,10 @@ function render(report) {
     field("results").hidden = !rows.length && !report.skipped.length;
     body.replaceChildren();
     notes.textContent = report.skipped.join(" ");
+    if (report.experiment === "prefill-pairs") {
+        notes.textContent = "Default repeat runs the same code as Default. Compare both before interpreting small timing changes.";
+        if (report.variants.some((v) => v.ffnRows === 1)) notes.textContent += " Portable FFN ×8 uses one output row per workgroup.";
+    }
     const fixed = report.trials.find((t) => t.fixedQ4Setup)?.fixedQ4Setup;
     if (fixed) {
         notes.textContent = `Fixed Q4 uses the original ${fixed.columns} × ${fixed.rows} weights. Shader setup took ${fixed.compileMs.toFixed(1)} ms. No repacking or extra weight buffers.`;
@@ -211,6 +216,16 @@ function render(report) {
             const activity = document.createElement("small");
             const n = metrics.earlyTileSteps.median;
             activity.textContent = n + " early tiled step" + (n === 1 ? "" : "s");
+            setting.append(activity);
+        }
+        if (metrics.ffnRowDispatches?.median) {
+            const activity = document.createElement("small");
+            const n = metrics.ffnRowDispatches.median;
+            activity.textContent = n + " FFN dispatch" + (n === 1 ? "" : "es");
+            if (metrics.portableDiff) {
+                const delta = metrics.portableDiff.max;
+                activity.textContent += " · Max Δ vs portable " + (delta ? delta.toExponential(2) : "0");
+            }
             setting.append(activity);
         }
         if (metrics.tailDispatches?.median) {
@@ -264,6 +279,8 @@ export function setupGemmaBenchmark(run, fileInput) {
             for (const name of ["packed", "prefill-tail"]) {
                 sweep.querySelector(`[value="${name}"]`).disabled = Number(value("batch")) < 8;
             }
+            sweep.querySelector('[value="prefill-pairs"]').disabled =
+                !supportsFfnPairTest(value("operation"), value("format"), Number(value("batch")));
             if (sweep.selectedOptions[0]?.disabled) sweep.value = "default";
             field("size").textContent = "Generating dimensions…";
             import("./gemma4-microbenchmark.js").then(({ projectionPlan }) => {

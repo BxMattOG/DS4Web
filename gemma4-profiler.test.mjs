@@ -329,3 +329,17 @@ test("projection medians exclude cold work and incomplete timestamps while retai
     assert.deepEqual(rows[0].notes, ["Incomplete GPU samples excluded"]);
     assert.deepEqual(rows[1].notes, ["Same stream window count"]);
 });
+
+test("the two-row microbenchmark only accepts eligible Q4 FFN projections", () => {
+    const experiment = "prefill-pairs";
+    for (const operation of ["gate", "down", "ffn"]) {
+        for (const batch of [8, 24, 33, 48, 49, 52, 95, 96]) {
+            assert.deepEqual(plan(operation, { experiment, batch }), plan(operation, { batch }));
+        }
+        for (const batch of [1, 7, 9, 17, 31]) assert.throws(() => plan(operation, { experiment, batch }), /Q4_0 FFN/);
+        assert.throws(() => plan(operation, { experiment, format: "Q8_0", batch: 48 }), /Q4_0 FFN/);
+    }
+    for (const operation of ["slidingQkv", "globalOutput", "pagedFfn"]) {
+        assert.throws(() => plan(operation, { experiment, batch: 48 }), /Q4_0 FFN/);
+    }
+});
