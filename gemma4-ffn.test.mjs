@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createFlashKernels, flashRowBytes, prepareGemmaHead, F16, Q4_0, Q8_0 } from "./flash-kernels.js";
 import { createGemmaAttention, createGemmaHistory } from "./gemma4-attention.js";
-import { checkPairedScaleBudget, pairedScalePlan, preparePairedScales } from "./gemma4-paired.js";
+import { checkPairedScaleBudget, fixedQ4Plan, pairedScalePlan, prepareFixedQ4, preparePairedScales } from "./gemma4-paired.js";
 import { gemmaLayouts, gemmaShape } from "./gemma4-weights.js";
 import { createWeightCache, planWeightCache } from "./weight-cache.js";
 import { computeShader } from "./gpu-dispatch.js";
@@ -522,11 +522,17 @@ test("12B paired scales fit the selected 10 GiB budget and reject 8 GiB or autom
         return tensor(id === "token_embd" ? Q8_0 : Q4_0, columns, rows);
     } });
     const limits = { maxComputeWorkgroupSizeX: 256, maxComputeInvocationsPerWorkgroup: 256, maxComputeWorkgroupStorageSize: 16384 };
-    const plan = pairedScalePlan({ shape: gemmaShape, head: bind(head), layers: layers.map(bind), tied: true }, limits);
+    const model = { shape: gemmaShape, head: bind(head), layers: layers.map(bind), tied: true };
+    const plan = pairedScalePlan(model, limits);
     assert.equal(plan.bytes, 1592524800);
     const fileBytes = 7219673216;
     const tileRows = (stride) => Math.floor(16 * 1024 ** 2 / stride);
     const reserve = (gpuGiB) => checkPairedScaleBudget(plan, planWeightCache(fileBytes + plan.bytes, null, { gpuGiB }), tileRows);
+    // The fixed shader also works with a partial cache. Only the first layer has to fit.
+    const fixed = (gpuLimit) => fixedQ4Plan(model, limits, { gpuLimit }, tileRows);
+    assert.deepEqual(fixed(2 * 1024 ** 3), { blocks: 480, columns: 15360, rows: 3840, firstLayerBytes: 126074880 });
+    assert.equal(fixed(126074880).blocks, 480);
+    assert.throws(() => fixed(126074879), /first layer/);
     assert.equal(reserve(10), 8793292800);
     for (const limit of [null, 0, 2, 8]) assert.throws(() => reserve(limit), /8.19 GiB/);
 });
@@ -616,4 +622,43 @@ test("paired setup stops on cancellation, cache loss or failed allocation withou
         assert.ok(buffers.every((b) => b.destroyed === 1));
     }
     assert.ok(modules.includes("gemma4-paired-subgroup.wgsl"));
+});
+
+test("Fixed Q4 requires compatible down projections and an eligible first layer", async (t) => {
+    const { device } = await fixture(t);
+    const down = tensor(Q4_0, 96, 32), other = tensor(Q8_0, 32, 96);
+    const model = { shape: { hidden: 96, embedding: 32, sliding: [true] },
+        layers: [{ tensor: (id) => id === "ffn_down" ? down : other }] };
+    const plan = () => fixedQ4Plan(model, device.limits, { gpuLimit: 65536 }, () => 3);
+    assert.equal(plan().blocks, 3);
+    other.type = F16;
+    assert.throws(plan, /first layer/);
+    other.type = Q8_0;
+    down.type = Q8_0;
+    assert.throws(plan, /Q4_0 FFN down/);
+    down.type = Q4_0;
+    down.columns = 64;
+    assert.throws(plan, /Q4_0 FFN down/);
+    down.columns = model.shape.hidden = 95;
+    assert.throws(plan, /32 columns/);
+    device.limits.maxComputeWorkgroupStorageSize = 256;
+    assert.throws(plan, /512 bytes/);
+});
+
+for (const tiled of [false, true]) test(`Fixed Q4 specializes the ${tiled ? "subgroup" : "portable"} shader without weight copies`, async (t) => {
+    const { device, modules, builds, buffers, calls, copies } = await fixture(t, { tiled });
+    const signal = new AbortController().signal;
+    const plan = { blocks: 480, columns: 15360, rows: 3840 };
+    await assert.rejects(prepareFixedQ4(device, plan, AbortSignal.abort()), /aborted/);
+    assert.deepEqual(modules, []);
+    const first = await prepareFixedQ4(device, plan, signal);
+    const next = await prepareFixedQ4(device, plan, signal);
+    assert.equal(first.pipeline, next.pipeline);
+    assert.deepEqual(first.pipeline.constants, { blocks: 480 });
+    assert.equal(first.projection, "fixedQ4Down");
+    assert.equal(first.setup.extraWeightBytes, 0);
+    assert.equal(first.weights, undefined);
+    assert.deepEqual(modules, [tiled ? "gemma4-paired-subgroup.wgsl" : "gemma4-paired.wgsl"]);
+    assert.deepEqual(builds, ["gemma_fixed_q4_down"]);
+    assert.equal(buffers.length + calls.length + copies.length, 0);
 });

@@ -9,13 +9,14 @@ const hints = {
     "prefill-tail": "Skip unused projection work when the last 16-token tile holds 1–8 rows. Try 52 fresh rows, then 48 as a control. Requires tiled prefill.",
     batch: "Compare 32, 48, 64 and 96 rows where supported. Use at least 96 new tokens to exercise all sizes.",
     "decode-tiles": "Compare tiled resident attention starting at 32, 64, 96 and 128. Hardware defaults to 32 and fallback adapters to 128. Try a prompt under 32 tokens and 160 outputs with profiling off.",
+    "fixed-q4": "Specialize the resident FFN down projection for Q4_0. Reuse the original weights with a full or partial GPU cache. Try 100 outputs and 4 runs with profiling off.",
     "paired-scales": "Compare resident FFN decode with paired Q4_0 scales. Use Selected GGUF with a 10 GiB GPU cache or Synthetic · full. The 12B layout needs 1.48 GiB extra within the cache limit. Try 100 outputs and 4 runs.",
     partial: "Disable partial GPU decode while keeping the weight cache. Full GPU decode stays enabled.",
     fusion: "Keep the attention output and feed-forward block on the GPU for paged layers. Compare prefill and decode readbacks with a partial or zero GPU weight cache.",
     packed: "Compare the automatic path with the portable four- and eight-row projection kernels.",
     kv: "Disable GPU KV retention across prefill batches and the handoff to decode. Prompt prefix reuse stays enabled.",
     intel: "Disable the combined gate and up projection on the Intel Xe-LPG portable path.",
-    all: "Run each comparison except paired FFN scales against one default. Unsupported comparisons are listed in the report.",
+    all: "Run the shared comparisons against one default. Fixed Q4 and paired FFN scales run separately. Unsupported comparisons are listed in the report.",
     default: "Measure the current automatic kernels with the selected cache budgets.",
 };
 const field = (name) => document.getElementById("benchmark-" + name);
@@ -163,6 +164,10 @@ function render(report) {
     field("results").hidden = !rows.length && !report.skipped.length;
     body.replaceChildren();
     notes.textContent = report.skipped.join(" ");
+    const fixed = report.trials.find((t) => t.fixedQ4Setup)?.fixedQ4Setup;
+    if (fixed) {
+        notes.textContent = `Fixed Q4 uses the original ${fixed.columns} × ${fixed.rows} weights. Shader setup took ${fixed.compileMs.toFixed(1)} ms. No repacking or extra weight buffers.`;
+    }
     const setup = report.trials.find((t) => t.pairedSetup)?.pairedSetup;
     if (setup) {
         notes.textContent = `One-time setup used ${bytes(setup.bytes)} for ${setup.layers} layers. Shader setup took ${setup.compileMs.toFixed(1)} ms and GPU packing took ${setup.packMs.toFixed(1)} ms. Both layouts stay allocated during timing.`;
@@ -195,9 +200,10 @@ function render(report) {
             counts.textContent = count(metrics.streamFences.median, "fence") + ", " + count(metrics.streamWaits.median, "wait");
             setting.append(counts);
         }
-        if (report.experiment === "paired-scales") {
+        if (report.experiment === "paired-scales" || report.experiment === "fixed-q4") {
             const detail = document.createElement("small");
             detail.textContent = metrics.elapsedMs.median.toFixed(1) + " ms total";
+            if (metrics.fixedQ4Dispatches) detail.textContent += " · " + metrics.fixedQ4Dispatches.median + " Fixed Q4 dispatches";
             if (metrics.pairedDispatches) detail.textContent += " · " + metrics.pairedDispatches.median + " paired dispatches";
             setting.append(detail);
         }
@@ -244,6 +250,7 @@ export function setupGemmaBenchmark(run, fileInput) {
         field("prompts").hidden = field("precision-field").hidden = micro;
         field("profile-info").hidden = !field("profile").checked;
         const experiment = field("experiment");
+        experiment.querySelector('[value="fixed-q4"]').disabled = value("source") === "paged";
         experiment.querySelector('[value="paired-scales"]').disabled = !["model", "full"].includes(value("source"));
         if (experiment.selectedOptions[0]?.disabled) experiment.value = "default";
         if (micro) {

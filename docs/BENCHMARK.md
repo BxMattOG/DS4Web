@@ -20,6 +20,7 @@ Start with a single comparison. With three repetitions and two turns, the stream
 | Why does a discrete GPU slow down at 2 GiB with 8 GiB of RAM cache? | **Weight streaming** compares two staging buffers of up to 16 MiB each by default with 8 MiB, 4 MiB and streaming off. | Compare queue submissions, streamed bytes, window counts and slot waits. Verify that measured weight-cache file reads are zero. |
 | Is the CPU waiting too often for the GPU? | **[Stream queue depth](#testing-stream-queue-depth)** allows up to 2, 4 or 6 uploads in flight at a fixed window size. | Check elapsed time, fences, waits, peak buffer sizes and output agreement. |
 | When should resident decode start tiling? | **[Decode attention threshold](#testing-decode-attention-thresholds)** compares positions 32, 64, 96 and 128. Use a short prompt and enough output to pass position 128. | Check ms per token at matching positions, early tiled steps and greedy IDs. |
+| Can FFN decode use the original Q4_0 weights more efficiently? | **[Fixed Q4 FFN decode](#testing-fixed-q4-ffn-decode)** specializes the down projection on resident layers. | Compare steady tok/s, elapsed time, shader setup, active dispatches and greedy IDs at the same residency. |
 | Can aligned Q4_0 reads speed up FFN decode? | **[Paired FFN scales](#testing-paired-ffn-scales)** compares the original and repacked down projections in a separate full-residency run. | Check setup time, peak bytes, greedy IDs, paired dispatches, steady tok/s and total time. |
 | Does the resident prefix help at the same budget? | **Partial GPU decode** disables the resident prefix. Fully resident decode stays enabled. | Check resident layers, readbacks per decode step, second-token gap and steady throughput. |
 | Does removing a readback per paged layer help? | **Paged layer fusion** compares the default with [experimental GPU normalization and residuals](PERFORMANCE.md#experimental-paged-layer-fusion). Use synthetic partial or a GGUF with a limited GPU cache. | Compare prefill and decode readbacks, throughput, greedy IDs and logit differences. A fully resident warm turn may have no eligible layers. |
@@ -31,7 +32,19 @@ Start with a single comparison. With three repetitions and two turns, the stream
 | Does GPU KV reuse help? | **GPU KV reuse** disables retained prefill KV and its handoff to decode together. | Check KV reuse and upload bytes, prefill time and the second-token gap. In-memory prompt prefix reuse remains enabled. |
 | Does the combined FFN projection help Intel Xe-LPG? | **Intel Xe-LPG FFN** disables the combined gate and up kernel on eligible devices. | Look for `intelGateUp` in the default prefill counters. Only eligible Q4_0 layers use this kernel. |
 
-**Default only** measures the automatic path. **All experiments** shares one default across comparisons and lists unsupported settings. It excludes paired FFN scales because that experiment reserves additional weight memory. The default uses the 16 MiB stream and up to 96 rows on eligible devices. A change to a limit can leave actual work unchanged. Inspect fallback warnings and effective counters before attributing a speedup.
+**Default only** measures the automatic path. **All experiments** shares one default across comparisons and lists unsupported settings. The Fixed Q4 and paired FFN scale experiments run separately. Both need resident layers and the paired experiment reserves additional weight memory. The default uses the 16 MiB stream and up to 96 rows on eligible devices. A change to a limit can leave actual work unchanged. Inspect fallback warnings and effective counters before attributing a speedup.
+
+### Testing Fixed Q4 FFN decode
+
+Select **Benchmark → Selected GGUF → Fixed Q4 FFN decode (experimental)**. This compares the [specialized shader](PERFORMANCE.md#experimental-fixed-q4-ffn-decode) with the default for the FFN down projection of each resident layer. Both settings bind the same original Q4_0 weight tiles. Prefill, attention, the paged suffix, chat settings and the GGUF file stay unchanged.
+
+1. Choose a model with Q4_0 down projections. Use FP32 KV, 100 output tokens, four measured rounds and profiling off. Replay the same prompt IDs on each device. Start with full residency if possible. With the 12B Q4_0 model and a tied Q8_0 output head, the original weights occupy about 6.71 GiB. Keep space for KV, scratch and browser overhead.
+2. Repeat separately with a partial cache, for example 2 GiB of GPU weights and 8 GiB of RAM weights if available. Only fully cached layers use the new shader. The first complete layer must fit. Fully paged or mixed execution, changes in the resident layer count for the same turn after warm-up, and missing Fixed Q4 dispatches stop the comparison.
+3. Check greedy IDs, lengths and resident layer counts. Compare **Steady tok/s**, total elapsed time, the second-token gap and peak live buffer sizes. **Max logit Δ** compares the prompt scores, before the specialized kernel runs. A separate profiled run shows the FFN down group, including residual normalization. For a comparison with **Paired FFN scales**, use identical full-residency settings and account for the setup cost in each run.
+
+The final cold trial records `fixedQ4Setup` with the matrix dimensions, number of blocks per row, first-layer weight bytes, extra weight bytes and shader setup time. Shader loading and compilation take place between cold generation and warm-up. The JSON records actual tile dispatches in `phases.decode.projections.fixedQ4Down` and their median in `metrics.fixedQ4Dispatches`. Peak live bytes count GPU buffers allocated by the application, excluding driver memory.
+
+For a quick check without a model, use **Synthetic · full** or **Synthetic · partial**. Both use a two-layer model with 1,024 FFN columns. The partial test uses a 64 KiB GPU weight cache to keep one layer resident. These fixtures exercise short final tiles and are too small to predict 12B throughput.
 
 ### Testing paired FFN scales
 
@@ -44,7 +57,7 @@ Use **Benchmark → Selected GGUF → Paired FFN scales (experimental)** to meas
 
 The final cold trial carries `pairedSetup` with `compileMs`, `packMs`, `bytes`, `tiles` and `layers`. Packing runs after cold generation, outside turn timings, and reads the cached weights on the GPU. The header records the combined budget, `pairedScaleBytes` and `minimumGpuBytes`. The trial's `cache.gpuLimit` excludes the reservation. Both measured settings keep both layouts allocated. Peak counts logical live GPU buffers across the turn. The JSON reports `phases.decode.projections.pairedDown` and median `metrics.pairedDispatches` for the paired path.
 
-For a model-free check, use **Synthetic · full**. This sweep widens the two-layer fixture's FFN to 1,024 columns to exercise two sets of 16 Q4_0 blocks and a short last tile. Compare settings within that sweep. The smaller fixture used in other experiments has different weights.
+For a model-free check, use **Synthetic · full**. This sweep widens the two-layer fixture's FFN to 1,024 columns to exercise two sets of 16 Q4_0 blocks and a short last tile. Compare settings within that sweep. Only the Fixed Q4 and paired scale comparisons use the wider fixture.
 
 ### Testing partial prefill tiles
 

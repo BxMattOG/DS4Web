@@ -818,6 +818,26 @@ Full residency in [`createGemmaResident`](../gemma4-resident.js) requires Q4_0 o
 - The **resident attention** path already splits longer histories into 32-row tiles and merges the summaries on device. Compare [decode thresholds](#resident-decode-attention-threshold) at the same context positions before tuning tile width. The portable [attention shader](../gemma4-attention.wgsl) performs a barrier-based reduction for each key. A subgroup variant should retain the portable fallback and compare logits around ring wrap and global page transitions.
 - For **sampling** at positive temperatures, full logits return to the CPU for softcapping, probability mass and sorting in [`sampleFlashToken`](../flash-engine.js). The initial output head also returns full logits at temperature zero. First reuse compact greedy selection for that head. Then profile sampled output. A GPU shortlist needs exact mass accounting and a full-row fallback whenever top-p, min-p, suppression or rounded ties could change the winner. Compare seeded samples and random draw counts.
 
+### Experimental Fixed Q4 FFN decode
+
+The [dedicated benchmark](BENCHMARK.md#testing-fixed-q4-ffn-decode) tests how much the resident FFN down projection can gain while keeping the original GGUF layout. The [portable](../gemma4-paired.wgsl) and [32-lane subgroup](../gemma4-paired-subgroup.wgsl) shaders specialize the Q4_0 block count at pipeline creation. Each 128-thread workgroup computes four output rows. Four lanes share each 18-byte block and read the payload across word boundaries when necessary. The decoder uses the same cached tiles for both variants, even when only a prefix of layers fits on the GPU. No extra weight buffers or packing pass are needed.
+
+**Earlier hardware evidence.** A standalone synthetic FFN test on AMD Strix Halo used the portable path and four rotating down buffers. Over 26 balanced rounds, median FFN time fell from 917.5 to 852.0 µs (−7.1%) and down projection time from 311.3 to 237.6 µs (−23.7%). The down and residual outputs matched exactly. This test covered one FFN block. The effect on full-model generation remains unmeasured.
+
+**Integrated shader checks.** Chromium 156 on Linux with SwiftShader ran the portable shader on a 15,360 → 3,840 down projection using the same two resident weight tiles (33,177,600 bytes total). Each of two runs used two warm-ups and 12 timed pairs in alternating order. Median wall time from encoding through readback fell from 644.05 to 373.80 ms (−42.0%) and from 654.75 to 373.35 ms (−43.0%). Fixed Q4 was faster in all 24 pairs. All 92,160 measured values matched exactly across the two runs with the same input sequence. The subgroup pipeline compiled here. Execution on a 32-lane adapter still needs validation.
+
+On the two-layer fixture, all 22 down tiles reused the original GPU buffers. Across FP32 and FP16 KV checks, 40 single steps matched exactly for logits and appended KV rows, and all 32 paired greedy decisions matched, including across sliding-window wrap.
+
+**Steady decode on the synthetic fixture.** Each unprofiled FP32 KV sweep used four measured rounds. Full residency used a 28-token opening and a 48-token follow-up with 16 reused tokens, generating 16 tokens per turn. Partial residency used one cached layer, a 12-token opening and 12 outputs. The repeat included a new first-layer budget check before timing.
+
+| SwiftShader workload | Initial tok/s, default → Fixed Q4 | Repeat tok/s, default → Fixed Q4 |
+| --- | ---: | ---: |
+| Full, opening | 11.62 → 11.86 (+2.0%) | 11.04 → 10.01 (−9.3%) |
+| Full, follow-up | 11.75 → 12.26 (+4.4%) | 10.58 → 11.31 (+6.8%) |
+| Partial, opening | 10.85 → 11.73 (+8.1%) | 10.08 → 9.81 (−2.7%) |
+
+All 704 measured greedy IDs matched the reference. Peak live buffer bytes were identical between variants for each workload. Both opening results reversed on repeat. The fixture splits 32 output rows across 11 dispatches to test uneven tiles. Gemma 4 12B normally splits 3,840 rows across two dispatches at a 16 MiB tile limit. Use full-model measurements on the target GPU before choosing a default.
+
 ### Experimental paired FFN scales
 
 The [dedicated comparison](BENCHMARK.md#testing-paired-ffn-scales) tests a different read pattern for the resident Q4_0 down projection. A GGUF block stores a two-byte half scale followed by 16 payload bytes. This puts half the payloads between word boundaries. The [GPU packing pass](../gemma4-paired.wgsl) moves the scales to the front of each row and aligns the payloads. In groups of 16 blocks, it stores the scales for blocks `b` and `b + 8` in a single word. Each lane can load both scales at once and accumulate two successive blocks in the original order. Both the portable and [32-lane subgroup](../gemma4-paired-subgroup.wgsl) shaders handle four rows per workgroup, including partial last groups.

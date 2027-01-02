@@ -4,7 +4,7 @@ import { createGemmaAttention } from "./gemma4-attention.js";
 import { benchmarkComparison, benchmarkDecode, benchmarkRates, benchmarkSchedule, benchmarkVariants } from "./gemma4-benchmark-report.js";
 import { generateGemma } from "./gemma4-engine.js";
 import { defaultDecodeTileThreshold } from "./gemma4-decode-tiles.js";
-import { checkPairedScaleBudget, pairedScalePlan, preparePairedScales } from "./gemma4-paired.js";
+import { checkPairedScaleBudget, fixedQ4Plan, pairedScalePlan, prepareFixedQ4, preparePairedScales } from "./gemma4-paired.js";
 import { createGemmaProfiler } from "./gemma4-profiler.js";
 import { createGemmaTokenizer } from "./gemma4-tokenizer.js";
 import { availableLocalRam, createWeightCache, planWeightCache, weightUploadWindow } from "./weight-cache.js";
@@ -233,7 +233,7 @@ export async function runGemmaBenchmark(device, files, options, signal, send) {
         common.profiling = profiler ? "gpu" : profile ? "host" : "off";
         common.maxPassesPerPhase = profiler?.capacity ?? null;
         if (profiler) common.initialPassesByPhase = profiler.initialPasses;
-        const counters = benchmarkCounters(device, cache, profile, profiler, ["wide", "queue", "paired-scales"].includes(experiment));
+        const counters = benchmarkCounters(device, cache, profile, profiler, ["wide", "queue", "paired-scales", "fixed-q4"].includes(experiment));
         const kernels = await createFlashKernels(device, signal, cache, { gemmaBenchmark: counters, gemmaTileLimit });
         return { kernels, counters };
     };
@@ -247,14 +247,17 @@ async function runGenerationBenchmark(device, files, options, signal, send, comm
     const { source, repeats, maxTokens, experiment } = options;
     if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 512) throw new Error("Choose 1 to 512 output tokens.");
     const synthetic = source !== "model";
-    const paired = experiment === "paired-scales";
+    const paired = experiment === "paired-scales", fixed = experiment === "fixed-q4";
+    if (fixed && (!["model", "full", "partial"].includes(source) || maxTokens < 3)) {
+        throw new Error("Fixed Q4 needs at least one resident layer and three output tokens. Use Selected GGUF, Synthetic · full or Synthetic · partial.");
+    }
     if (paired && ((synthetic && source !== "full") || maxTokens < 3)) {
         throw new Error("Paired scales require Selected GGUF or Synthetic · full and at least three output tokens.");
     }
     if (!synthetic && !files?.length) throw new Error("Choose a local Gemma GGUF first.");
     send({ progress: "Preparing Gemma weights and prompts…" });
     // Exercise two sets of 16 Q4 blocks per row and uneven last tiles on the small fixture.
-    const fixture = synthetic ? (await import("./gemma4-fixture.js")).makeGemmaFixture(paired ? { hidden: 1024 } : {}) : null;
+    const fixture = synthetic ? (await import("./gemma4-fixture.js")).makeGemmaFixture(paired || fixed ? { hidden: 1024 } : {}) : null;
     const model = await loadModel(fixture?.file ?? files, fixture?.shape);
     if (model.shape.family !== "gemma4") throw new Error("The benchmark requires Gemma 4 language weights.");
     signal.throwIfAborted();
@@ -264,7 +267,9 @@ async function runGenerationBenchmark(device, files, options, signal, send, comm
     const kvLimit = available === null ? 1024 ** 3 : Math.min(4 * 1024 ** 3, Math.floor(available / 4));
     const fileBytes = synthetic ? fixture.file.size : files.reduce((total, file) => total + file.size, 0);
     const layout = paired ? pairedScalePlan(model, device.limits) : null;
-    const budget = synthetic ? { gpuLimit: source === "full" ? 4 * MiB : source === "paged" ? 0 : 6144, ramLimit: 4 * MiB }
+    // Leave room for one complete layer of the wider synthetic FFN in partial mode.
+    const partialBytes = fixed ? 64 * 1024 : 6144;
+    const budget = synthetic ? { gpuLimit: source === "full" ? 4 * MiB : source === "paged" ? 0 : partialBytes, ramLimit: 4 * MiB }
         : planWeightCache(fileBytes + (layout?.bytes ?? 0), available === null ? null : available - kvLimit, options.weightCache);
     if (layout && !synthetic) budget.ramLimit = Math.min(fileBytes, budget.ramLimit);
     // Tiny synthetic matrices otherwise fit in one upload each. Scale the
@@ -276,7 +281,8 @@ async function runGenerationBenchmark(device, files, options, signal, send, comm
         signal, streamWindowBytes: common.defaultStreamWindowBytes,
         measureRam: available === null ? undefined : () => availableLocalRam(signal),
     });
-    const { kernels, counters } = await prepare(cache, synthetic ? (paired ? 2048 : 512) : Infinity, model.layers.length);
+    const { kernels, counters } = await prepare(cache, synthetic ? (paired || fixed ? 2048 : 512) : Infinity, model.layers.length);
+    const fixedPlan = fixed ? fixedQ4Plan(model, device.limits, budget, counters.tileRows) : null;
     const minimumGpuBytes = layout && checkPairedScaleBudget(layout, budget, counters.tileRows);
     kernels.gemmaAttention = await createGemmaAttention(device, signal, counters.profiler);
     const rowLimit = kernels.gemmaPrefillRows ?? 32;
@@ -300,14 +306,27 @@ async function runGenerationBenchmark(device, files, options, signal, send, comm
     send({ benchmarkHeader: header });
     const runtime = { counters, cache, kernels, model, options, kvLimit, signal, references: new Map() };
     try {
-        await runSchedule(runtime, schedule, prompts, tokenizer, send, { total, device, layout });
+        await runSchedule(runtime, schedule, prompts, tokenizer, send, { total, device, layout, fixedPlan });
     } finally {
         counters.paired?.destroy();
     }
 }
 
-async function runSchedule(runtime, schedule, prompts, tokenizer, send, { total, device, layout }) {
+export function checkFixedQ4Trial(trial, reference) {
+    if (trial.decodeMode !== "partial" && trial.decodeMode !== "full") {
+        throw new Error("Fixed Q4 needs resident decode throughout the turn. Increase the GPU cache or shorten the prompt.");
+    }
+    if (reference && (reference.decodeMode !== trial.decodeMode || reference.residentLayers !== trial.residentLayers)) {
+        throw new Error("GPU residency changed during the Fixed Q4 comparison. Retry with a stable weight budget.");
+    }
+    if (trial.variant === "fixed-q4" && !trial.phases.decode?.projections?.fixedQ4Down) {
+        throw new Error("No Fixed Q4 dispatches. The comparison is invalid.");
+    }
+}
+
+async function runSchedule(runtime, schedule, prompts, tokenizer, send, { total, device, layout, fixedPlan }) {
     const { counters, cache, signal } = runtime;
+    const residency = new Map();
     let completed = 0;
     for (const entry of schedule) {
         // Weight cache and compiled pipelines are shared. Each pair starts
@@ -319,13 +338,24 @@ async function runSchedule(runtime, schedule, prompts, tokenizer, send, { total,
             const progress = (detail) => send({ progress: `${completed + 1}/${total} · ${entry.variant.label} · ${entry.stage} ${entry.round || ""} · ${turn} · ${detail}` });
             const trial = await measureTurn(runtime, entry, promptCache, turn, progress);
             signal.throwIfAborted();
+            const lastCold = entry.stage === "cold" && completed + 1 === prompts.length;
+            if (fixedPlan) {
+                checkFixedQ4Trial(trial, residency.get(turn));
+                if (entry.stage === "warmup" && entry.variant.id === "default") {
+                    residency.set(turn, { decodeMode: trial.decodeMode, residentLayers: trial.residentLayers });
+                }
+                if (lastCold) {
+                    counters.fixedQ4 = await prepareFixedQ4(device, fixedPlan, signal);
+                    trial.fixedQ4Setup = counters.fixedQ4.setup;
+                }
+            }
             if (layout) {
                 if (trial.decodeMode !== "full") {
                     throw new Error("Paired scales require full GPU decode on both paths. Check the cache budget and output length.");
                 }
                 // Prepare once after the cold turns. Both measured paths keep both
                 // layouts alive and use identical prefill and attention settings.
-                if (entry.stage === "cold" && completed + 1 === prompts.length) {
+                if (lastCold) {
                     send({ progress: "Packing paired FFN scales on the GPU…" });
                     counters.paired = await preparePairedScales(device, cache, counters.tileRows, layout, signal);
                     trial.pairedSetup = counters.paired.setup;
