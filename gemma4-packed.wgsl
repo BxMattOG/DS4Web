@@ -157,6 +157,70 @@ fn gemma_packed_eight(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_in
     }
 }
 
+// A pair of adjacent output rows shares each eight-token input slice.
+// Columns 0,1 hold tokens 0..3,4..7 for the first row and 2,3 for the next.
+var<workgroup> pair_partial: array<mat4x4<f32>, 32>;
+
+fn row_dots(a: PackedPair, b: PackedPair, at: u32) -> vec2<f32> {
+    let lo = input[at];
+    let hi = input[at + 4u];
+    return vec2<f32>(dot(a.lo, lo) + dot(a.hi, hi), dot(b.lo, lo) + dot(b.hi, hi));
+}
+
+fn four_dots(a: PackedPair, b: PackedPair, at: u32, stride: u32) -> mat2x4<f32> {
+    return transpose(mat4x2<f32>(row_dots(a, b, at), row_dots(a, b, at + stride),
+        row_dots(a, b, at + 2u * stride), row_dots(a, b, at + 3u * stride)));
+}
+
+@compute @workgroup_size(32)
+fn gemma_ffn_pairs(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let first_token = group.y * 8u;
+    let token = min(first_token, shape.w - 8u);
+    let skip = first_token - token;
+    let vectors = shape.x / 4u;
+    let rows = arrayLength(&weights) * 4u / shape.y;
+    let row = group.x * 2u;
+    let part = lane % 4u;
+    // A tile can end in a single row. Read it twice and only write it once.
+    let next = min(row + 1u, rows - 1u);
+    var sum: mat4x4<f32>;
+    for (var block = lane / 4u; block < shape.x / 32u; block += 8u) {
+        let a = row * shape.y + block * 18u;
+        let b = next * shape.y + block * 18u;
+        let wa = decode_q4_pair(packed_word(a + 2u + part * 4u));
+        let wb = decode_q4_pair(packed_word(b + 2u + part * 4u));
+        let sa = half_scale(a);
+        let sb = half_scale(b);
+        let at = token * vectors + block * 8u + part;
+        let low = four_dots(wa, wb, at, vectors);
+        let high = four_dots(wa, wb, at + 4u * vectors, vectors);
+        sum += mat4x4<f32>(low[0] * sa, high[0] * sa, low[1] * sb, high[1] * sb);
+    }
+    pair_partial[lane] = sum;
+    workgroupBarrier();
+    if (lane < 8u) {
+        pair_partial[lane] = (pair_partial[lane] + pair_partial[lane + 16u])
+            + (pair_partial[lane + 8u] + pair_partial[lane + 24u]);
+    }
+    workgroupBarrier();
+    if (lane == 0u) {
+        let even = (pair_partial[0] + pair_partial[4]) + (pair_partial[2] + pair_partial[6]);
+        let odd = (pair_partial[1] + pair_partial[5]) + (pair_partial[3] + pair_partial[7]);
+        let result = even + odd;
+        for (var i = 0u; i < 4u; i++) {
+            let at = (token + i) * span.z + span.y + row;
+            if (i >= skip) {
+                store_projection(at, result[0][i]);
+                if (row != next) { store_projection(at + 1u, result[2][i]); }
+            }
+            if (i + 4u >= skip) {
+                store_projection(at + 4u * span.z, result[1][i]);
+                if (row != next) { store_projection(at + 4u * span.z + 1u, result[3][i]); }
+            }
+        }
+    }
+}
+
 @group(0) @binding(5) var<storage, read> ffn_up_weights: array<u32>;
 
 fn ffn_up_word(at: u32) -> u32 {

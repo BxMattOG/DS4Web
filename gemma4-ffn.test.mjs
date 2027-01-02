@@ -662,3 +662,53 @@ for (const tiled of [false, true]) test(`Fixed Q4 specializes the ${tiled ? "sub
     assert.deepEqual(builds, ["gemma_fixed_q4_down"]);
     assert.equal(buffers.length + calls.length + copies.length, 0);
 });
+
+test("two-row FFN prefill reuses the gate buffer and rounds each odd tile independently", async (t) => {
+    const seen = [], gemmaBenchmark = { variant: { ffnRows: 2 }, projection: (kind) => seen.push(kind) };
+    const limit = 54 * 11;
+    const { kernels, calls, builds } = await fixture(t, { gemmaBenchmark, gemmaTileLimit: limit });
+    const tensors = [tensor(Q4_0), tensor(Q4_0), tensor(Q4_0, 160, 96)];
+    for (const batch of [8, 24, 33, 49, 52, 95, 96, 192]) {
+        await kernels.gemmaFfn(...tensors, input(batch));
+        const gate = calls[0].output;
+        for (const [index, matrix] of tensors.entries()) {
+            const tile = Math.floor(limit / flashRowBytes(matrix.type, matrix.columns));
+            for (let first = 0; first < matrix.rows; first += tile) {
+                const { name, x, y, input, output, span } = calls.shift();
+                assert.equal(name, "gemma_ffn_pairs");
+                assert.equal(x, Math.ceil(Math.min(tile, matrix.rows - first) / 2));
+                assert.equal(y, Math.ceil(batch / 8));
+                assert.deepEqual(span.slice(0, 3), [+(index === 1), first, matrix.rows]);
+                assert.equal(index === 2 ? input : output, gate);
+            }
+        }
+        assert.equal(calls.length, 0);
+    }
+    assert.deepEqual(builds, ["gemma_ffn_pairs"]);
+    assert.deepEqual([...new Set(seen)], ["ffnPairs"]);
+});
+
+test("FFN row comparison leaves attention, mixed FFNs, short tails and decode on their normal paths", async (t) => {
+    const gemmaBenchmark = { variant: { ffnRows: 2 }, projection() {} };
+    for (const tiled of [false, true]) {
+        const { kernels, calls } = await fixture(t, { tiled, gemmaBenchmark });
+        const ffn = (batch, type = Q4_0) => kernels.gemmaFfn(tensor(Q4_0), tensor(type), tensor(Q4_0, 160, 96), input(batch));
+        const names = () => calls.splice(0).map((c) => c.name);
+        gemmaBenchmark.variant = { ffnRows: 2 };
+        await kernels.gemmaMatvec(tensor(Q4_0), input(52));
+        const regular = tiled ? "gemma_packed_prefill" : "gemma_packed_eight";
+        assert.deepEqual(names(), [regular]);
+        await ffn(52, Q8_0);
+        const normal = tiled ? [regular, regular, "gemma_geglu", regular] : [regular, regular, regular];
+        assert.deepEqual(names(), normal);
+        for (const batch of [1, 7, 9, 17, 31]) {
+            await ffn(batch);
+            assert.deepEqual(names(), tiled && batch >= 8 ? normal : Array(3).fill(batch === 1 ? "gemma_packed_decode" : "gemma_packed"));
+        }
+        for (const ffnRows of [2, 1, undefined]) {
+            gemmaBenchmark.variant = { ffnRows };
+            await ffn(52);
+            assert.deepEqual(names(), ffnRows ? Array(3).fill(ffnRows === 2 ? "gemma_ffn_pairs" : "gemma_packed_eight") : normal);
+        }
+    }
+});

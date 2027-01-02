@@ -351,3 +351,45 @@ test("Fixed Q4 refuses unsuitable workloads before model or shader setup", async
         await assert.rejects(runGemmaBenchmark(device, [], options, new AbortController().signal, assert.fail), /three output tokens/);
     }
 });
+
+test("FFN prefill interleaves an identical control and keeps a portable reference on other paths", () => {
+    for (const paths of [{}, { tiledPrefill: true }, { packedFfn: true }]) {
+        const { variants } = benchmarkVariants("prefill-pairs", 96, paths);
+        assert.deepEqual(variants[1], { id: "repeat", label: "Default repeat" });
+        assert.deepEqual(variants.map((v) => v.ffnRows), paths.tiledPrefill || paths.packedFfn
+            ? [undefined, undefined, 1, 2] : [undefined, undefined, 2]);
+        const measured = [...benchmarkSchedule(variants, 2 * variants.length)].filter((v) => v.stage === "measured");
+        for (const variant of variants) {
+            for (let slot = 0; slot < variants.length; slot++) {
+                assert.equal(measured.filter((v, i) => i % variants.length === slot && v.variant === variant).length, 2);
+            }
+        }
+    }
+    assert.ok(benchmarkVariants("all", 96).variants.every((v) => !v.ffnRows && v.id !== "repeat"));
+});
+
+test("FFN counts exclude decode, flag inactive turns and warn on unequal batches", () => {
+    const { variants } = benchmarkVariants("prefill-pairs", 96, { tiledPrefill: true });
+    for (const source of ["model", "micro"]) {
+        const phase = source === "micro" ? "projection" : "prefill";
+        const trials = variants.map(({ id }) => ({
+            variant: id, turn: "opening", stage: "measured", rates: { prefillTps: 5 }, elapsedMs: 8, maxAbsDiff: 0,
+            comparison: { idsMatch: true, maxAbsLogitDiff: 0, maxAbsHiddenDiff: 0 },
+            fresh: 148, batches: [96, 52], cache: {}, optimizations: [], result: { generated: 8 },
+            phases: { [phase]: { projections: {} }, decode: { projections: { ffnPairs: 8 } } },
+        }));
+        const rows = () => benchmarkSummary({ source, variants, turns: [{ turn: "opening" }], trials });
+        assert.deepEqual(rows()[3].notes, ["No eligible Q4_0 FFN batches"]);
+        trials[2].phases[phase].projections = { ffnSingle: 6 };
+        trials[3].phases[phase].projections = { ffnPairs: 6 };
+        assert.deepEqual(rows().map((r) => r.metrics.ffnRowDispatches?.median), [undefined, undefined, 6, 6]);
+        assert.deepEqual(rows()[3].notes, []);
+        trials[3].portableComparison = source === "micro" ? { maxAbsDiff: 1e-8 } : { maxAbsLogitDiff: 0, idsMatch: false };
+        assert.equal(rows()[3].metrics.portableDiff.max, source === "micro" ? 1e-8 : 0);
+        assert.equal(rows()[3].notes.includes("Portable token mismatch"), source === "model");
+        trials.push({ ...trials[3], phases: trials[0].phases, batches: [74, 74] });
+        assert.ok(rows()[3].notes.includes("FFN test inactive in some runs"));
+        assert.equal(rows()[3].metrics.portableDiff, undefined);
+        assert.equal(rows()[3].notes.includes("Different prefill batches"), source === "model");
+    }
+});

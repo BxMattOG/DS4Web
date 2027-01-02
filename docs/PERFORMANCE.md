@@ -339,6 +339,38 @@ The gate projection runs first. The up projection reads the matching gate elemen
 
 The [scheduler](../flash-kernels.js) keeps the existing 16 × 16 tiled prefill and Intel Xe-LPG paired Q4_0 paths on eligible adapters. Tiled prefill, unpacked up projections and [subgroup decode](../gemma4-resident.js) retain a separate activation. The measurements below cover the portable path.
 
+#### Two-row FFN prefill
+
+The [dedicated benchmark](BENCHMARK.md#testing-two-row-ffn-prefill) tests reuse in the other dimension of the matrix. The existing portable kernel shares each unpacked weight across eight tokens. The [two-row shader](../gemma4-packed.wgsl) also uses each input vector for two adjacent Q4_0 output rows. Each 32-thread workgroup now computes 16 outputs. This halves the number of input vector loads in the shader for complete row pairs. Physical memory traffic depends on caching and compiler behavior.
+
+The tradeoff is twice as many accumulators per lane and 2 KiB of workgroup memory for partial sums, up from 1 KiB. Each row keeps the same summation order as the portable eight-token kernel. When a weight tile ends on an odd row, the workgroup reads the last row twice and stores it once. The last token group can overlap earlier inputs. Only the new tokens write outputs, so the up projection applies the in-place activation once.
+
+**Synthetic measurements.** Linux Chromium 156 with SwiftShader, profiling off, six measured rounds after cold setup and warm-up. The schedule rotated and reversed the order of the three variants. Default repeat ran the automatic path a second time in each round. The table shows median wall time including submission and readback. The first row used the full 3,840 → 15,360 → 3,840 gate, up, GeGLU and down block with 99,532,800 bytes of resident Q4_0 weights. The remaining rows used a single 3,840 → 65 projection to test different token tails and an unpaired output row.
+
+| Workload | Default ms | Default repeat ms | Two rows ms | Change from default |
+| --- | ---: | ---: | ---: | ---: |
+| Full FFN, 8 tokens | 6,401.05 | 6,471.10 | 3,720.00 | −41.9% |
+| Projection, 48 tokens | 72.65 | 81.70 | 44.10 | −39.3% |
+| Projection, 49 tokens | 91.50 | 95.75 | 55.95 | −38.9% |
+| Projection, 52 tokens | 80.05 | 86.95 | 55.65 | −30.5% |
+| Projection, 55 tokens | 86.55 | 97.95 | 46.90 | −45.8% |
+| Projection, 96 tokens | 140.90 | 146.05 | 95.45 | −32.3% |
+
+Two rows beat both controls in all six full-block rounds. All 184,320 measured candidate outputs matched the warmed default. Peak live application buffer sizes stayed at 100,399,152 bytes for each setting. The narrower projections matched the portable default exactly and differed from an independent scalar reference by at most 4.77 × 10⁻⁷.
+
+**Longer prompts.** A separate fully resident two-layer fixture used FP32 KV and four outputs per turn. The 244-token opening ran batches of 96, 96 and 52. The 241-token follow-up reused 96 tokens and ran 96 and 49. All 144 measured greedy IDs matched, with zero difference in prompt logits and final hidden rows. Peak live buffer sizes matched across variants.
+
+| Turn | Default tok/s | Default repeat tok/s | Two rows tok/s | Default → two rows, first token ms |
+| --- | ---: | ---: | ---: | ---: |
+| Opening | 73.82 | 70.78 | 78.36 (+6.1%) | 3,322.35 → 3,122.35 |
+| Follow-up | 62.30 | 60.61 | 63.40 (+1.8%) | 2,335.45 → 2,295.10 |
+
+The two-row shader beat both controls for prefill throughput in four of six rounds on each turn. The follow-up gain was smaller than the difference between the identical controls. These timings describe a software adapter and a small generation fixture. Confirm throughput and accuracy with the full model on each target GPU before changing defaults.
+
+**Fallback checks.** With one of two layers resident, three rounds gave mixed results. The 148-token opening went from 108.31 to 102.23 tok/s (−5.6%) and the follow-up with 141 fresh tokens from 62.63 to 73.38 tok/s (+17.2%). The second control reached 94.79 and 63.23 tok/s respectively. The two-row setting beat both controls in just one of six turn comparisons. All 72 output IDs and prompt scores matched. Additional checks covered fully paged FP16 KV, RAM streaming, odd weight tiles, Q8_0 fallback and token counts up to 192. On a reduced FFN with the tiled reference enabled, the largest difference from tiled output was 1.68 × 10⁻⁸. The two portable kernels matched exactly.
+
+**Tiled versus portable arithmetic.** With the tiled projection explicitly enabled on SwiftShader, the full-size eight-token gate differed from the tiled reference by at most 4.29 × 10⁻⁶. On two synthetic prompts the maximum logit difference was 5.96 × 10⁻⁸ and the greedy IDs matched. Comparing the two portable variants directly gave zero difference for the gate, prompt scores and hidden states. These checks cover arithmetic on the software adapter. A hardware run is still needed on NVIDIA.
+
 #### Partial prefill tiles
 
 The [tiled projection](../gemma4-packed.wgsl) normally computes two dot products per lane and vector, covering 16 tokens in a group. With 52 fresh rows, its fourth group holds four valid tokens. The [Partial prefill tiles experiment](BENCHMARK.md#testing-partial-prefill-tiles) makes the last group stage only the valid rows and skip unused accumulators when 1–8 rows remain. All lanes continue to unpack weights and reach both barriers. The valid dot products keep their original order. Dispatch counts, weight traffic and shared buffer sizes stay fixed.

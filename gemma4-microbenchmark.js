@@ -1,6 +1,6 @@
 import { rms } from "./flash-layer.js";
 import { flashRowBytes, Q4_0, Q8_0 } from "./flash-kernels.js";
-import { benchmarkSchedule, benchmarkVariants } from "./gemma4-benchmark-report.js";
+import { benchmarkSchedule, benchmarkVariants, supportsFfnPairTest } from "./gemma4-benchmark-report.js";
 import { gemmaLayouts, gemmaShape } from "./gemma4-weights.js";
 import { availableLocalRam, createWeightCache } from "./weight-cache.js";
 
@@ -27,10 +27,13 @@ export function projectionPlan({ operation, format, batch, location, experiment 
     if (!["Q4_0", "Q8_0"].includes(format) || !["gpu", "ram"].includes(location) ||
         !Number.isInteger(batch) || batch < 1 || batch > 96) throw new Error("Invalid projection settings.");
     if (experiment === "fusion" && operation !== "pagedFfn") throw new Error("Choose Sliding output + FFN for paged fusion.");
-    if (!["default", "stream", "queue", "packed", "fusion", "prefill-tail"].includes(experiment)) throw new Error("Choose a projection experiment.");
+    if (!["default", "stream", "queue", "packed", "fusion", "prefill-tail", "prefill-pairs"].includes(experiment)) throw new Error("Choose a projection experiment.");
     if (location === "gpu" && (experiment === "stream" || experiment === "queue")) throw new Error("Use RAM weights to compare streaming.");
     if ((experiment === "packed" || experiment === "prefill-tail") && batch < 8) {
         throw new Error("Use at least eight input rows to compare packed kernels.");
+    }
+    if (experiment === "prefill-pairs" && !supportsFfnPairTest(operation, format, batch)) {
+        throw new Error("Choose Q4_0 FFN gate, down or full block with a multiple of eight rows or more than 32 rows.");
     }
     if (operation === "vocabulary" && batch !== 1) throw new Error("Vocabulary scoring uses one row.");
     const { layers, head } = gemmaLayouts(gemmaShape);
@@ -104,6 +107,7 @@ export async function runGemmaMicrobenchmark(device, _files, options, signal, se
     }
     const cache = createWeightCache(device, budget, { signal });
     const { kernels, counters } = await prepare(cache);
+    counters.singleFfn = operation === "gate" || operation === "down";
     const { variants } = benchmarkVariants(experiment, kernels.gemmaPrefillRows, counters.paths);
     const schedule = [...benchmarkSchedule(variants, repeats)];
     if (batch > (kernels.gemmaPrefillRows ?? 32)) throw new Error("Reduce the batch to 32 rows or fewer on this device.");
@@ -118,7 +122,7 @@ export async function runGemmaMicrobenchmark(device, _files, options, signal, se
     send({ benchmarkHeader: { ...common, ...plan, schema: "ds4web-gemma-projection/1", paths: counters.paths,
         variants, skipped: [], total: schedule.length } });
     const block = operation === "pagedFfn" && pagedBlock(kernels, tensors, inputs);
-    let reference;
+    let reference, portable;
     if (block && batch === 1) kernels.beginGemmaProjections();
     try {
         for (const [index, entry] of schedule.entries()) await measure(index, entry);
@@ -148,8 +152,10 @@ export async function runGemmaMicrobenchmark(device, _files, options, signal, se
         }
         const rows = !block && operation !== "ffn" && tensors.length > 1 ? output.flat() : output;
         if (stage === "warmup" && variant.id === "default") reference = rows;
+        if (stage === "warmup" && variant.ffnRows === 1) portable = rows;
         const maxAbsDiff = reference ? outputError(reference, rows) : null;
-        send({ benchmarkTrial: { stage, round, variant: variant.id, elapsedMs, maxAbsDiff, phases, profileError,
+        const portableComparison = variant.ffnRows === 2 && portable ? { maxAbsDiff: outputError(portable, rows) } : undefined;
+        send({ benchmarkTrial: { stage, round, variant: variant.id, elapsedMs, maxAbsDiff, portableComparison, phases, profileError,
             streamReduced: cache.stats().streamReduced, rowsPerSecond: elapsedMs > 0 ? batch * 1000 / elapsedMs : null } });
     }
 }

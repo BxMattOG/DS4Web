@@ -200,15 +200,18 @@ async function measureTurn(runtime, entry, promptCache, turn, progress) {
     if (counters.earlyTiles) result.earlyTileSteps = counters.earlyTiles.size;
     const fresh = result.promptTokens - reused;
     const current = { ids, logits, hidden: promptCache.prefix.hidden };
-    // Only keep the default warm output for each turn. No vocabulary-sized
-    // arrays, user text or token IDs leave the worker.
+    // Keep warm references per turn inside the worker. On a tiled or Intel
+    // adapter, compare the two portable FFN variants directly as well.
     if (stage === "warmup" && variant.id === "default") references.set(turn, current);
+    if (stage === "warmup" && variant.ffnRows === 1) references.set("portable-" + turn, current);
     const comparison = stage === "cold" ? null : benchmarkComparison(references.get(turn), current);
+    const portable = variant.ffnRows === 2 && references.get("portable-" + turn);
+    const portableComparison = portable ? benchmarkComparison(portable, current) : undefined;
     const { gpuBytes, gpuLimit, ramBytes, ramLimit, gpuReduced, ramReduced, monitorUnavailable, streamReduced } = cache.stats();
     const { residentLayers, decodeMode } = benchmarkDecode(result, model.layers.length);
     const headMs = tokenMs.length ? tokenMs[0] - (headStart - t0) : null;
     return { stage, round, variant: variant.id, turn, fresh, reused, batches, phases, profileError, result, residentLayers, decodeMode, tokenMs, elapsedMs,
-        rates: benchmarkRates({ fresh, prefillMs, headMs, tokenMs }), comparison, optimizations,
+        rates: benchmarkRates({ fresh, prefillMs, headMs, tokenMs }), comparison, portableComparison, optimizations,
         cache: { gpuBytes, gpuLimit, ramBytes, ramLimit, gpuReduced, ramReduced, monitorUnavailable, streamReduced } };
 }
 
@@ -233,7 +236,7 @@ export async function runGemmaBenchmark(device, files, options, signal, send) {
         common.profiling = profiler ? "gpu" : profile ? "host" : "off";
         common.maxPassesPerPhase = profiler?.capacity ?? null;
         if (profiler) common.initialPassesByPhase = profiler.initialPasses;
-        const counters = benchmarkCounters(device, cache, profile, profiler, ["wide", "queue", "paired-scales", "fixed-q4"].includes(experiment));
+        const counters = benchmarkCounters(device, cache, profile, profiler, ["wide", "queue", "paired-scales", "fixed-q4", "prefill-pairs"].includes(experiment));
         const kernels = await createFlashKernels(device, signal, cache, { gemmaBenchmark: counters, gemmaTileLimit });
         return { kernels, counters };
     };
