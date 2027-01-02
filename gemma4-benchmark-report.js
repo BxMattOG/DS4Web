@@ -43,7 +43,8 @@ export function benchmarkVariants(experiment, rowLimit, paths = {}, wideRows = [
             variants.push({ id: "decode-" + threshold, label: "Tile at " + threshold, decodeTileThreshold: threshold });
         }
     }
-    // The second weight layout needs a dedicated cache reservation. Exclude it from "all".
+    // Keep specialized FFN decode sweeps opt-in. Paired scales also reserve a second layout.
+    if (experiment === "fixed-q4") variants.push({ id: "fixed-q4", label: "Fixed Q4", fixedQ4: true });
     if (experiment === "paired-scales") variants.push({ id: "paired-scales", label: "Paired scales", pairedScales: true });
     if (include("partial")) variants.push({ id: "partial-off", label: "Partial off", partial: false });
     if (include("fusion")) variants.push({ id: "fusion-on", label: "Paged fusion", pagedFusion: true });
@@ -342,7 +343,7 @@ export function benchmarkSummary(report) {
             const group = measured.filter((t) => t.variant === variant.id);
             if (!group.length) continue;
             const metrics = relativeMetrics(group.map((t) => {
-                if (report.experiment === "paired-scales") {
+                if (report.experiment === "paired-scales" || report.experiment === "fixed-q4") {
                     const peakBufferBytes = Math.max(...Object.values(t.phases).map((p) => p.peakBufferBytes));
                     return { ...t.rates, elapsedMs: t.elapsedMs, peakBufferBytes };
                 }
@@ -358,10 +359,11 @@ export function benchmarkSummary(report) {
             if (variant.decodeTileThreshold) metrics.earlyTileSteps = stats(group.map((t) => t.result.earlyTileSteps));
             if (variant.id === "default") defaults = metrics;
             const notes = caveats(variant, group, baseline);
-            if (variant.pairedScales) {
-                const counts = group.map((t) => t.phases.decode?.projections.pairedDown ?? 0);
-                metrics.pairedDispatches = stats(counts);
-                if (counts.includes(0)) notes.push("Paired FFN inactive");
+            if (variant.pairedScales || variant.fixedQ4) {
+                const key = variant.fixedQ4 ? "fixedQ4Down" : "pairedDown";
+                const counts = group.map((t) => t.phases.decode?.projections[key] ?? 0);
+                metrics[variant.fixedQ4 ? "fixedQ4Dispatches" : "pairedDispatches"] = stats(counts);
+                if (counts.includes(0)) notes.push(variant.fixedQ4 ? "Fixed Q4 inactive" : "Paired FFN inactive");
             }
             if (variant.compactTail) reportTail(group, "prefill", metrics, notes);
             const windows = thresholds && (variant.id === "default" || variant.decodeTileThreshold)

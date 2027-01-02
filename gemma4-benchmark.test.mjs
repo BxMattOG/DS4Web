@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { benchmarkCounters, benchmarkPrompts } from "./gemma4-benchmark.js";
+import { benchmarkCounters, benchmarkPrompts, checkFixedQ4Trial, runGemmaBenchmark } from "./gemma4-benchmark.js";
 import {
     benchmarkComparison, benchmarkDecode, benchmarkRates, benchmarkSchedule, benchmarkSummary, benchmarkVariants, decodeWindows,
 } from "./gemma4-benchmark-report.js";
@@ -306,24 +306,48 @@ test("device counters separate submissions, typed writes, mapped bytes, readback
     assert.equal(phases.head.uploadBytes, 0);
 });
 
-test("paired-scale timing is opt-in and reports peak memory across all phases and actual dispatches", () => {
-    const experiment = "paired-scales";
+for (const [experiment, flag, projection, metric, inactive] of [
+    ["paired-scales", "pairedScales", "pairedDown", "pairedDispatches", "Paired FFN inactive"],
+    ["fixed-q4", "fixedQ4", "fixedQ4Down", "fixedQ4Dispatches", "Fixed Q4 inactive"],
+]) test(`${experiment} is opt-in and reports whole-turn peak memory and actual dispatches`, () => {
     const { variants } = benchmarkVariants(experiment, 96);
     assert.deepEqual(variants.map((v) => v.id), ["default", experiment]);
-    assert.equal(variants[1].pairedScales, true);
-    assert.equal(benchmarkVariants("all", 96).variants.some((v) => v.pairedScales), false);
+    assert.equal(variants[1][flag], true);
+    assert.equal(benchmarkVariants("all", 96).variants.some((v) => v[flag]), false);
     const trials = variants.map(({ id }, i) => ({
         turn: "opening", stage: "measured", variant: id, elapsedMs: 200 - i * 10, result: { generated: 5 },
         comparison: { idsMatch: true, maxAbsLogitDiff: 0, maxAbsHiddenDiff: 0 }, rates: { steadyTps: 10 },
         cache: {}, optimizations: [], phases: { prefill: { peakBufferBytes: 5 }, head: { peakBufferBytes: 8 },
-            decode: { peakBufferBytes: 7 + 4 * i, projections: i ? { pairedDown: 8 } : {} } },
+            decode: { peakBufferBytes: 7 + 4 * i, projections: i ? { [projection]: 8 } : {} } },
     }));
     const rows = () => benchmarkSummary({ experiment, variants, turns: [{ turn: "opening" }], trials });
     assert.equal(rows()[0].metrics.peakBufferBytes.median, 8);
     assert.equal(rows()[1].metrics.peakBufferBytes.median, 11);
     assert.equal(rows()[1].metrics.elapsedMs.median, 190);
-    assert.equal(rows()[1].metrics.pairedDispatches.median, 8);
+    assert.equal(rows()[1].metrics[metric].median, 8);
     assert.deepEqual(rows()[1].notes, []);
-    delete trials[1].phases.decode.projections.pairedDown;
-    assert.deepEqual(rows()[1].notes, ["Paired FFN inactive"]);
+    delete trials[1].phases.decode.projections[projection];
+    assert.deepEqual(rows()[1].notes, [inactive]);
+});
+
+test("Fixed Q4 rejects paged runs, changing resident prefixes and missing decode activity", () => {
+    const reference = { decodeMode: "partial", residentLayers: 16 };
+    const trial = { ...reference, variant: "fixed-q4", phases: { decode: { projections: { fixedQ4Down: 16 } } } };
+    checkFixedQ4Trial(trial, reference);
+    checkFixedQ4Trial({ ...reference, variant: "default" });
+    checkFixedQ4Trial({ ...trial, decodeMode: "full", residentLayers: 48 });
+    for (const decodeMode of ["none", "paged", "mixed"]) {
+        assert.throws(() => checkFixedQ4Trial({ ...trial, decodeMode }), /resident decode/);
+    }
+    assert.throws(() => checkFixedQ4Trial({ ...trial, residentLayers: 15 }, reference), /residency changed/);
+    assert.throws(() => checkFixedQ4Trial({ ...trial, decodeMode: "full" }, reference), /residency changed/);
+    assert.throws(() => checkFixedQ4Trial({ ...trial, phases: { prefill: trial.phases.decode } }), /No Fixed Q4/);
+});
+
+test("Fixed Q4 refuses unsuitable workloads before model or shader setup", async () => {
+    const device = { features: new Set() };
+    for (const [source, maxTokens] of [["paged", 8], ["partial", 1], ["full", 2], ["model", 1]]) {
+        const options = { source, maxTokens, repeats: 1, experiment: "fixed-q4" };
+        await assert.rejects(runGemmaBenchmark(device, [], options, new AbortController().signal, assert.fail), /three output tokens/);
+    }
 });
